@@ -648,6 +648,9 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
     book.value!.chapters[0]?.id
   if (first) await openChapter(first)
 }
+function isMobileViewport() {
+  return typeof window !== 'undefined' && window.matchMedia('(max-width: 850px)').matches
+}
 async function loadChapterAnnotations(bookId: string, chapterId: string) {
   try {
     const items = await api<AnnotationItem[]>(
@@ -657,7 +660,7 @@ async function loadChapterAnnotations(bookId: string, chapterId: string) {
     chapterAnnotations.value = items
     const activeCount = items.filter((a) => a.status === 'open' || a.status === 'accepted').length
     openAnnotationCount.value = activeCount
-    if (activeCount > 0 && annotationFilter.value !== 'clean') {
+    if (activeCount > 0 && annotationFilter.value !== 'clean' && !isMobileViewport()) {
       showAnnotationRail.value = true
     }
   } catch {
@@ -708,7 +711,7 @@ function setDetail(d: Detail) {
     openAnnotationCount.value = d.openAnnotationCount ?? 0
     // Smart V2 default: blank chapter opens Director Storyboard; existing prose opens Manuscript & Annotations
     chapterMode.value = d.draft.text.trim() ? 'prose' : 'storyboard'
-    showAnnotationRail.value = (d.openAnnotationCount ?? 0) > 0
+    showAnnotationRail.value = !isMobileViewport() && (d.openAnnotationCount ?? 0) > 0
   }
   detail.value = d
   text.value = d.draft.text
@@ -1721,11 +1724,10 @@ function archiveRange() {
               class="v2-nav-search-desktop"
               :class="{ current: workPage === '全书检索' }"
               aria-label="全书检索"
+              title="全书检索 (Ctrl+K)"
               @click="openSearch"
             >
-              <UiIcon name="search" />
-              <span class="nav-label">检索</span>
-              <kbd class="nav-kbd" aria-hidden="true">Ctrl+K</kbd>
+              <UiIcon name="search" />检索
             </button>
             <button
               :class="{ current: workPage === '主编收件箱' }"
@@ -2259,6 +2261,7 @@ function archiveRange() {
               :draft-version="detail.draft.version"
               :active-annotation-id="activeAnnotationId"
               :pending-revision="pendingRevisionGraph"
+              :paper-theme="paperTheme"
               @locate="locateAnnotationQuote"
               @count-changed="(n) => (openAnnotationCount = n)"
               @annotations-changed="onAnnotationsChanged"
@@ -2267,6 +2270,7 @@ function archiveRange() {
               @graph-dispatched="(gid) => (activeV2GraphId = gid)"
               @revision-ready="handleRevisionReady"
               @open-revision="openRevisionModal"
+              @close="showAnnotationRail = false"
             />
           </div>
 

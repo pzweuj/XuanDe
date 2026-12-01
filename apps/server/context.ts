@@ -630,12 +630,12 @@ export function buildLengthAdjustPayload(
   return { payload, usedSources: [...usedSources] }
 }
 export function available(book: Book, cid: string) {
-  book.sync()
+  book.syncUpTo(cid)
   const missing = book.earlier(cid).filter((c) => c.archive !== 'ready')
   if (missing.length) fail(409, '请先归档或重建：' + missing.map((c) => c.title).join('、'))
 }
 export function sourceStamp(book: Book, cid: string) {
-  book.sync()
+  book.syncUpTo(cid)
   return hash(
     JSON.stringify(book.earlier(cid).map((c) => [c.id, c.revision, c.archive, c.endDay])) +
       JSON.stringify(book.facts(cid)),
@@ -717,14 +717,12 @@ const PUNCT_MAP: Record<string, string> = {
   '、': ',',
 }
 
-function findNormalizedSpan(text: string, target: string, normalizePunct: boolean): string | null {
-  let needle = ''
-  for (let i = 0; i < target.length; i++) {
-    const ch = target[i]
-    if (/\s/.test(ch)) continue
-    needle += normalizePunct ? (PUNCT_MAP[ch] ?? ch) : ch
-  }
-  if (needle.length < 4) return null
+interface NormalizedTextIndex {
+  norm: string
+  map: number[]
+}
+
+function buildNormalizedTextIndex(text: string, normalizePunct: boolean): NormalizedTextIndex {
   let norm = ''
   const map: number[] = []
   for (let i = 0; i < text.length; i++) {
@@ -733,12 +731,39 @@ function findNormalizedSpan(text: string, target: string, normalizePunct: boolea
     norm += normalizePunct ? (PUNCT_MAP[ch] ?? ch) : ch
     map.push(i)
   }
-  const idx = norm.indexOf(needle)
+  return { norm, map }
+}
+
+function findNormalizedSpan(
+  text: string,
+  target: string,
+  normalizePunct: boolean,
+  indexCache?: { raw?: NormalizedTextIndex; punct?: NormalizedTextIndex },
+): string | null {
+  let needle = ''
+  for (let i = 0; i < target.length; i++) {
+    const ch = target[i]
+    if (/\s/.test(ch)) continue
+    needle += normalizePunct ? (PUNCT_MAP[ch] ?? ch) : ch
+  }
+  if (needle.length < 4) return null
+  let indexed: NormalizedTextIndex
+  if (indexCache) {
+    if (normalizePunct) {
+      indexed = indexCache.punct ??= buildNormalizedTextIndex(text, true)
+    } else {
+      indexed = indexCache.raw ??= buildNormalizedTextIndex(text, false)
+    }
+  } else {
+    indexed = buildNormalizedTextIndex(text, normalizePunct)
+  }
+  const idx = indexed.norm.indexOf(needle)
   if (idx < 0) return null
-  return text.slice(map[idx], map[idx + needle.length - 1] + 1)
+  return text.slice(indexed.map[idx], indexed.map[idx + needle.length - 1] + 1)
 }
 
 export interface ArchiveSegment {
+  id?: string
   start: string
   time: string
   pov: string
@@ -841,28 +866,32 @@ export function resolveArchiveSegments(
   return { segments: resolvedSegments, starts }
 }
 
-export function findVerbatimEvidence(text: string, evidence: string): string | null {
+export function findVerbatimEvidence(
+  text: string,
+  evidence: string,
+  indexCache?: { raw?: NormalizedTextIndex; punct?: NormalizedTextIndex },
+): string | null {
   if (!evidence) return null
   if (text.includes(evidence)) return evidence
   const trimmed = evidence.trim()
   if (!trimmed) return null
   if (text.includes(trimmed)) return trimmed
-  const trimmedCompact = findNormalizedSpan(text, trimmed, false)
+  const trimmedCompact = findNormalizedSpan(text, trimmed, false, indexCache)
   if (trimmedCompact) return trimmedCompact
-  const trimmedPunct = findNormalizedSpan(text, trimmed, true)
+  const trimmedPunct = findNormalizedSpan(text, trimmed, true, indexCache)
   if (trimmedPunct) return trimmedPunct
   const stripped = trimmed.replace(/^[「『“"'《]+|[」』”"'》]+$/g, '').trim()
   if (stripped.length >= 2 && text.includes(stripped)) return stripped
-  const compactMatch = findNormalizedSpan(text, stripped, false)
+  const compactMatch = findNormalizedSpan(text, stripped, false, indexCache)
   if (compactMatch) return compactMatch
-  const punctMatch = findNormalizedSpan(text, stripped, true)
+  const punctMatch = findNormalizedSpan(text, stripped, true, indexCache)
   if (punctMatch) return punctMatch
   const ellipsisParts = stripped
     .split(/(?:……|\.{3,}|…)/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 4)
   if (ellipsisParts.length >= 2) {
-    const head = findVerbatimEvidence(text, ellipsisParts[0])
+    const head = findVerbatimEvidence(text, ellipsisParts[0], indexCache)
     if (head) {
       const headPos = text.indexOf(head)
       const tailZone = text.slice(headPos + head.length, headPos + 240)
@@ -1037,6 +1066,41 @@ export function buildArchiveExtractionUnits(
   return units.length ? units : [parts]
 }
 
+export const SINGLE_PASS_ARCHIVE_MAX_CHARS = 4500
+
+export function buildSinglePassArchivePrompt(factFormatText: string): string {
+  return (
+    '一次性完成按实际正文分场与正史/资产抽取，快速扫读并直接输出紧凑 JSON 对象（无需冗长推演）：' +
+    '{"segments":[{"id":"s1","start":"该场开头逐字引文（直接复制该场前10~25字，不加省略号）","time":"正文支持的日期或相对时间，不明填未知","pov":"视角人物"}],' +
+    '"facts":[...],"uses":[{"source":"前文状态ID","quote":"本章实际依赖该状态的逐字原句"}],' +
+    '"proposals":[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]]}。' +
+    'segments 第一项从正文首句开始，仅在明确时间跳转、地点切换或视角切换处分场，每项 id 依次为 s1、s2…。' +
+    'facts 中每项的 scene 填写对应的 segment id（如 "s1"），字段规则：' +
+    factFormatText +
+    ' proposals 每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}。前文索引仅用于关联，不充当新事实的证据。'
+  )
+}
+
+export function markConflictingFactsPending(records: RecordFact[]): void {
+  if (records.length < 2) return
+  const valuesByKey = new Map<string, Set<string>>()
+  for (const f of records) {
+    const key = `${f.scene}\0${f.kind}\0${f.subject}\0${f.key}`
+    let set = valuesByKey.get(key)
+    if (!set) {
+      set = new Set<string>()
+      valuesByKey.set(key, set)
+    }
+    set.add(f.value)
+  }
+  for (const f of records) {
+    const key = `${f.scene}\0${f.kind}\0${f.subject}\0${f.key}`
+    if ((valuesByKey.get(key)?.size ?? 0) > 1) {
+      f.status = 'pending'
+    }
+  }
+}
+
 export function verifyFacts(
   facts: Fact[],
   parts: { scene: string; text: string; day: number | null }[],
@@ -1045,12 +1109,24 @@ export function verifyFacts(
 ): RecordFact[] {
   const verified: RecordFact[] = []
   const unmatched: Fact[] = []
+  const partByScene = new Map(parts.map((p) => [p.scene, p]))
+  const partOrder = new Map(parts.map((p, i) => [p.scene, i]))
+  const normCaches = new Map<string, { raw?: NormalizedTextIndex; punct?: NormalizedTextIndex }>()
+  const getCache = (partText: string) => {
+    let c = normCaches.get(partText)
+    if (!c) {
+      c = {}
+      normCaches.set(partText, c)
+    }
+    return c
+  }
   for (const f of facts) {
-    let part = parts.find((p) => p.scene === f.scene)
-    let matched = part ? findVerbatimEvidence(part.text, f.evidence) : null
+    let part = partByScene.get(f.scene)
+    let matched = part ? findVerbatimEvidence(part.text, f.evidence, getCache(part.text)) : null
     if (!matched) {
       for (const candidate of parts) {
-        const hit = findVerbatimEvidence(candidate.text, f.evidence)
+        if (candidate === part) continue
+        const hit = findVerbatimEvidence(candidate.text, f.evidence, getCache(candidate.text))
         if (hit) {
           part = candidate
           matched = hit
@@ -1098,7 +1174,6 @@ export function verifyFacts(
     }
   }
   return verified.sort(
-    (a, b) =>
-      parts.findIndex((p) => p.scene === a.scene) - parts.findIndex((p) => p.scene === b.scene),
+    (a, b) => (partOrder.get(a.scene) ?? 0) - (partOrder.get(b.scene) ?? 0),
   )
 }

@@ -845,7 +845,7 @@ export class Book {
       this.db.prepare('INSERT OR REPLACE INTO pending VALUES(?,?,?)').run(ch.id, ch.revision, rid)
     return rid
   }
-  sync(cid?: string) {
+  sync(cid?: string, opts?: { upToPosition?: number }) {
     const query = 'SELECT chapter,previous,revision FROM pending'
     const pendingRows = (cid
       ? this.db.prepare(query + ' WHERE chapter=?').all(cid)
@@ -857,7 +857,12 @@ export class Book {
     const pendingByCh = pendingRows.length
       ? new Map(pendingRows.map((p) => [p.chapter, p]))
       : null
-    for (const ch of cid ? [this.chapter(cid)] : this.chapters()) {
+    const targets = cid
+      ? [this.chapter(cid)]
+      : opts?.upToPosition !== undefined
+        ? this.chapters().filter((c) => c.position <= opts.upToPosition!)
+        : this.chapters()
+    for (const ch of targets) {
       const path = this.path(ch)
       const stage = pendingByCh?.get(ch.id)
       // Finish a committed write after restart, preserving a competing external edit.
@@ -887,6 +892,41 @@ export class Book {
       }
       this.checked.set(ch.id, signature)
     }
+  }
+  syncUpTo(cid: string) {
+    const ch = this.chapter(cid)
+    this.sync(undefined, { upToPosition: ch.position })
+  }
+  reusableSceneSpans(
+    cid: string,
+    revision: string,
+    textLength: number,
+  ): Array<{ id: string; start: number; end: number; pov: string; time: string }> | null {
+    if (!revision || textLength <= 0) return null
+    const rows = this.db
+      .prepare('SELECT id,start,end,pov,time FROM scene_spans WHERE chapter=? AND revision=? ORDER BY start ASC')
+      .all(cid, revision) as Array<{
+      id: string
+      start: number
+      end: number
+      pov: string
+      time: string
+    }>
+    if (!rows.length) return null
+    const spans = rows.map((r) => ({
+      id: String(r.id),
+      start: Number(r.start),
+      end: Number(r.end),
+      pov: String(r.pov),
+      time: String(r.time),
+    }))
+    if (spans[0].start < 0 || spans[0].start > 160) return null
+    if (spans[spans.length - 1].end !== textLength) return null
+    for (let i = 0; i < spans.length; i++) {
+      if (spans[i].end <= spans[i].start) return null
+      if (i > 0 && spans[i].start !== spans[i - 1].end) return null
+    }
+    return spans
   }
   revHash(rid: string) {
     return this.db.prepare('SELECT hash FROM revisions WHERE id=?').get(rid)?.hash
@@ -1909,6 +1949,49 @@ export class Book {
   deleteAnnotation(aid: string) {
     const res = this.db.prepare('DELETE FROM annotations WHERE id=?').run(uid.parse(aid))
     if (!res.changes) fail(404, '批注不存在')
+  }
+  batchUpdateAnnotationsStatus(
+    cid: string,
+    ids: string[],
+    status: AnnotationStatus,
+  ): AnnotationRecord[] {
+    this.chapter(cid)
+    const uniqueIds = [...new Set(ids.map((x) => uid.parse(x)))]
+    if (!uniqueIds.length) return []
+    const now = Date.now()
+    const updateStmt = this.db.prepare(
+      'UPDATE annotations SET status=?, updated=? WHERE chapter=? AND id=?',
+    )
+    transaction(this.db, () => {
+      for (const aid of uniqueIds) {
+        updateStmt.run(status, now, cid, aid)
+      }
+    })
+    const placeholders = uniqueIds.map(() => '?').join(',')
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM annotations WHERE chapter=? AND id IN (${placeholders}) ORDER BY start_offset ASC, created ASC`,
+      )
+      .all(cid, ...uniqueIds)
+    return rows.map((r) => ({
+      id: String(r.id),
+      chapter: String(r.chapter),
+      draftHash: String(r.draft_hash),
+      source: String(r.source) as AnnotationSource,
+      quote: String(r.quote),
+      startOffset: Number(r.start_offset),
+      endOffset: Number(r.end_offset),
+      severity: (String(r.severity) || 'minor') as AnnotationRecord['severity'],
+      type: String(r.type),
+      issue: String(r.issue),
+      evidence: String(r.evidence),
+      suggestion: String(r.suggestion),
+      authorNote: String(r.author_note),
+      status: String(r.status) as AnnotationStatus,
+      runId: String(r.run_id),
+      created: Number(r.created),
+      updated: Number(r.updated),
+    }))
   }
   clearAiAnnotations(cid: string, sources: AnnotationSource[] = ['continuity', 'editor', 'storyboard']) {
     if (!sources.length) return

@@ -479,6 +479,25 @@ export interface ChiefMessage {
 }
 export type WorkflowNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 export type WorkflowGraphStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+export interface WorkflowNodeLiveState {
+  phase?:
+    | 'queued'
+    | 'connecting'
+    | 'thinking'
+    | 'tool'
+    | 'streaming'
+    | 'repairing'
+    | 'done'
+    | 'failed'
+    | 'cancelled'
+  model?: string
+  thinkingLevel?: string
+  thinkingChars?: number
+  outputChars?: number
+  toolDesc?: string
+  stepLabel?: string
+  updatedAt?: number
+}
 export interface WorkflowNode {
   id: string
   graphId: string
@@ -494,6 +513,7 @@ export interface WorkflowNode {
   startedAt: number | null
   finishedAt: number | null
   liveActivity?: string
+  liveState?: WorkflowNodeLiveState
 }
 export interface WorkflowGraph {
   id: string

@@ -172,6 +172,37 @@ test('V2 调度器：DAG 拓扑并行、章节写锁互斥、跨章并发不阻�
   assert.equal(archiveFinished, true)
   assert.deepEqual(waited, ['第一章'])
   assert.deepEqual(waitedTitles, ['第一章'])
+
+  // 4. Node liveState telemetry propagation & cleanup on finish
+  let observedLiveState: any = null
+  const gLive = scheduler.startGraph(book, {
+    kind: 'live_probe',
+    chapter: ch1.id,
+    nodes: [
+      {
+        nodeKey: 'sub_writer',
+        role: 'writer',
+        label: '执笔子Agent',
+        run: async (ctx) => {
+          ctx.setActivity('正在起草第 1 场…')
+          ctx.setLiveState({ phase: 'thinking', model: 'demo-model', thinkingChars: 320 })
+          observedLiveState = scheduler.getGraph(book, ctx.graphId).nodes[0].liveState
+          await delay(10)
+          return { ok: true }
+        },
+      },
+    ],
+  })
+  await gLive.done
+  assert.equal(observedLiveState?.phase, 'thinking')
+  assert.equal(observedLiveState?.model, 'demo-model')
+  assert.equal(observedLiveState?.thinkingChars, 320)
+  const finishedGraph = scheduler.getGraph(book, gLive.graphId)
+  assert.equal(finishedGraph.nodes[0].liveState, undefined, '节点完成后应清理运行期 liveState')
+  assert.ok(
+    finishedGraph.nodes[0].startedAt && finishedGraph.nodes[0].finishedAt,
+    '节点应记录 startedAt 与 finishedAt 供展示运行耗时',
+  )
 })
 
 test('V2 调度器：网关并发 Semaphore 限流、单节点失败重试与取消恢复', async (t) => {

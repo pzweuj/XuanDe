@@ -31,11 +31,14 @@ import {
   buildLengthAdjustPayload,
   buildPlannerPayload,
   buildRevisionPayload,
+  buildSinglePassArchivePrompt,
   compactFacts,
   findVerbatimEvidence,
+  markConflictingFactsPending,
   material,
   resolveArchiveSegments,
   resolveChapterWordBudget,
+  SINGLE_PASS_ARCHIVE_MAX_CHARS,
   sourceStamp,
   splitReviewChunks,
   verifyFacts,
@@ -224,24 +227,30 @@ export class Jobs {
     if (!ids.length) return []
     const valid = ids.map((x) => uid.parse(x))
     const chapters = new Map(book.chapters().map((c) => [c.id, c.title]))
-    return valid
-      .map((rid) =>
-        book.db
-          .prepare('SELECT id,chapter,kind,status,stage,error,result,created FROM runs WHERE id=?')
-          .get(rid),
+    const placeholders = valid.map(() => '?').join(',')
+    const rows = book.db
+      .prepare(
+        `SELECT id,chapter,kind,status,stage,error,result,created FROM runs WHERE id IN (${placeholders})`,
       )
-      .filter(Boolean)
-      .map((r) => ({
-        id: String(r!.id),
-        chapter: String(r!.chapter),
-        chapterTitle: chapters.get(String(r!.chapter)) ?? '',
-        kind: String(r!.kind),
-        status: String(r!.status),
-        stage: String(r!.stage),
-        error: String(r!.error),
-        result: r!.result ? JSON.parse(String(r!.result)) : null,
-        created: Number(r!.created),
-      }))
+      .all(...valid)
+    const byId = new Map(rows.map((r) => [String(r.id), r]))
+    return valid
+      .map((rid) => byId.get(rid))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r))
+      .map((r) => {
+        const live = this.liveStreams.get(String(r.id))
+        return {
+          id: String(r.id),
+          chapter: String(r.chapter),
+          chapterTitle: chapters.get(String(r.chapter)) ?? '',
+          kind: String(r.kind),
+          status: live ? live.status : String(r.status),
+          stage: live ? live.stage : String(r.stage),
+          error: live ? live.error : String(r.error),
+          result: r.result ? JSON.parse(String(r.result)) : null,
+          created: Number(r.created),
+        }
+      })
   }
   get(book: Book, rid: string, compact = false) {
     const row =
@@ -272,7 +281,8 @@ export class Jobs {
     }
   }
   start(book: Book, cid: string, input: Input, orderedArchive = false) {
-    book.sync()
+    if (input.kind === 'archive') book.syncUpTo(cid)
+    else book.sync()
     const chapter = book.chapter(cid)
     if (input.kind === 'archive') {
       if (!chapter.revision) fail(409, '请先定稿')
@@ -433,7 +443,8 @@ export class Jobs {
     signal: AbortSignal,
     delegatedScenes?: Scene[],
   ): Promise<any> {
-    book.sync()
+    if (input.kind === 'archive') book.syncUpTo(cid)
+    else book.sync()
     const ch = book.chapter(cid)
     const skippedArchive = { revision, skipped: true, reason: '已有新版，本次归档已跳过' }
     if (input.kind === 'archive' && ch.revision !== revision) return skippedArchive
@@ -824,52 +835,6 @@ export class Jobs {
             aliases: c.aliases,
           }))
       const characterDirectory = filterDirectory(text)
-      stage('从定稿识别场景')
-      const segmentSchema = z
-        .array(z.object({ start: label, time: z.string().max(120), pov: label }))
-        .min(1)
-        .max(100)
-      const {
-        data: { segments, starts },
-      } = await call(
-        'archivist',
-        {
-          task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
-          characterDirectory,
-          text,
-        },
-        {
-          maxThinkingLevel: 'low',
-          maxTokens: 4096,
-          validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
-        },
-      )
-      const markers = segments.map((s, i) => ({
-        ...s,
-        id: scenes[i]?.id ?? id(),
-        goal: '归档',
-        characters: [],
-        topics: [],
-        visible: [],
-      }))
-      for (let i = 0; i < markers.length; i++) {
-        const marker = markers[i]
-        const previous = book.db
-          .prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
-          .get(revision, starts[i])
-        if (previous) marker.id = String(previous.id)
-        const override = book.db
-          .prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
-          .get(revision, marker.id)
-        if (override) marker.time = String(override.time)
-      }
-      const times = book.sceneDays(cid, markers)
-      const parts = markers.map((s, i) => ({
-        scene: s.id,
-        text: text.slice(starts[i], starts[i + 1]),
-        day: times[i],
-      }))
-      stage('核对原文证据')
       const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
       const validSourceIds = new Set<string>()
 
@@ -894,161 +859,308 @@ export class Jobs {
           proposals: safeProposalList.optional().default([]),
         }),
       ])
-      const archiveTaskPrompt =
-        factFormat +
-        ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
+      const singlePassFactSchema = factSchema.extend({
+        scene: z.string().trim().min(1).max(64).default('s1'),
+      })
+      const singlePassSegmentSchema = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        start: label,
+        time: z.string().max(120),
+        pov: label,
+      })
+      const combinedArchiveSchema = z.object({
+        segments: z.array(singlePassSegmentSchema).min(1).max(100),
+        facts: z.array(singlePassFactSchema).max(500).default([]),
+        uses: z.array(z.object({ source: label, quote: label })).max(500).default([]),
+        proposals: safeProposalList.optional().default([]),
+      })
 
+      const prevSpanStmt = book.db.prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
+      const overrideStmt = book.db.prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
+
+      const buildMarkers = (
+        rawSegments: Array<{ id?: string; start?: string; time: string; pov: string }>,
+        rawStarts: number[],
+        presetIds?: string[],
+      ) => {
+        const idMap = new Map<string, string>()
+        const markers = rawSegments.map((s, i) => ({
+          start: s.start ?? '',
+          time: s.time,
+          pov: s.pov,
+          id: presetIds?.[i] ?? scenes[i]?.id ?? id(),
+          goal: '归档',
+          characters: [] as string[],
+          topics: [] as string[],
+          visible: [] as string[],
+        }))
+        for (let i = 0; i < markers.length; i++) {
+          const marker = markers[i]
+          if (!presetIds?.[i]) {
+            const previous = prevSpanStmt.get(revision, rawStarts[i])
+            if (previous) marker.id = String(previous.id)
+          }
+          const override = overrideStmt.get(revision, marker.id)
+          if (override) marker.time = String(override.time)
+          if (rawSegments[i].id) idMap.set(rawSegments[i].id!, marker.id)
+          idMap.set(`s${i + 1}`, marker.id)
+          idMap.set(String(i + 1), marker.id)
+          idMap.set(marker.id, marker.id)
+        }
+        const times = book.sceneDays(cid, markers)
+        const parts = markers.map((s, i) => ({
+          scene: s.id,
+          text: text.slice(rawStarts[i], rawStarts[i + 1]),
+          day: times[i],
+        }))
+        return { markers, times, parts, idMap }
+      }
+
+      let starts: number[] = []
+      let markers: ReturnType<typeof buildMarkers>['markers'] = []
+      let times: (number | null)[] = []
+      let parts: Array<{ scene: string; text: string; day: number | null }> = []
       let extracted: {
         facts: z.infer<typeof factList>
         uses: { source: string; quote: string }[]
         proposals: z.infer<typeof proposalItemSchema>[]
-      }
-      let records: RecordFact[]
+      } = { facts: [], uses: [], proposals: [] }
+      let records: RecordFact[] = []
+      let combinedDone = false
 
-      const units = buildArchiveExtractionUnits(parts)
-
-      if (units.length > 1) {
-        // Long chapters or oversized scenes: extract per bounded unit with concurrency to keep reasoning & JSON short.
-        const concurrency = Math.min(3, units.length)
-        const sceneResults: {
-          extracted: typeof extracted
-          records: RecordFact[]
-        }[] = new Array(units.length)
-        let nextIdx = 0
-        const worker = async () => {
-          while (true) {
-            const idx = nextIdx++
-            if (idx >= units.length) break
-            const unit = units[idx]
-            const unitText = unit.map((p) => p.text).join('\n')
-            const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
-            for (const s of unitSources) validSourceIds.add(s.id)
-            const { data } = await call(
-              'archivist',
-              {
-                task: archiveTaskPrompt,
-                characterDirectory: filterDirectory(unitText),
-                parts: unit,
-                sources: unitSources,
-              },
-              {
-                maxTokens: 6144,
-                validate: (t) => {
-                  const parsed = archiveAnswerSchema.parse(jsonResult(t))
-                  return {
-                    extracted: parsed,
-                    records: verifyFacts(parsed.facts, unit, cid, revision),
-                  }
-                },
-              },
-            )
-            sceneResults[idx] = data
-          }
-        }
-        await Promise.all(Array.from({ length: concurrency }, () => worker()))
-        const mergedFacts: z.infer<typeof factList> = []
-        const mergedUses: { source: string; quote: string }[] = []
-        const seenUses = new Set<string>()
-        const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
-        const seenProposals = new Set<string>()
-        const mergedRecords: RecordFact[] = []
-        const seenRecords = new Set<string>()
-        for (const item of sceneResults) {
-          mergedFacts.push(...item.extracted.facts)
-          for (const u of item.extracted.uses) {
-            const key = `${u.source}\0${u.quote}`
-            if (!seenUses.has(key)) {
-              seenUses.add(key)
-              mergedUses.push(u)
-            }
-          }
-          for (const p of item.extracted.proposals ?? []) {
-            const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
-            const key = `${p.kind}\0${nameKey}`
-            if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
-              if (nameKey) seenProposals.add(key)
-              mergedProposals.push(p)
-            }
-          }
-          for (const rec of item.records) {
-            if (!seenRecords.has(rec.id)) {
-              seenRecords.add(rec.id)
-              mergedRecords.push(rec)
-            }
-          }
-        }
-        extracted = { facts: mergedFacts, uses: mergedUses, proposals: mergedProposals }
-        records = mergedRecords
-      } else {
+      const cachedSpans = book.reusableSceneSpans(cid, revision, text.length)
+      if (cachedSpans) {
+        starts = cachedSpans.map((s) => s.start)
+        const built = buildMarkers(
+          cachedSpans.map((s) => ({ time: s.time, pov: s.pov })),
+          starts,
+          cachedSpans.map((s) => s.id),
+        )
+        markers = built.markers
+        times = built.times
+        parts = built.parts
+      } else if (text.length <= SINGLE_PASS_ARCHIVE_MAX_CHARS) {
+        stage('单轮分场与提取正史')
         const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
         for (const s of sources) validSourceIds.add(s.id)
-        const res = await call(
+        const segmentSchema = z.array(singlePassSegmentSchema).min(1).max(100)
+        const { data } = await call(
           'archivist',
           {
-            task: archiveTaskPrompt,
+            task: buildSinglePassArchivePrompt(factFormat),
             characterDirectory,
-            parts,
+            text,
             sources,
           },
           {
+            maxThinkingLevel: 'low',
+            maxTokens: 8192,
             validate: (t) => {
-              const parsed = archiveAnswerSchema.parse(jsonResult(t))
-              return { extracted: parsed, records: verifyFacts(parsed.facts, parts, cid, revision) }
+              const raw = jsonResult(t)
+              if (Array.isArray(raw)) {
+                const segs = segmentSchema.parse(raw)
+                return { mode: 'segments_only' as const, ...resolveArchiveSegments(text, segs) }
+              }
+              const parsed = combinedArchiveSchema.parse(raw)
+              const resolved = resolveArchiveSegments(text, parsed.segments)
+              const built = buildMarkers(resolved.segments, resolved.starts)
+              const remappedFacts = parsed.facts.map((f) => ({
+                ...f,
+                scene: built.idMap.get(f.scene) ?? built.markers[0].id,
+              }))
+              const verified = verifyFacts(remappedFacts, built.parts, cid, revision)
+              return {
+                mode: 'combined' as const,
+                starts: resolved.starts,
+                markers: built.markers,
+                times: built.times,
+                parts: built.parts,
+                records: verified,
+                uses: parsed.uses,
+                proposals: parsed.proposals,
+              }
             },
           },
         )
-        extracted = res.data.extracted
-        records = res.data.records
-      }
-      for (const f of records) {
-        if (
-          records.some(
-            (other) =>
-              other.scene === f.scene &&
-              other.kind === f.kind &&
-              other.subject === f.subject &&
-              other.key === f.key &&
-              other.value !== f.value,
-          )
+        if (data.mode === 'combined') {
+          starts = data.starts
+          markers = data.markers
+          times = data.times
+          parts = data.parts
+          records = data.records
+          extracted = { facts: data.records, uses: data.uses, proposals: data.proposals }
+          combinedDone = true
+        } else {
+          starts = data.starts
+          const built = buildMarkers(data.segments, starts)
+          markers = built.markers
+          times = built.times
+          parts = built.parts
+        }
+      } else {
+        stage('从定稿识别场景')
+        const segmentSchema = z.array(singlePassSegmentSchema).min(1).max(100)
+        const {
+          data: { segments, starts: resolvedStarts },
+        } = await call(
+          'archivist',
+          {
+            task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
+            characterDirectory,
+            text,
+          },
+          {
+            maxThinkingLevel: 'low',
+            maxTokens: 4096,
+            validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
+          },
         )
-          f.status = 'pending'
+        starts = resolvedStarts
+        const built = buildMarkers(segments, starts)
+        markers = built.markers
+        times = built.times
+        parts = built.parts
       }
+
+      if (!combinedDone) {
+        stage('核对原文证据')
+        const archiveTaskPrompt =
+          factFormat +
+          ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
+
+        const units = buildArchiveExtractionUnits(parts)
+
+        if (units.length > 1) {
+          // Long chapters or oversized scenes: extract per bounded unit with concurrency to keep reasoning & JSON short.
+          const concurrency = Math.min(4, units.length)
+          const sceneResults: {
+            extracted: typeof extracted
+            records: RecordFact[]
+          }[] = new Array(units.length)
+          let nextIdx = 0
+          const worker = async () => {
+            while (true) {
+              const idx = nextIdx++
+              if (idx >= units.length) break
+              const unit = units[idx]
+              const unitText = unit.map((p) => p.text).join('\n')
+              const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
+              for (const s of unitSources) validSourceIds.add(s.id)
+              const { data } = await call(
+                'archivist',
+                {
+                  task: archiveTaskPrompt,
+                  characterDirectory: filterDirectory(unitText),
+                  parts: unit,
+                  sources: unitSources,
+                },
+                {
+                  maxThinkingLevel: 'low',
+                  maxTokens: 6144,
+                  validate: (t) => {
+                    const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                    return {
+                      extracted: parsed,
+                      records: verifyFacts(parsed.facts, unit, cid, revision),
+                    }
+                  },
+                },
+              )
+              sceneResults[idx] = data
+            }
+          }
+          await Promise.all(Array.from({ length: concurrency }, () => worker()))
+          const mergedFacts: z.infer<typeof factList> = []
+          const mergedUses: { source: string; quote: string }[] = []
+          const seenUses = new Set<string>()
+          const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
+          const seenProposals = new Set<string>()
+          const mergedRecords: RecordFact[] = []
+          const seenRecords = new Set<string>()
+          for (const item of sceneResults) {
+            mergedFacts.push(...item.extracted.facts)
+            for (const u of item.extracted.uses) {
+              const key = `${u.source}\0${u.quote}`
+              if (!seenUses.has(key)) {
+                seenUses.add(key)
+                mergedUses.push(u)
+              }
+            }
+            for (const p of item.extracted.proposals ?? []) {
+              const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
+              const key = `${p.kind}\0${nameKey}`
+              if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
+                if (nameKey) seenProposals.add(key)
+                mergedProposals.push(p)
+              }
+            }
+            for (const rec of item.records) {
+              if (!seenRecords.has(rec.id)) {
+                seenRecords.add(rec.id)
+                mergedRecords.push(rec)
+              }
+            }
+          }
+          extracted = { facts: mergedFacts, uses: mergedUses, proposals: mergedProposals }
+          records = mergedRecords
+        } else {
+          const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+          for (const s of sources) validSourceIds.add(s.id)
+          const res = await call(
+            'archivist',
+            {
+              task: archiveTaskPrompt,
+              characterDirectory,
+              parts,
+              sources,
+            },
+            {
+              maxThinkingLevel: 'low',
+              validate: (t) => {
+                const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                return { extracted: parsed, records: verifyFacts(parsed.facts, parts, cid, revision) }
+              },
+            },
+          )
+          extracted = res.data.extracted
+          records = res.data.records
+        }
+      }
+      markConflictingFactsPending(records)
       book.sync(cid)
       if (book.chapter(cid).revision !== revision) return skippedArchive
       check()
       let proposalsCreated = 0
+      const delDepStmt = book.db.prepare(
+        'DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?',
+      )
+      const insDepStmt = book.db.prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+      const insSpanStmt = book.db.prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
+      const insFactStmt = book.db.prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
       const committed = transaction(book.db, () => {
         if (book.chapter(cid).revision !== revision) return false
         for (const dep of book.deps(cid))
           if (!text.includes(String(dep.excerpt)))
-            book.db
-              .prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
-              .run(cid, dep.source, dep.excerpt)
+            delDepStmt.run(cid, dep.source, dep.excerpt)
         for (const dep of extracted.uses)
           if (text.includes(dep.quote) && validSourceIds.has(dep.source))
-            book.db
-              .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
-              .run(cid, dep.source, dep.quote)
+            insDepStmt.run(cid, dep.source, dep.quote)
         book.db.prepare('DELETE FROM scene_spans WHERE revision=?').run(revision)
         markers.forEach((s, i) =>
-          book.db
-            .prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
-            .run(
-              cid,
-              revision,
-              s.id,
-              starts[i],
-              starts[i + 1] ?? text.length,
-              s.pov,
-              s.time,
-              times[i],
-            ),
+          insSpanStmt.run(
+            cid,
+            revision,
+            s.id,
+            starts[i],
+            starts[i + 1] ?? text.length,
+            s.pov,
+            s.time,
+            times[i],
+          ),
         )
         book.db.prepare('DELETE FROM facts WHERE chapter=? AND revision=?').run(cid, revision)
         for (const f of records)
-          book.db
-            .prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
-            .run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
+          insFactStmt.run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
         book.db
           .prepare(
             "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=? AND revision=?",

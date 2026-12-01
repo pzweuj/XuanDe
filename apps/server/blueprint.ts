@@ -100,23 +100,40 @@ export class BlueprintService {
     signal: AbortSignal,
     validate: (text: string) => T,
     withSlot: <R>(gw: string, maxConc: number | undefined, fn: () => Promise<R>) => Promise<R>,
+    ctx?: import('./scheduler.js').NodeContext,
   ): Promise<T> {
     const cfg = this.settings.profile(role)
     const sys = systemText(role, cfg, '', this.settings.rolePrompt(role))
     const msg = JSON.stringify(payload)
-    const res = await withSlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, () =>
-      runAgent<T>(cfg, sys, msg, signal, {
+    const thinkingLevel = this.settings.roleThinking(role)
+    const res = await withSlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, () => {
+      ctx?.setLiveState({
+        phase: 'connecting',
+        model: cfg.model,
+        thinkingLevel,
+        thinkingChars: 0,
+        outputChars: 0,
+      })
+      return runAgent<T>(cfg, sys, msg, signal, {
         temperature: roleTemperatures[role],
         maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
         timeoutSec: cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
-        thinkingLevel: this.settings.roleThinking(role),
+        thinkingLevel,
         cacheRetention: 'short',
         sessionId: `xuande:${book.bookId}:${role}:${cfg.id}`,
         tools: [],
         maxTurns: 2,
         validate,
-      }),
-    )
+        onActivity: (evt) => {
+          ctx?.setLiveState({
+            phase: evt.phase,
+            ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
+            ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
+            ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
+          })
+        },
+      })
+    })
     return res.data
   }
 
@@ -169,6 +186,7 @@ export class BlueprintService {
             ctx.signal,
             (t) => blueprintPlanSchema.parse(jsonResult(t)),
             ctx.withGatewaySlot,
+            ctx,
           )
 
           let volumesCreated = 0
@@ -318,6 +336,7 @@ export class BlueprintService {
                     return Array.isArray(data) ? data : data.chapters
                   },
                   ctx.withGatewaySlot,
+                  ctx,
                 )
 
                 const writtenInBatch: Array<{ title: string; outline: string }> = []
@@ -471,6 +490,7 @@ export class BlueprintService {
               return Array.isArray(data) ? data : data.chapters
             },
             ctx.withGatewaySlot,
+            ctx,
           )
 
           const written: Array<{ title: string; outline: string }> = []

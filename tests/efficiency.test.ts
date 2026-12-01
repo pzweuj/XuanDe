@@ -1494,3 +1494,133 @@ test('长章静默归档分段并发抽取、单章定稿隔离 sync 与批量�
   assert.equal(book.lore().filter((l) => l.title === '黑水渡铁令').length, 1, '重复词条提案应去重仅建档一次')
   assert.ok(book.auditLogs(ch2.id).length >= extractCalls, '正史与词条审计日志应完整落库')
 })
+
+test('归档提速：中短章单轮合并分场与抽取（1次LLM调用）+ stale重建复用scene_spans跳过分场', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-fast-archive-'))
+  let combinedCalls = 0
+  let step2Calls = 0
+
+  const gw = await gateway(({ payload }) => {
+    if (payload?.task?.includes('按实际正文分场') && payload?.sources !== undefined) {
+      combinedCalls++
+      const text = String(payload.text)
+      return JSON.stringify({
+        segments: [{ id: 's1', start: text.slice(0, 12), time: '次日清晨', pov: '林远' }],
+        facts: [
+          {
+            scene: 's1',
+            kind: 'event',
+            subject: '林远',
+            key: '拿到铜钥',
+            value: '林远在渡口拾获旧铜钥',
+            evidence: '拾起一枚生锈的铜钥',
+            topics: ['渡口', '铜钥'],
+            certainty: 'explicit',
+            audience: 'visible',
+            action: 'set',
+            windowDays: null,
+          },
+        ],
+        uses: [],
+        proposals: [
+          {
+            kind: 'lore',
+            mode: 'create',
+            reason: '关键信物',
+            evidence: '拾起一枚生锈的铜钥',
+            data: { title: '旧铜钥', category: 'item', summary: '渡口遗落的铜钥匙', visibility: 'public' },
+          },
+        ],
+      })
+    }
+    if (payload?.parts) {
+      step2Calls++
+      const part = payload.parts[0]
+      return JSON.stringify({
+        facts: [
+          {
+            scene: part.scene,
+            kind: 'event',
+            subject: '林远',
+            key: '重检铜钥',
+            value: '林远确认铜钥刻有编号',
+            evidence: '拾起一枚生锈的铜钥',
+            topics: ['铜钥'],
+            certainty: 'explicit',
+            audience: 'visible',
+            action: 'set',
+            windowDays: null,
+          },
+        ],
+        uses: [],
+        proposals: [],
+      })
+    }
+    return 'OK'
+  })
+
+  const service = await buildApp(join(dir, 'data'), 'fast-archive-pw')
+  t.after(async () => {
+    await service.app.close()
+    await gw.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const { app, library, scheduler, jobs } = service
+  const login = await app.inject({ method: 'POST', url: '/api/login', payload: { password: 'fast-archive-pw' } })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+  const req = async (method: 'GET' | 'POST' | 'PUT', url: string, payload?: unknown) => {
+    const r = await app.inject({ method, url: '/api' + url, headers: { cookie }, payload })
+    assert.equal(r.statusCode, 200, `${method} ${url} failed: ${r.body}`)
+    return r.json()
+  }
+
+  const g = await req('POST', '/settings/gateways', { name: 'GW', url: gw.url, protocol: 'chat', maxConcurrency: 3 })
+  await req('POST', '/settings/models', { gateway: g.id, name: 'Arch', model: 'arch-single', prompt: '' })
+  const { id: bid } = await req('POST', '/books', { title: '单轮归档测试' })
+  const book = library.get(bid)
+  const ch1 = book.add('第一章', '第一卷')
+  const ch2 = book.add('第二章', '第一卷')
+
+  // 1. V2 complete_archive on a normal chapter finishes in ONE single LLM call!
+  const text1 = '晨雾未散，林远沿着湿滑的木栈道走到渡口边，弯腰拾起一枚生锈的铜钥，指腹摸到上面斑驳的刻痕。'
+  const d1 = await req('PUT', `/books/${bid}/chapters/${ch1.id}/draft`, { text: text1, base: '', version: '' })
+  const comp1 = await req('POST', `/books/${bid}/chapters/${ch1.id}/complete`, d1)
+  assert.ok(comp1.graphId)
+  await scheduler.waitGraph(comp1.graphId)
+
+  const g1 = await req('GET', `/books/${bid}/workflows/${comp1.graphId}`)
+  assert.equal(g1.status, 'done')
+  const extractNode1 = g1.nodes.find((n: any) => n.nodeKey === 'archivist_extract')
+  assert.equal(extractNode1.result.singlePass, true, '中短章应走单轮合并归档')
+  assert.equal(combinedCalls, 1, '第1章仅需1次LLM调用完成分场+抽取')
+  assert.equal(step2Calls, 0, '单轮合并成功后不应发起第2步调用')
+  assert.equal(book.chapter(ch1.id).archive, 'ready')
+  assert.equal(book.facts().length, 1)
+  assert.equal(book.lore().filter((l) => l.title === '旧铜钥').length, 1)
+
+  // 2. Legacy batch archive (workflows.ts) on ch2 also finishes in ONE single LLM call!
+  const text2 = '次日午后，林远回到渡口，再次拾起一枚生锈的铜钥对照账簿。'
+  const d2 = await req('PUT', `/books/${bid}/chapters/${ch2.id}/draft`, { text: text2, base: '', version: '' })
+  book.finalize(ch2.id, d2.text, '')
+  const range = await req('POST', `/books/${bid}/archive-range`, { first: ch2.id, last: ch2.id })
+  assert.equal(range.ids.length, 1)
+  await jobs.tail
+  const job2 = await req('GET', `/books/${bid}/jobs/${range.ids[0]}`)
+  assert.equal(job2.status, 'done', job2.error)
+  assert.equal(combinedCalls, 2, '按章归档中短章同样仅需1次LLM调用')
+  assert.equal(step2Calls, 0)
+  assert.equal(book.chapter(ch2.id).archive, 'ready')
+
+  // 3. Mark ch2 stale (without changing ch2 revision) -> re-archive reuses cached scene_spans and skips Step 1!
+  book.invalidate(book.chapter(ch2.id).position)
+  assert.equal(book.chapter(ch2.id).archive, 'stale')
+  const beforeCombined = combinedCalls
+  const rangeRebuild = await req('POST', `/books/${bid}/archive-range`, { first: ch2.id, last: ch2.id })
+  await jobs.tail
+  const jobRebuild = await req('GET', `/books/${bid}/jobs/${rangeRebuild.ids[0]}`)
+  assert.equal(jobRebuild.status, 'done', jobRebuild.error)
+  assert.equal(combinedCalls, beforeCombined, 'stale重建且revision未变时应复用scene_spans跳过第1步分场')
+  assert.equal(step2Calls, 1, '复用scene_spans后直接执行第2步抽取')
+  assert.equal(book.chapter(ch2.id).archive, 'ready')
+})

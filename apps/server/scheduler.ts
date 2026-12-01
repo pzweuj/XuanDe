@@ -6,6 +6,26 @@ import { fail, id, uid } from './util.js'
 export type WorkflowNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 export type WorkflowGraphStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
 
+export interface WorkflowNodeLiveState {
+  phase?:
+    | 'queued'
+    | 'connecting'
+    | 'thinking'
+    | 'tool'
+    | 'streaming'
+    | 'repairing'
+    | 'done'
+    | 'failed'
+    | 'cancelled'
+  model?: string
+  thinkingLevel?: string
+  thinkingChars?: number
+  outputChars?: number
+  toolDesc?: string
+  stepLabel?: string
+  updatedAt?: number
+}
+
 export interface WorkflowNodeRecord {
   id: string
   graphId: string
@@ -21,6 +41,7 @@ export interface WorkflowNodeRecord {
   startedAt: number | null
   finishedAt: number | null
   liveActivity?: string
+  liveState?: WorkflowNodeLiveState
 }
 
 export interface WorkflowGraphRecord {
@@ -43,6 +64,7 @@ export interface NodeContext {
   results: ReadonlyMap<string, Record<string, unknown>>
   setInputSummary: (text: string) => void
   setActivity: (text: string) => void
+  setLiveState: (patch: Partial<WorkflowNodeLiveState>) => void
   recordCallId: (callId: number) => void
   skipNode: (nodeKey: string, reason?: string) => void
   withGatewaySlot: <T>(
@@ -259,6 +281,7 @@ interface ActiveGraphHandle {
   controller: AbortController
   promise: Promise<void>
   liveActivities: Map<string, string>
+  liveStates: Map<string, WorkflowNodeLiveState>
 }
 
 export class WorkflowScheduler {
@@ -485,6 +508,8 @@ export class WorkflowScheduler {
   ): Promise<void> {
     const controller = new AbortController()
     const liveActivities = new Map<string, string>()
+    const liveStates = new Map<string, WorkflowNodeLiveState>()
+    const lastLiveEmitAt = new Map<string, number>()
     this.activeBooks.set(book.bookId, (this.activeBooks.get(book.bookId) ?? 0) + 1)
 
     const emitUpdate = () => {
@@ -590,6 +615,21 @@ export class WorkflowScheduler {
                 liveActivities.set(nodeSpec.nodeKey, text)
                 emitUpdate()
               },
+              setLiveState: (patch: Partial<WorkflowNodeLiveState>) => {
+                const prev = liveStates.get(nodeSpec.nodeKey) ?? {}
+                const now = Date.now()
+                const next: WorkflowNodeLiveState = { ...prev, ...patch, updatedAt: now }
+                liveStates.set(nodeSpec.nodeKey, next)
+                const phaseChanged = patch.phase !== undefined && patch.phase !== prev.phase
+                const toolChanged = patch.toolDesc !== undefined && patch.toolDesc !== prev.toolDesc
+                const modelChanged = patch.model !== undefined && patch.model !== prev.model
+                const stepChanged = patch.stepLabel !== undefined && patch.stepLabel !== prev.stepLabel
+                const lastAt = lastLiveEmitAt.get(nodeSpec.nodeKey) ?? 0
+                if (phaseChanged || toolChanged || modelChanged || stepChanged || now - lastAt >= 400) {
+                  lastLiveEmitAt.set(nodeSpec.nodeKey, now)
+                  emitUpdate()
+                }
+              },
               recordCallId: (callId: number) => {
                 callIds.push(callId)
                 book.db
@@ -610,6 +650,8 @@ export class WorkflowScheduler {
                 results.set(nodeSpec.nodeKey, res)
                 statuses.set(nodeSpec.nodeKey, 'done')
                 liveActivities.delete(nodeSpec.nodeKey)
+                liveStates.delete(nodeSpec.nodeKey)
+                lastLiveEmitAt.delete(nodeSpec.nodeKey)
                 book.db
                   .prepare(
                     "UPDATE workflow_nodes SET status='done',result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
@@ -628,6 +670,8 @@ export class WorkflowScheduler {
                 }
                 statuses.set(nodeSpec.nodeKey, 'failed')
                 liveActivities.delete(nodeSpec.nodeKey)
+                liveStates.delete(nodeSpec.nodeKey)
+                lastLiveEmitAt.delete(nodeSpec.nodeKey)
                 book.db
                   .prepare(
                     "UPDATE workflow_nodes SET status='failed',error=?,result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
@@ -723,14 +767,16 @@ export class WorkflowScheduler {
       }
     }
 
-    const promise = runBody()
-    this.activeGraphs.set(graphId, {
+    const handle: ActiveGraphHandle = {
       bookId: book.bookId,
       controller,
-      promise,
+      promise: Promise.resolve(),
       liveActivities,
-    })
-    return promise
+      liveStates,
+    }
+    this.activeGraphs.set(graphId, handle)
+    handle.promise = runBody()
+    return handle.promise
   }
 
   cancelGraph(graphId: string): boolean {
@@ -762,6 +808,7 @@ export class WorkflowScheduler {
         startedAt: r.started_at === null ? null : Number(r.started_at),
         finishedAt: r.finished_at === null ? null : Number(r.finished_at),
         liveActivity: handle?.liveActivities.get(String(r.node_key)),
+        liveState: handle?.liveStates.get(String(r.node_key)),
       }))
     return {
       id: String(g.id),

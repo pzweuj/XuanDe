@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { api, workflowKindNames, type WorkflowGraph, type WorkflowNode } from './client'
+import {
+  api,
+  roleNames,
+  thinkingLevelNames,
+  workflowKindNames,
+  type ThinkingLevel,
+  type WorkflowGraph,
+  type WorkflowNode,
+} from './client'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
@@ -25,7 +33,9 @@ const inspectNodeKey = ref('')
 const cancelling = ref(false)
 const retrying = ref(false)
 const retryErr = ref('')
+const now = ref(Date.now())
 let es: EventSource | null = null
+let ticker: ReturnType<typeof setInterval> | undefined
 let notifiedTerminal = false
 
 const retryableKinds = new Set([
@@ -42,6 +52,27 @@ const canRetry = computed(
     retryableKinds.has(graph.value!.kind) &&
     ['failed', 'cancelled', 'interrupted'].includes(graph.value!.status),
 )
+
+const isRunning = computed(() =>
+  Boolean(graph.value && ['queued', 'running'].includes(graph.value.status)),
+)
+
+function syncTicker() {
+  if (isRunning.value) {
+    if (!ticker) {
+      now.value = Date.now()
+      ticker = setInterval(() => {
+        now.value = Date.now()
+      }, 1000)
+    }
+  } else if (ticker) {
+    clearInterval(ticker)
+    ticker = undefined
+    now.value = Date.now()
+  }
+}
+
+watch(isRunning, syncTicker, { immediate: true })
 
 function closeStream() {
   if (es) {
@@ -107,9 +138,11 @@ watch(
   },
 )
 
-onBeforeUnmount(closeStream)
+onBeforeUnmount(() => {
+  closeStream()
+  if (ticker) clearInterval(ticker)
+})
 
-const isRunning = computed(() => graph.value && ['queued', 'running'].includes(graph.value.status))
 const kindLabel = computed(() =>
   graph.value ? (workflowKindNames[graph.value.kind] ?? graph.value.kind) : '工作流',
 )
@@ -124,12 +157,58 @@ const isCompletedRevision = computed(
   () =>
     Boolean(graph.value) &&
     graph.value!.status === 'done' &&
-    (graph.value!.kind === 'revise_local' || graph.value!.kind === 'revise_chapter' ||
+    (graph.value!.kind === 'revise_local' ||
+      graph.value!.kind === 'revise_chapter' ||
       (graph.value!.kind === 'draft_generate' && graph.value!.summary?.appliedToDraft === false)) &&
     typeof graph.value!.summary?.text === 'string' &&
     graph.value!.summary.text.trim().length > 0,
 )
 const revisionResolution = computed(() => String(graph.value?.summary?.resolution || ''))
+
+function formatElapsedMs(ms: number, live: boolean) {
+  const safe = Math.max(0, ms)
+  if (live) {
+    const totalSec = Math.floor(safe / 1000)
+    const m = Math.floor(totalSec / 60)
+    const s = totalSec % 60
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
+  if (safe < 1000) return `${Math.round(safe)}ms`
+  if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`
+  const totalSec = Math.round(safe / 1000)
+  const m = Math.floor(totalSec / 60)
+  const s = totalSec % 60
+  return `${m}m${String(s).padStart(2, '0')}s`
+}
+
+function formatClock(ts: number | null) {
+  if (!ts) return ''
+  return new Date(ts).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+}
+
+const totalDurationText = computed(() => {
+  const g = graph.value
+  if (!g) return ''
+  const starts = g.nodes.map((n) => n.startedAt).filter((x): x is number => typeof x === 'number')
+  const origin = starts.length ? Math.min(...starts) : g.created
+  if (!origin) return ''
+  if (isRunning.value) {
+    return formatElapsedMs(now.value - origin, true)
+  }
+  const ends = g.nodes.map((n) => n.finishedAt).filter((x): x is number => typeof x === 'number')
+  const end = ends.length ? Math.max(...ends) : g.updated
+  if (!end || end < origin) return ''
+  return formatElapsedMs(end - origin, false)
+})
+
+function roleLabel(role: string) {
+  return roleNames[role as keyof typeof roleNames] ?? role
+}
 
 function statusIcon(st: WorkflowNode['status']) {
   if (st === 'done') return '✓'
@@ -139,10 +218,58 @@ function statusIcon(st: WorkflowNode['status']) {
   return '○'
 }
 
+function formatCompactCount(n: number) {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(n)
+}
+
+function nodeStatusText(n: WorkflowNode) {
+  if (n.status === 'running') {
+    const ls = n.liveState
+    if (ls?.phase === 'connecting') return '等待响应'
+    if (ls?.phase === 'thinking') {
+      return ls.thinkingChars ? `思考中 ${formatCompactCount(ls.thinkingChars)}字` : '思考中'
+    }
+    if (ls?.phase === 'tool') return '调用工具'
+    if (ls?.phase === 'streaming') {
+      return ls.outputChars ? `输出中 ${formatCompactCount(ls.outputChars)}字` : '输出中'
+    }
+    if (ls?.phase === 'repairing') return '自修复中'
+    return '运行中'
+  }
+  if (n.status === 'done') return '已完成'
+  if (n.status === 'failed') return '失败'
+  if (n.status === 'skipped') return '已跳过'
+  return n.dependsOn.length ? '等待前置' : '排队中'
+}
+
 function durationText(n: WorkflowNode) {
-  if (!n.startedAt || !n.finishedAt) return ''
-  const ms = Math.max(0, n.finishedAt - n.startedAt)
-  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
+  if (!n.startedAt) return ''
+  if (n.status === 'running') {
+    return formatElapsedMs(now.value - n.startedAt, true)
+  }
+  if (!n.finishedAt) return ''
+  return formatElapsedMs(n.finishedAt - n.startedAt, false)
+}
+
+function nodeSubline(n: WorkflowNode) {
+  if (n.status === 'running') {
+    const parts: string[] = []
+    if (n.liveState?.model) parts.push(n.liveState.model)
+    const activity = n.liveState?.toolDesc || n.liveActivity || n.liveState?.stepLabel || ''
+    if (activity) parts.push(activity)
+    return parts.join(' · ')
+  }
+  if (n.status === 'failed' && n.error) return n.error
+  if (n.status === 'skipped' && typeof n.result?.reason === 'string' && n.result.reason) {
+    return n.result.reason
+  }
+  return ''
+}
+
+function thinkingLabel(level?: string) {
+  if (!level) return ''
+  return thinkingLevelNames[level as ThinkingLevel] ?? level
 }
 
 function toggleInspect(key: string) {
@@ -197,6 +324,9 @@ async function retry() {
                     : graph.status === 'interrupted' ? '已中断' : '排队中'
           }}
         </span>
+        <span v-if="totalDurationText" class="wf-total-dur" :class="{ 'is-live': isRunning }">
+          {{ totalDurationText }}
+        </span>
       </button>
       <div class="wf-head-actions">
         <button
@@ -232,7 +362,11 @@ async function retry() {
     <div v-if="runningNodes.length" class="wf-live-strip">
       <span v-for="rn in runningNodes" :key="rn.nodeKey" class="wf-live-pill">
         <span class="wf-spin" />
-        {{ rn.liveActivity || rn.label }}
+        <span class="wf-live-text">
+          {{ rn.liveActivity || rn.label }}
+        </span>
+        <span class="wf-live-phase">{{ nodeStatusText(rn) }}</span>
+        <span v-if="durationText(rn)" class="wf-live-dur">{{ durationText(rn) }}</span>
       </span>
     </div>
 
@@ -266,14 +400,65 @@ async function retry() {
           class="wf-node"
           :class="['node-' + node.status]"
         >
-          <button type="button" class="wf-node-row" :aria-expanded="inspectNodeKey === node.nodeKey" @click="toggleInspect(node.nodeKey)">
-            <span class="wf-node-mark">{{ statusIcon(node.status) }}</span>
-            <span class="wf-node-label">{{ node.label }}</span>
-            <span v-if="node.liveActivity" class="wf-node-live">{{ node.liveActivity }}</span>
-            <span v-else-if="node.error" class="wf-node-err">{{ node.error }}</span>
-            <span v-else-if="durationText(node)" class="wf-node-dur">{{ durationText(node) }}</span>
+          <button
+            type="button"
+            class="wf-node-row"
+            :aria-expanded="inspectNodeKey === node.nodeKey"
+            @click="toggleInspect(node.nodeKey)"
+          >
+            <span class="wf-node-mark" :class="{ 'is-spinning': node.status === 'running' }">
+              {{ statusIcon(node.status) }}
+            </span>
+            <div class="wf-node-content">
+              <div class="wf-node-main">
+                <span class="wf-node-role-tag">{{ roleLabel(node.role) }}</span>
+                <span class="wf-node-label">{{ node.label }}</span>
+                <div class="wf-node-right">
+                  <span class="wf-node-status" :class="'st-' + node.status">
+                    {{ nodeStatusText(node) }}
+                  </span>
+                  <span
+                    v-if="durationText(node)"
+                    class="wf-node-dur"
+                    :class="{ 'is-live': node.status === 'running' }"
+                  >
+                    {{ durationText(node) }}
+                  </span>
+                </div>
+              </div>
+              <div
+                v-if="nodeSubline(node)"
+                class="wf-node-subline"
+                :class="{
+                  'is-live': node.status === 'running',
+                  'is-err': node.status === 'failed',
+                }"
+              >
+                {{ nodeSubline(node) }}
+              </div>
+            </div>
           </button>
           <div v-if="inspectNodeKey === node.nodeKey" class="wf-node-detail">
+            <div class="wf-node-meta-grid">
+              <span><strong>子 Agent：</strong>{{ roleLabel(node.role) }}</span>
+              <span><strong>状态：</strong>{{ nodeStatusText(node) }}</span>
+              <span v-if="durationText(node)">
+                <strong>{{ node.status === 'running' ? '已运行：' : '耗时：' }}</strong>{{ durationText(node) }}
+              </span>
+              <span v-if="node.startedAt"><strong>开始：</strong>{{ formatClock(node.startedAt) }}</span>
+              <span v-if="node.finishedAt"><strong>结束：</strong>{{ formatClock(node.finishedAt) }}</span>
+              <span v-if="node.liveState?.model"><strong>模型：</strong>{{ node.liveState.model }}</span>
+              <span v-if="node.liveState?.thinkingLevel">
+                <strong>思考：</strong>{{ thinkingLabel(node.liveState.thinkingLevel) }}
+              </span>
+              <span v-if="node.liveState?.thinkingChars">
+                <strong>思考字数：</strong>{{ node.liveState.thinkingChars.toLocaleString() }}
+              </span>
+              <span v-if="node.liveState?.outputChars">
+                <strong>输出字数：</strong>{{ node.liveState.outputChars.toLocaleString() }}
+              </span>
+            </div>
+            <div v-if="node.liveActivity" class="wf-meta-line">实时动态：{{ node.liveActivity }}</div>
             <div v-if="node.error" class="wf-meta-line wf-node-err-full">错误信息：{{ node.error }}</div>
             <div v-if="node.inputSummary" class="wf-meta-line">输入摘要：{{ node.inputSummary }}</div>
             <div v-if="node.dependsOn.length" class="wf-meta-line">

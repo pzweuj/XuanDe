@@ -14,11 +14,14 @@ import {
   buildContinuityAssets,
   buildPlannerPayload,
   buildRevisionPayload,
+  buildSinglePassArchivePrompt,
   compactFacts,
   findVerbatimEvidence,
+  markConflictingFactsPending,
   material,
   resolveArchiveSegments,
   resolveChapterWordBudget,
+  SINGLE_PASS_ARCHIVE_MAX_CHARS,
   splitReviewChunks,
   stripEmpty,
   verifyFacts,
@@ -109,6 +112,15 @@ const storyboardCheckSchema = z
   .max(60)
 
 const factListSchema = z.array(factSchema).max(500)
+const singlePassFactSchema = factSchema.extend({
+  scene: z.string().trim().min(1).max(64).default('s1'),
+})
+const singlePassSegmentSchema = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  start: label,
+  time: z.string().max(120),
+  pov: label,
+})
 const safeProposalList = z
   .array(z.unknown())
   .max(40)
@@ -130,6 +142,12 @@ const archiveAnswerSchema = z.union([
     proposals: safeProposalList.optional().default([]),
   }),
 ])
+const combinedArchiveAnswerSchema = z.object({
+  segments: z.array(singlePassSegmentSchema).min(1).max(100),
+  facts: z.array(singlePassFactSchema).max(500).default([]),
+  uses: z.array(z.object({ source: label, quote: label })).max(500).default([]),
+  proposals: safeProposalList.optional().default([]),
+})
 
 const repairPlanSchema = z.object({
   directives: z.array(z.string().min(1).max(600)).min(1).max(30),
@@ -254,8 +272,17 @@ export class Orchestrator {
     let outputChars = 0
     let thinkingPreview = ''
 
-    const run = () =>
-      runAgent<T>(cfg, sys, msg, signal, {
+    const run = () => {
+      opts.ctx?.setLiveState({
+        phase: 'connecting',
+        model: cfg.model,
+        thinkingLevel,
+        stepLabel: opts.stepLabel ?? '',
+        thinkingChars: 0,
+        outputChars: 0,
+        toolDesc: '',
+      })
+      return runAgent<T>(cfg, sys, msg, signal, {
         delta: opts.delta,
         temperature: roleTemperatures[role],
         maxTokens,
@@ -273,6 +300,12 @@ export class Orchestrator {
           if (evt.thinkingChars !== undefined) thinkingChars = evt.thinkingChars
           if (evt.outputChars !== undefined) outputChars = evt.outputChars
           if (evt.thinkingPreview !== undefined) thinkingPreview = evt.thinkingPreview
+          opts.ctx?.setLiveState({
+            phase: evt.phase,
+            ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
+            ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
+            ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
+          })
           if (evt.log) {
             activityEvents.push(evt.log)
             if (activityEvents.length > 40) {
@@ -287,8 +320,10 @@ export class Orchestrator {
           if (evt.phase === 'start') {
             const desc = describeToolCall(evt.toolName, evt.args)
             opts.ctx?.setActivity(desc)
+            opts.ctx?.setLiveState({ phase: 'tool', toolDesc: desc })
             opts.onToolDesc?.(desc)
           } else {
+            opts.ctx?.setLiveState({ toolDesc: '' })
             toolTraceSnapshot.push({
               toolName: evt.toolName,
               args: evt.args,
@@ -298,6 +333,7 @@ export class Orchestrator {
           }
         },
       })
+    }
 
     try {
       const res = opts.ctx
@@ -1699,23 +1735,36 @@ export class Orchestrator {
     }
     const skipped = { skipped: true, reason: '已有新版，本次归档已跳过' }
 
+    const initialText = book.revision(revision)
+    const initialCachedSpans = book.reusableSceneSpans(cid, revision, initialText.length)
+    const canPipelineLongSeg =
+      !initialCachedSpans && initialText.length > SINGLE_PASS_ARCHIVE_MAX_CHARS
+    let prevArchiveResolve!: () => void
+    const prevArchiveDone = new Promise<void>((resolve) => {
+      prevArchiveResolve = resolve
+    })
+
     const nodes: WorkflowNodeSpec[] = [
       {
         nodeKey: 'wait_prev_archive',
         role: 'chief',
         label: '检查前章归档顺序依赖',
         run: async (ctx) => {
-          const waited = await this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
-            ctx.setActivity(`等待前章归档完成（${titles.join('、')}）…`)
-          })
-          return { waited }
+          try {
+            const waited = await this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
+              ctx.setActivity(`等待前章归档完成（${titles.join('、')}）…`)
+            })
+            return { waited }
+          } finally {
+            prevArchiveResolve()
+          }
         },
       },
       {
         nodeKey: 'archivist_extract',
         role: 'archivist',
         label: '归档专员 · 提取正史变化、场景切片与人物/词条资产',
-        dependsOn: ['wait_prev_archive'],
+        dependsOn: canPipelineLongSeg ? [] : ['wait_prev_archive'],
         run: async (ctx) => {
           if (obsolete()) return skipped
           const ch = book.chapter(cid)
@@ -1728,232 +1777,328 @@ export class Orchestrator {
               .map((c) => ({ name: c.name, aliases: c.aliases }))
           const characterDirectory = filterDirectory(text)
 
-          ctx.setActivity('归档专员正在识别章节场景切片…')
-          const segmentSchema = z
-            .array(z.object({ start: label, time: z.string().max(120), pov: label }))
-            .min(1)
-            .max(100)
+          const prevSpanStmt = book.db.prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
+          const overrideStmt = book.db.prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
 
-          const {
-            data: { segments, starts },
-          } = await this.invokeRole(
-            book,
-            cid,
-            'archivist',
-            {
-              task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
-              characterDirectory,
-              text,
-            },
-            ctx.signal,
-            {
-              ctx,
-              stepLabel: '归档第1步：场景切片识别',
-              maxThinkingLevel: 'low',
-              maxTokens: 4096,
-              validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
-            },
-          )
-
-          if (obsolete()) return skipped
-
-          const markers = segments.map((s, i) => ({
-            ...s,
-            id: scenes[i]?.id ?? id(),
-            goal: '归档',
-            characters: [],
-            topics: [],
-            visible: [],
-          }))
-          for (let i = 0; i < markers.length; i++) {
-            const marker = markers[i]
-            const previous = book.db
-              .prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
-              .get(revision, starts[i])
-            if (previous) marker.id = String(previous.id)
-            const override = book.db
-              .prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
-              .get(revision, marker.id)
-            if (override) marker.time = String(override.time)
+          const buildMarkers = (
+            rawSegments: Array<{ id?: string; start?: string; time: string; pov: string }>,
+            rawStarts: number[],
+            presetIds?: string[],
+          ) => {
+            const idMap = new Map<string, string>()
+            const markers = rawSegments.map((s, i) => ({
+              start: s.start ?? '',
+              time: s.time,
+              pov: s.pov,
+              id: presetIds?.[i] ?? scenes[i]?.id ?? id(),
+              goal: '归档',
+              characters: [] as string[],
+              topics: [] as string[],
+              visible: [] as string[],
+            }))
+            for (let i = 0; i < markers.length; i++) {
+              const marker = markers[i]
+              if (!presetIds?.[i]) {
+                const previous = prevSpanStmt.get(revision, rawStarts[i])
+                if (previous) marker.id = String(previous.id)
+              }
+              const override = overrideStmt.get(revision, marker.id)
+              if (override) marker.time = String(override.time)
+              if (rawSegments[i].id) idMap.set(rawSegments[i].id!, marker.id)
+              idMap.set(`s${i + 1}`, marker.id)
+              idMap.set(String(i + 1), marker.id)
+              idMap.set(marker.id, marker.id)
+            }
+            const times = book.sceneDays(cid, markers)
+            const parts = markers.map((s, i) => ({
+              scene: s.id,
+              text: text.slice(rawStarts[i], rawStarts[i + 1]),
+              day: times[i],
+            }))
+            return { markers, times, parts, idMap }
           }
-          const times = book.sceneDays(cid, markers)
-          const parts = markers.map((s, i) => ({
-            scene: s.id,
-            text: text.slice(starts[i], starts[i + 1]),
-            day: times[i],
-          }))
 
-          const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
-          const validSourceIds = new Set<string>()
-          const archiveTaskPrompt =
-            factFormat +
-            ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
-
-          const units = buildArchiveExtractionUnits(parts)
+          let starts: number[] = []
+          let markers: ReturnType<typeof buildMarkers>['markers'] = []
+          let times: (number | null)[] = []
+          let parts: Array<{ scene: string; text: string; day: number | null }> = []
           let extractedUses: { source: string; quote: string }[] = []
+          const validSourceIds = new Set<string>()
+          let combinedDone = false
+          let reusedSceneSpans = false
 
-          if (units.length > 1) {
-            const concurrency = Math.min(3, units.length)
-            let completed = 0
-            ctx.setActivity(`归档专员正在并发提取正史与资产（0/${units.length} 段）…`)
-            const unitResults: Array<{
-              extracted: z.infer<typeof archiveAnswerSchema>
-              records: RecordFact[]
-            } | null> = new Array(units.length).fill(null)
-            let nextIdx = 0
-
-            const worker = async () => {
-              while (true) {
-                if (obsolete()) break
-                const idx = nextIdx++
-                if (idx >= units.length) break
-                const unit = units[idx]
-                const unitText = unit.map((p) => p.text).join('\n')
-                const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
-                for (const s of unitSources) validSourceIds.add(s.id)
-                const { data } = await this.invokeRole(
-                  book,
-                  cid,
-                  'archivist',
-                  {
-                    task: archiveTaskPrompt,
-                    characterDirectory: filterDirectory(unitText),
-                    parts: unit,
-                    sources: unitSources,
-                  },
-                  ctx.signal,
-                  {
-                    ctx,
-                    stepLabel: `归档第2步：分段提取（${idx + 1}/${units.length}）`,
-                    maxThinkingLevel: 'low',
-                    maxTokens: 6144,
-                    validate: (t) => {
-                      const parsed = archiveAnswerSchema.parse(jsonResult(t))
-                      return {
-                        extracted: parsed,
-                        records: verifyFacts(parsed.facts, unit, cid, revision),
-                      }
-                    },
-                  },
-                )
-                unitResults[idx] = data
-                completed++
-                ctx.setActivity(`归档专员正在并发提取正史与资产（${completed}/${units.length} 段）…`)
-              }
-            }
-
-            await Promise.all(Array.from({ length: concurrency }, () => worker()))
-            if (obsolete()) return skipped
-
-            const mergedUses: { source: string; quote: string }[] = []
-            const seenUses = new Set<string>()
-            const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
-            const seenProposals = new Set<string>()
-            const mergedRecords: RecordFact[] = []
-            const seenRecords = new Set<string>()
-            for (const item of unitResults) {
-              if (!item) continue
-              for (const u of item.extracted.uses) {
-                const key = `${u.source}\0${u.quote}`
-                if (!seenUses.has(key)) {
-                  seenUses.add(key)
-                  mergedUses.push(u)
-                }
-              }
-              for (const p of item.extracted.proposals ?? []) {
-                const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
-                const key = `${p.kind}\0${nameKey}`
-                if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
-                  if (nameKey) seenProposals.add(key)
-                  mergedProposals.push(p)
-                }
-              }
-              for (const rec of item.records) {
-                if (!seenRecords.has(rec.id)) {
-                  seenRecords.add(rec.id)
-                  mergedRecords.push(rec)
-                }
-              }
-            }
-            extractedFacts = mergedRecords
-            extractedUses = mergedUses
-            extractedProposals = mergedProposals
-          } else {
-            ctx.setActivity('归档专员正在提取正史变化与资产增量…')
+          const cachedSpans = book.reusableSceneSpans(cid, revision, text.length)
+          if (cachedSpans) {
+            reusedSceneSpans = true
+            starts = cachedSpans.map((s) => s.start)
+            const built = buildMarkers(
+              cachedSpans.map((s) => ({ time: s.time, pov: s.pov })),
+              starts,
+              cachedSpans.map((s) => s.id),
+            )
+            markers = built.markers
+            times = built.times
+            parts = built.parts
+          } else if (text.length <= SINGLE_PASS_ARCHIVE_MAX_CHARS) {
+            ctx.setActivity('归档专员正在一次扫描分场并提取正史与资产…')
+            const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
             const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
             for (const s of sources) validSourceIds.add(s.id)
+            const segmentSchema = z.array(singlePassSegmentSchema).min(1).max(100)
+
             const { data } = await this.invokeRole(
               book,
               cid,
               'archivist',
               {
-                task: archiveTaskPrompt,
+                task: buildSinglePassArchivePrompt(factFormat),
                 characterDirectory,
-                parts,
+                text,
                 sources,
               },
               ctx.signal,
               {
                 ctx,
-                stepLabel: '归档第2步：正史与资产增量提取',
+                stepLabel: '归档第1步：场景切片识别',
                 maxThinkingLevel: 'low',
+                maxTokens: 8192,
                 validate: (t) => {
-                  const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                  const raw = jsonResult(t)
+                  if (Array.isArray(raw)) {
+                    const segs = segmentSchema.parse(raw)
+                    return { mode: 'segments_only' as const, ...resolveArchiveSegments(text, segs) }
+                  }
+                  const parsed = combinedArchiveAnswerSchema.parse(raw)
+                  const resolved = resolveArchiveSegments(text, parsed.segments)
+                  const built = buildMarkers(resolved.segments, resolved.starts)
+                  const remappedFacts = parsed.facts.map((f) => ({
+                    ...f,
+                    scene: built.idMap.get(f.scene) ?? built.markers[0].id,
+                  }))
+                  const records = verifyFacts(remappedFacts, built.parts, cid, revision)
                   return {
-                    extracted: parsed,
-                    records: verifyFacts(parsed.facts, parts, cid, revision),
+                    mode: 'combined' as const,
+                    starts: resolved.starts,
+                    markers: built.markers,
+                    times: built.times,
+                    parts: built.parts,
+                    records,
+                    uses: parsed.uses,
+                    proposals: parsed.proposals,
                   }
                 },
               },
             )
-            extractedFacts = data.records
-            extractedUses = data.extracted.uses
-            extractedProposals = data.extracted.proposals ?? []
+
+            if (obsolete()) return skipped
+            if (data.mode === 'combined') {
+              starts = data.starts
+              markers = data.markers
+              times = data.times
+              parts = data.parts
+              extractedFacts = data.records
+              extractedUses = data.uses
+              extractedProposals = data.proposals
+              combinedDone = true
+            } else {
+              starts = data.starts
+              const built = buildMarkers(data.segments, starts)
+              markers = built.markers
+              times = built.times
+              parts = built.parts
+            }
+          } else {
+            ctx.setActivity('归档专员正在识别章节场景切片…')
+            const segmentSchema = z.array(singlePassSegmentSchema).min(1).max(100)
+            const {
+              data: { segments, starts: resolvedStarts },
+            } = await this.invokeRole(
+              book,
+              cid,
+              'archivist',
+              {
+                task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
+                characterDirectory,
+                text,
+              },
+              ctx.signal,
+              {
+                ctx,
+                stepLabel: '归档第1步：场景切片识别',
+                maxThinkingLevel: 'low',
+                maxTokens: 4096,
+                validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
+              },
+            )
+            if (obsolete()) return skipped
+            if (canPipelineLongSeg) {
+              await prevArchiveDone
+              ctx.signal.throwIfAborted()
+              if (obsolete()) return skipped
+            }
+            starts = resolvedStarts
+            const built = buildMarkers(segments, starts)
+            markers = built.markers
+            times = built.times
+            parts = built.parts
           }
 
-          for (const f of extractedFacts) {
-            if (
-              extractedFacts.some(
-                (other) =>
-                  other.scene === f.scene &&
-                  other.kind === f.kind &&
-                  other.subject === f.subject &&
-                  other.key === f.key &&
-                  other.value !== f.value,
+          if (!combinedDone) {
+            const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
+            const archiveTaskPrompt =
+              factFormat +
+              ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
+
+            const units = buildArchiveExtractionUnits(parts)
+
+            if (units.length > 1) {
+              const concurrency = Math.min(4, units.length)
+              let completed = 0
+              ctx.setActivity(`归档专员正在并发提取正史与资产（0/${units.length} 段）…`)
+              const unitResults: Array<{
+                extracted: z.infer<typeof archiveAnswerSchema>
+                records: RecordFact[]
+              } | null> = new Array(units.length).fill(null)
+              let nextIdx = 0
+
+              const worker = async () => {
+                while (true) {
+                  if (obsolete()) break
+                  const idx = nextIdx++
+                  if (idx >= units.length) break
+                  const unit = units[idx]
+                  const unitText = unit.map((p) => p.text).join('\n')
+                  const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
+                  for (const s of unitSources) validSourceIds.add(s.id)
+                  const { data } = await this.invokeRole(
+                    book,
+                    cid,
+                    'archivist',
+                    {
+                      task: archiveTaskPrompt,
+                      characterDirectory: filterDirectory(unitText),
+                      parts: unit,
+                      sources: unitSources,
+                    },
+                    ctx.signal,
+                    {
+                      ctx,
+                      stepLabel: `归档第2步：分段提取（${idx + 1}/${units.length}）`,
+                      maxThinkingLevel: 'low',
+                      maxTokens: 6144,
+                      validate: (t) => {
+                        const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                        return {
+                          extracted: parsed,
+                          records: verifyFacts(parsed.facts, unit, cid, revision),
+                        }
+                      },
+                    },
+                  )
+                  unitResults[idx] = data
+                  completed++
+                  ctx.setActivity(`归档专员正在并发提取正史与资产（${completed}/${units.length} 段）…`)
+                }
+              }
+
+              await Promise.all(Array.from({ length: concurrency }, () => worker()))
+              if (obsolete()) return skipped
+
+              const mergedUses: { source: string; quote: string }[] = []
+              const seenUses = new Set<string>()
+              const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
+              const seenProposals = new Set<string>()
+              const mergedRecords: RecordFact[] = []
+              const seenRecords = new Set<string>()
+              for (const item of unitResults) {
+                if (!item) continue
+                for (const u of item.extracted.uses) {
+                  const key = `${u.source}\0${u.quote}`
+                  if (!seenUses.has(key)) {
+                    seenUses.add(key)
+                    mergedUses.push(u)
+                  }
+                }
+                for (const p of item.extracted.proposals ?? []) {
+                  const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
+                  const key = `${p.kind}\0${nameKey}`
+                  if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
+                    if (nameKey) seenProposals.add(key)
+                    mergedProposals.push(p)
+                  }
+                }
+                for (const rec of item.records) {
+                  if (!seenRecords.has(rec.id)) {
+                    seenRecords.add(rec.id)
+                    mergedRecords.push(rec)
+                  }
+                }
+              }
+              extractedFacts = mergedRecords
+              extractedUses = mergedUses
+              extractedProposals = mergedProposals
+            } else {
+              ctx.setActivity('归档专员正在提取正史变化与资产增量…')
+              const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+              for (const s of sources) validSourceIds.add(s.id)
+              const { data } = await this.invokeRole(
+                book,
+                cid,
+                'archivist',
+                {
+                  task: archiveTaskPrompt,
+                  characterDirectory,
+                  parts,
+                  sources,
+                },
+                ctx.signal,
+                {
+                  ctx,
+                  stepLabel: '归档第2步：正史与资产增量提取',
+                  maxThinkingLevel: 'low',
+                  validate: (t) => {
+                    const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                    return {
+                      extracted: parsed,
+                      records: verifyFacts(parsed.facts, parts, cid, revision),
+                    }
+                  },
+                },
               )
-            ) {
-              f.status = 'pending'
+              extractedFacts = data.records
+              extractedUses = data.extracted.uses
+              extractedProposals = data.extracted.proposals ?? []
             }
           }
 
+          markConflictingFactsPending(extractedFacts)
+
           if (obsolete()) return skipped
+          const delDepStmt = book.db.prepare(
+            'DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?',
+          )
+          const insDepStmt = book.db.prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+          const insSpanStmt = book.db.prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
+          const insFactStmt = book.db.prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
           transaction(book.db, () => {
             if (book.chapter(cid).revision !== revision) { superseded = true; return }
             for (const dep of book.deps(cid)) {
               if (!text.includes(String(dep.excerpt))) {
-                book.db
-                  .prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
-                  .run(cid, dep.source, dep.excerpt)
+                delDepStmt.run(cid, dep.source, dep.excerpt)
               }
             }
             for (const dep of extractedUses) {
               if (text.includes(dep.quote) && validSourceIds.has(dep.source)) {
-                book.db
-                  .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
-                  .run(cid, dep.source, dep.quote)
+                insDepStmt.run(cid, dep.source, dep.quote)
               }
             }
             book.db.prepare('DELETE FROM scene_spans WHERE revision=?').run(revision)
             markers.forEach((s, i) =>
-              book.db
-                .prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
-                .run(cid, revision, s.id, starts[i], starts[i + 1] ?? text.length, s.pov, s.time, times[i]),
+              insSpanStmt.run(cid, revision, s.id, starts[i], starts[i + 1] ?? text.length, s.pov, s.time, times[i]),
             )
             book.db.prepare('DELETE FROM facts WHERE chapter=? AND revision=?').run(cid, revision)
             for (const f of extractedFacts) {
-              book.db
-                .prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
-                .run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
+              insFactStmt.run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
             }
             book.db
               .prepare(
@@ -1966,6 +2111,8 @@ export class Orchestrator {
             factCount: extractedFacts.length,
             proposalCount: extractedProposals.length,
             sceneCount: markers.length,
+            singlePass: combinedDone,
+            reusedSceneSpans,
           }
         },
       },
@@ -1973,7 +2120,7 @@ export class Orchestrator {
         nodeKey: 'asset_auto_merge',
         role: 'chief',
         label: '自动资产合并入库（手工字段保护 + 审计留痕）',
-        dependsOn: ['archivist_extract'],
+        dependsOn: ['archivist_extract', 'wait_prev_archive'],
         run: async () => {
           if (superseded || obsolete()) return skipped
           mergeReport = autoMergeChapterAssets(book, cid, revision, extractedProposals, extractedFacts, {

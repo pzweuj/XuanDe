@@ -74,13 +74,17 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
 .diff-stats {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12px;
+  min-width: 0;
 }
 .diff-badge {
   padding: 2px 8px;
   border-radius: 99px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .diff-badge.add {
   background: #e3f2ea;
@@ -92,15 +96,20 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
 }
 .diff-mode {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--line);
   border-radius: 6px;
   overflow: hidden;
+  white-space: nowrap;
 }
 .diff-mode button {
   border: 0;
   border-radius: 0;
   padding: 4px 10px;
   font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: transparent;
 }
 .diff-mode button.active {
@@ -117,6 +126,21 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
   overflow: auto;
   max-height: 55vh;
   font: 1.02rem/1.95 'STIX Two Text', 'Songti SC', SimSun, serif;
+}
+@media (max-width: 850px) {
+  .diff-bar {
+    gap: 6px;
+  }
+  .diff-mode button {
+    padding: 4px 9px;
+    font-size: 12px;
+  }
+  .diff-inline {
+    padding: 12px 13px;
+    font-size: 0.96rem;
+    line-height: 1.85;
+    max-height: 58dvh;
+  }
 }
 .diff-inline ins {
   background: #dcf3e5;

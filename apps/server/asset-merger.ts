@@ -48,6 +48,12 @@ function mergeArrayUnion(existing: string[], incoming: unknown): string[] {
   return [...new Set([...existing, ...add])]
 }
 
+interface MergeContext {
+  chapterTitle?: string
+  characters?: ReturnType<Book['characters']>
+  lore?: ReturnType<Book['lore']>
+}
+
 /**
  * Merge a single character proposal automatically into the book's character library,
  * honoring `_meta.manualFields` (author field lock) and alias canonicalization.
@@ -57,8 +63,9 @@ export function autoMergeCharacter(
   cid: string,
   revision: string,
   rawInput: Record<string, unknown>,
+  ctx?: MergeContext,
 ): { action: 'create' | 'update' | 'skipped'; cardId?: string; auditLogId?: string } {
-  const cards = book.characters()
+  const cards = ctx?.characters ?? book.characters()
   const aliasMap = buildAliasMap(cards)
   const rawName = String(rawInput.name ?? rawInput.title ?? '').trim()
   if (!rawName) return { action: 'skipped' }
@@ -146,7 +153,11 @@ export function autoMergeCharacter(
       lastAutoUpdatedAt: now,
     }
     const validated = characterSchema.parse(next)
-    book.saveCharacter(existingId, validated, existingVersion, { trackManual: false })
+    const saved = book.saveCharacter(existingId, validated, existingVersion, { trackManual: false })
+    if (ctx?.characters) {
+      const idx = ctx.characters.findIndex((c) => c.id === existingId)
+      if (idx >= 0) ctx.characters[idx] = saved
+    }
     const log = book.addAuditLog({
       chapter: cid,
       revision,
@@ -155,6 +166,7 @@ export function autoMergeCharacter(
       action: 'update',
       before: beforeProfile as unknown as Record<string, unknown>,
       after: validated as unknown as Record<string, unknown>,
+      chapterTitle: ctx?.chapterTitle,
     })
     return { action: 'update', cardId: existingId, auditLogId: log.id }
   }
@@ -175,7 +187,8 @@ export function autoMergeCharacter(
       lastAutoUpdatedAt: now,
     },
   })
-  book.saveCharacter(cardId, profile, '', { trackManual: false })
+  const saved = book.saveCharacter(cardId, profile, '', { trackManual: false })
+  if (ctx?.characters) ctx.characters.push(saved)
   const log = book.addAuditLog({
     chapter: cid,
     revision,
@@ -184,6 +197,7 @@ export function autoMergeCharacter(
     action: 'create',
     before: null,
     after: profile as unknown as Record<string, unknown>,
+    chapterTitle: ctx?.chapterTitle,
   })
   return { action: 'create', cardId, auditLogId: log.id }
 }
@@ -197,8 +211,9 @@ export function autoMergeLore(
   cid: string,
   revision: string,
   rawInput: Record<string, unknown>,
+  ctx?: MergeContext,
 ): { action: 'create' | 'update' | 'skipped'; loreId?: string; auditLogId?: string } {
-  const entries = book.lore()
+  const entries = ctx?.lore ?? book.lore()
   const rawTitle = String(rawInput.title ?? rawInput.name ?? '').trim()
   if (!rawTitle) return { action: 'skipped' }
 
@@ -279,7 +294,11 @@ export function autoMergeLore(
       lastAutoUpdatedAt: now,
     }
     const validated = loreSchema.parse(next)
-    book.saveLore(existingId, validated, existingVersion, { trackManual: false })
+    const saved = book.saveLore(existingId, validated, existingVersion, { trackManual: false })
+    if (ctx?.lore) {
+      const idx = ctx.lore.findIndex((l) => l.id === existingId)
+      if (idx >= 0) ctx.lore[idx] = saved
+    }
     const log = book.addAuditLog({
       chapter: cid,
       revision,
@@ -288,6 +307,7 @@ export function autoMergeLore(
       action: 'update',
       before: beforeProfile as unknown as Record<string, unknown>,
       after: validated as unknown as Record<string, unknown>,
+      chapterTitle: ctx?.chapterTitle,
     })
     return { action: 'update', loreId: existingId, auditLogId: log.id }
   }
@@ -303,7 +323,8 @@ export function autoMergeLore(
       lastAutoUpdatedAt: now,
     },
   })
-  book.saveLore(loreId, entry, '', { trackManual: false })
+  const saved = book.saveLore(loreId, entry, '', { trackManual: false })
+  if (ctx?.lore) ctx.lore.push(saved)
   const log = book.addAuditLog({
     chapter: cid,
     revision,
@@ -312,6 +333,7 @@ export function autoMergeLore(
     action: 'create',
     before: null,
     after: entry as unknown as Record<string, unknown>,
+    chapterTitle: ctx?.chapterTitle,
   })
   return { action: 'create', loreId, auditLogId: log.id }
 }
@@ -338,16 +360,26 @@ export function autoMergeChapterAssets(
     auditLogIds: [],
   }
 
+  const chRow = book.db.prepare('SELECT title FROM chapters WHERE id=?').get(cid) as
+    | { title: string }
+    | undefined
+  const chapterTitle = String(chRow?.title ?? '')
+  const mergeCtx: MergeContext = {
+    chapterTitle,
+    characters: proposals.some((p) => p.kind === 'character') ? book.characters() : undefined,
+    lore: proposals.some((p) => p.kind === 'lore') ? book.lore() : undefined,
+  }
+
   for (const item of proposals) {
     try {
       if (item.kind === 'character') {
-        const res = autoMergeCharacter(book, cid, revision, item.data)
+        const res = autoMergeCharacter(book, cid, revision, item.data, mergeCtx)
         if (res.action === 'create') report.charactersCreated++
         else if (res.action === 'update') report.charactersUpdated++
         else if (isLikelyBystander(item.data)) report.charactersSkippedBystander++
         if (res.auditLogId) report.auditLogIds.push(res.auditLogId)
       } else {
-        const res = autoMergeLore(book, cid, revision, item.data)
+        const res = autoMergeLore(book, cid, revision, item.data, mergeCtx)
         if (res.action === 'create') report.loreCreated++
         else if (res.action === 'update') report.loreUpdated++
         if (res.auditLogId) report.auditLogIds.push(res.auditLogId)
@@ -360,10 +392,6 @@ export function autoMergeChapterAssets(
   const acceptInferred = opts.autoAcceptInferredFacts ?? true
   const eligibleFacts = facts.filter((f) => f.status === 'accepted' || (acceptInferred && f.status === 'pending'))
   if (eligibleFacts.length) {
-    const chRow = book.db.prepare('SELECT title FROM chapters WHERE id=?').get(cid) as
-      | { title: string }
-      | undefined
-    const chapterTitle = String(chRow?.title ?? '')
     const updateFactStmt = book.db.prepare("UPDATE facts SET status='accepted', data=? WHERE id=?")
     transaction(book.db, () => {
       for (const f of eligibleFacts) {

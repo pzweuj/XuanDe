@@ -226,4 +226,35 @@ test('V2 统一批注与确认式修订：AI批注挂载、作者划词、采纳
   await req('POST', `${bp}/chapters/${ch.id}/revise/discard`, { graphId: execDiscard.graphId })
   const gDiscarded = await req('GET', `${bp}/workflows/${execDiscard.graphId}`)
   assert.equal(gDiscarded.summary.resolution, 'discarded')
+
+  // 10. Batch accept & unaccept annotations endpoint (one-click accept all)
+  const batchCh = await req('POST', `${bp}/chapters`, { title: '第二章 批量采纳', volume: '第一卷' })
+  await req('PUT', `${bp}/chapters/${batchCh.id}/draft`, {
+    text: initialDraft,
+    base: '',
+    version: '',
+  })
+  const revBatch = await req('POST', `${bp}/chapters/${batchCh.id}/annotations/review`, {})
+  await scheduler.waitGraph(revBatch.graphId)
+  const batchAnns = await req('GET', `${bp}/chapters/${batchCh.id}/annotations`)
+  assert.equal(batchAnns.length, 2)
+  assert.ok(batchAnns.every((a: any) => a.status === 'open'))
+
+  const acceptedBatch = await req('POST', `${bp}/chapters/${batchCh.id}/annotations/batch`, {
+    ids: batchAnns.map((a: any) => a.id),
+    status: 'accepted',
+  })
+  assert.equal(acceptedBatch.ok, true)
+  assert.equal(acceptedBatch.updated.length, 2)
+  assert.ok(acceptedBatch.updated.every((a: any) => a.status === 'accepted'))
+
+  const reloadedAccepted = await req('GET', `${bp}/chapters/${batchCh.id}/annotations`)
+  assert.ok(reloadedAccepted.every((a: any) => a.status === 'accepted'))
+
+  const revertedBatch = await req('POST', `${bp}/chapters/${batchCh.id}/annotations/batch`, {
+    ids: batchAnns.map((a: any) => a.id),
+    status: 'open',
+  })
+  assert.equal(revertedBatch.ok, true)
+  assert.ok(revertedBatch.updated.every((a: any) => a.status === 'open'))
 })

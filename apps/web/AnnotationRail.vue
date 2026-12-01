@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
   type AnnotationItem,
@@ -17,6 +17,7 @@ const props = defineProps<{
   draftVersion: string
   activeAnnotationId?: string
   pendingRevision?: WorkflowGraph | null
+  paperTheme?: 'paper' | 'sepia' | 'night'
 }>()
 
 const emit = defineEmits<{
@@ -28,6 +29,7 @@ const emit = defineEmits<{
   graphDispatched: [graphId: string]
   revisionReady: [graph: WorkflowGraph]
   openRevision: [graph: WorkflowGraph]
+  close: []
 }>()
 
 type FilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
@@ -39,6 +41,22 @@ const showResolved = ref(false)
 const errorMsg = ref('')
 const statusMsg = ref('')
 const railListEl = ref<HTMLDivElement>()
+
+// Mobile card-modal responsive state
+const isMobile = ref(
+  typeof window !== 'undefined' && window.matchMedia('(max-width: 850px)').matches,
+)
+const mobileViewMode = ref<'card' | 'list'>('card')
+const activeCardIndex = ref(0)
+let mobileMql: MediaQueryList | null = null
+let touchStartX = 0
+let touchStartY = 0
+let touchTracking = false
+
+// Optimistic mutation tracking (zero-lag accept/dismiss/batch with stale-response protection)
+const mutationSeq = new Map<string, number>()
+const pendingIds = ref<Record<string, boolean>>({})
+const batchPending = ref(false)
 
 // Inline append-note / dismiss-reason state
 const editingNoteId = ref('')
@@ -58,6 +76,45 @@ const planResult = ref<RevisionPlanResult | null>(null)
 const planning = ref(false)
 const executing = ref(false)
 const extraInstruction = ref('')
+
+function onMobileMediaChange(e: MediaQueryListEvent) {
+  isMobile.value = e.matches
+}
+
+function onModalKeydown(e: KeyboardEvent) {
+  if (!isMobile.value) return
+  const tag = (e.target as HTMLElement | null)?.tagName
+  const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('close')
+    return
+  }
+  if (isTyping || mobileViewMode.value !== 'card') return
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault()
+    prevCard()
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault()
+    nextCard()
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    mobileMql = window.matchMedia('(max-width: 850px)')
+    isMobile.value = mobileMql.matches
+    mobileMql.addEventListener('change', onMobileMediaChange)
+    window.addEventListener('keydown', onModalKeydown)
+  }
+})
+
+onBeforeUnmount(() => {
+  mobileMql?.removeEventListener('change', onMobileMediaChange)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onModalKeydown)
+  }
+})
 
 function emitAnnotationsSnapshot() {
   const activeCount = annotations.value.filter(
@@ -106,10 +163,36 @@ watch(
   { immediate: true },
 )
 
+const visibleAnnotations = computed(() => {
+  if (filter.value === 'clean') return []
+  return annotations.value.filter((a) => {
+    if (!showResolved.value && (a.status === 'resolved' || a.status === 'dismissed')) return false
+    if (filter.value === 'continuity') return a.source === 'continuity'
+    if (filter.value === 'editor') return a.source === 'editor' || a.source === 'storyboard'
+    if (filter.value === 'author') return a.source === 'author'
+    return true
+  })
+})
+
+const currentCard = computed<AnnotationItem | null>(
+  () => visibleAnnotations.value[activeCardIndex.value] ?? null,
+)
+
+watch(
+  () => visibleAnnotations.value.length,
+  (len) => {
+    if (len === 0) activeCardIndex.value = 0
+    else if (activeCardIndex.value >= len) activeCardIndex.value = len - 1
+  },
+)
+
 watch(
   () => props.activeAnnotationId,
   async (id) => {
     if (!id) return
+    const idx = visibleAnnotations.value.findIndex((a) => a.id === id)
+    if (idx >= 0) activeCardIndex.value = idx
+    if (isMobile.value) return
     await nextTick()
     const el = railListEl.value?.querySelector(`[data-ann-id="${CSS.escape(id)}"]`) as HTMLElement | null
     el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
@@ -123,6 +206,10 @@ watch(
     activeGraphId.value = ''
     statusMsg.value = ''
     errorMsg.value = ''
+    activeCardIndex.value = 0
+    mobileViewMode.value = 'card'
+    mutationSeq.clear()
+    pendingIds.value = {}
     void refresh()
     void syncActiveGraph()
   },
@@ -141,21 +228,11 @@ watch(
 
 function setFilter(next: FilterMode) {
   filter.value = next
+  activeCardIndex.value = 0
 }
 
 // Expose refresh / review / filter so parent topbar and editor can stay in sync
 defineExpose({ refresh, triggerAiReview, setFilter })
-
-const visibleAnnotations = computed(() => {
-  if (filter.value === 'clean') return []
-  return annotations.value.filter((a) => {
-    if (!showResolved.value && (a.status === 'resolved' || a.status === 'dismissed')) return false
-    if (filter.value === 'continuity') return a.source === 'continuity'
-    if (filter.value === 'editor') return a.source === 'editor' || a.source === 'storyboard'
-    if (filter.value === 'author') return a.source === 'author'
-    return true
-  })
-})
 
 const queuedAnnotations = computed(() =>
   annotations.value.filter(
@@ -163,6 +240,22 @@ const queuedAnnotations = computed(() =>
       (a.source === 'author' && (a.status === 'open' || a.status === 'accepted')) ||
       (a.source !== 'author' && a.status === 'accepted'),
   ),
+)
+
+// Selectable AI annotations in current filter view for one-click Accept All
+const selectableAiAnnotations = computed(() =>
+  visibleAnnotations.value.filter(
+    (a) => a.source !== 'author' && (a.status === 'open' || a.status === 'accepted'),
+  ),
+)
+const acceptedAiCount = computed(
+  () => selectableAiAnnotations.value.filter((a) => a.status === 'accepted').length,
+)
+const unacceptedAiCount = computed(
+  () => selectableAiAnnotations.value.filter((a) => a.status === 'open').length,
+)
+const allAiAccepted = computed(
+  () => selectableAiAnnotations.value.length > 0 && unacceptedAiCount.value === 0,
 )
 
 const hiddenCount = computed(
@@ -186,8 +279,81 @@ function sourceMeta(source: AnnotationItem['source']) {
   return { label: '我的批注', cls: 'src-author' }
 }
 
-async function setStatus(ann: AnnotationItem, status: AnnotationItem['status'], authorNote?: string) {
+function prevCard() {
+  if (activeCardIndex.value > 0) {
+    activeCardIndex.value--
+    const cur = visibleAnnotations.value[activeCardIndex.value]
+    if (cur) emit('activeChanged', cur.id)
+  }
+}
+
+function nextCard() {
+  if (activeCardIndex.value < visibleAnnotations.value.length - 1) {
+    activeCardIndex.value++
+    const cur = visibleAnnotations.value[activeCardIndex.value]
+    if (cur) emit('activeChanged', cur.id)
+  }
+}
+
+function selectCardAt(idx: number) {
+  if (idx < 0 || idx >= visibleAnnotations.value.length) return
+  activeCardIndex.value = idx
+  mobileViewMode.value = 'card'
+  const cur = visibleAnnotations.value[idx]
+  if (cur) emit('activeChanged', cur.id)
+}
+
+function onCardTouchStart(e: TouchEvent) {
+  if (e.touches.length !== 1) return
+  const target = e.target as HTMLElement | null
+  if (target?.closest('input, textarea, select')) return
+  touchStartX = e.touches[0].clientX
+  touchStartY = e.touches[0].clientY
+  touchTracking = true
+}
+
+function onCardTouchEnd(e: TouchEvent) {
+  if (!touchTracking || e.changedTouches.length !== 1) return
+  touchTracking = false
+  const dx = e.changedTouches[0].clientX - touchStartX
+  const dy = e.changedTouches[0].clientY - touchStartY
+  if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+    if (dx < 0) nextCard()
+    else prevCard()
+  }
+}
+
+function locateQuote(ann: AnnotationItem) {
+  emit('locate', ann.quote, ann.startOffset, ann.endOffset, ann.id)
+  if (isMobile.value) emit('close')
+}
+
+async function setStatus(
+  ann: AnnotationItem,
+  status: AnnotationItem['status'],
+  authorNote?: string,
+) {
   errorMsg.value = ''
+  const idx = annotations.value.findIndex((x) => x.id === ann.id)
+  if (idx < 0) return
+
+  const prev = { ...annotations.value[idx] }
+  const seq = (mutationSeq.get(ann.id) ?? 0) + 1
+  mutationSeq.set(ann.id, seq)
+
+  // Instant optimistic UI update so taps feel immediate with zero lag
+  annotations.value[idx] = {
+    ...prev,
+    status,
+    ...(authorNote !== undefined ? { authorNote } : {}),
+    updated: Date.now(),
+  }
+  editingNoteId.value = ''
+  dismissingId.value = ''
+  planResult.value = null
+  emitAnnotationsSnapshot()
+
+  pendingIds.value = { ...pendingIds.value, [ann.id]: true }
   try {
     const updated = await api<AnnotationItem>(
       `/books/${props.bookId}/chapters/${props.chapterId}/annotations/${ann.id}`,
@@ -197,14 +363,94 @@ async function setStatus(ann: AnnotationItem, status: AnnotationItem['status'], 
         ...(authorNote !== undefined ? { authorNote } : {}),
       },
     )
-    const idx = annotations.value.findIndex((x) => x.id === ann.id)
-    if (idx >= 0) annotations.value[idx] = updated
-    editingNoteId.value = ''
-    dismissingId.value = ''
-    planResult.value = null
+    if (mutationSeq.get(ann.id) === seq) {
+      const curIdx = annotations.value.findIndex((x) => x.id === ann.id)
+      if (curIdx >= 0) {
+        annotations.value[curIdx] = { ...updated, stale: prev.stale }
+        emitAnnotationsSnapshot()
+      }
+    }
+  } catch (e: any) {
+    if (mutationSeq.get(ann.id) === seq) {
+      const curIdx = annotations.value.findIndex((x) => x.id === ann.id)
+      if (curIdx >= 0) annotations.value[curIdx] = prev
+      emitAnnotationsSnapshot()
+      errorMsg.value = e?.message || '更新批注状态失败，已恢复原状态'
+    }
+  } finally {
+    if (mutationSeq.get(ann.id) === seq) {
+      const next = { ...pendingIds.value }
+      delete next[ann.id]
+      pendingIds.value = next
+    }
+  }
+}
+
+async function toggleAcceptAll() {
+  const targets = allAiAccepted.value
+    ? selectableAiAnnotations.value
+    : selectableAiAnnotations.value.filter((a) => a.status === 'open')
+  if (!targets.length) return
+
+  errorMsg.value = ''
+  const targetStatus: AnnotationItem['status'] = allAiAccepted.value ? 'open' : 'accepted'
+  const snapshots = new Map<string, { prev: AnnotationItem; seq: number }>()
+  const ids: string[] = []
+  const now = Date.now()
+  const nextPending = { ...pendingIds.value }
+
+  for (const item of targets) {
+    const idx = annotations.value.findIndex((x) => x.id === item.id)
+    if (idx < 0) continue
+    const prev = { ...annotations.value[idx] }
+    const seq = (mutationSeq.get(item.id) ?? 0) + 1
+    mutationSeq.set(item.id, seq)
+    snapshots.set(item.id, { prev, seq })
+    ids.push(item.id)
+    nextPending[item.id] = true
+    annotations.value[idx] = { ...prev, status: targetStatus, updated: now }
+  }
+  if (!ids.length) return
+
+  pendingIds.value = nextPending
+  batchPending.value = true
+  editingNoteId.value = ''
+  dismissingId.value = ''
+  planResult.value = null
+  emitAnnotationsSnapshot()
+
+  try {
+    const res = await api<{ ok: boolean; updated: AnnotationItem[] }>(
+      `/books/${props.bookId}/chapters/${props.chapterId}/annotations/batch`,
+      'POST',
+      { ids, status: targetStatus },
+    )
+    const updatedMap = new Map((res.updated ?? []).map((u) => [u.id, u]))
+    for (const [aid, snap] of snapshots) {
+      if (mutationSeq.get(aid) !== snap.seq) continue
+      const serverItem = updatedMap.get(aid)
+      if (!serverItem) continue
+      const curIdx = annotations.value.findIndex((x) => x.id === aid)
+      if (curIdx >= 0) {
+        annotations.value[curIdx] = { ...serverItem, stale: snap.prev.stale }
+      }
+    }
     emitAnnotationsSnapshot()
   } catch (e: any) {
-    errorMsg.value = e?.message || '更新批注状态失败'
+    for (const [aid, snap] of snapshots) {
+      if (mutationSeq.get(aid) !== snap.seq) continue
+      const curIdx = annotations.value.findIndex((x) => x.id === aid)
+      if (curIdx >= 0) annotations.value[curIdx] = snap.prev
+    }
+    emitAnnotationsSnapshot()
+    errorMsg.value = e?.message || '批量更新批注失败，已恢复原状态'
+  } finally {
+    const cleared = { ...pendingIds.value }
+    for (const [aid, snap] of snapshots) {
+      if (mutationSeq.get(aid) === snap.seq) delete cleared[aid]
+    }
+    pendingIds.value = cleared
+    batchPending.value = false
   }
 }
 
@@ -222,12 +468,15 @@ function openDismiss(ann: AnnotationItem) {
 
 async function removeAnnotation(ann: AnnotationItem) {
   errorMsg.value = ''
+  const prevList = [...annotations.value]
+  annotations.value = annotations.value.filter((x) => x.id !== ann.id)
+  planResult.value = null
+  emitAnnotationsSnapshot()
   try {
     await api(`/books/${props.bookId}/chapters/${props.chapterId}/annotations/${ann.id}`, 'DELETE')
-    annotations.value = annotations.value.filter((x) => x.id !== ann.id)
-    planResult.value = null
-    emitAnnotationsSnapshot()
   } catch (e: any) {
+    annotations.value = prevList
+    emitAnnotationsSnapshot()
     errorMsg.value = e?.message || '删除批注失败'
   }
 }
@@ -248,6 +497,8 @@ async function addManualAnnotation() {
     newIssue.value = ''
     newQuote.value = ''
     showNewForm.value = false
+    activeCardIndex.value = 0
+    mobileViewMode.value = 'card'
     emitAnnotationsSnapshot()
     emit('activeChanged', created.id)
   } catch (e: any) {
@@ -332,6 +583,7 @@ function onGraphDone(g: WorkflowGraph) {
     } else if (typeof g.summary?.text === 'string' && g.summary.text.trim()) {
       statusMsg.value = `修订候选稿已就绪（${g.kind === 'revise_local' ? '局部精准改写' : '整章统筹修订'}），请对照高亮差异确认应用。`
       emit('revisionReady', g)
+      if (isMobile.value) emit('close')
     }
   }
 }
@@ -342,266 +594,519 @@ function onGraphFailed(g: WorkflowGraph) {
 </script>
 
 <template>
-  <aside class="v2-annotation-rail" aria-label="统一批注轨道">
-    <header class="v2-ar-head">
-      <div class="v2-ar-title-row">
-        <strong>批注轨道</strong>
-        <div class="v2-ar-head-btns">
-          <button type="button" class="v2-mini-btn" @click="showNewForm = !showNewForm">
-            <UiIcon name="plus" />新建批注
-          </button>
-          <button
-            type="button"
-            class="v2-mini-btn"
-            :disabled="!draftText.trim()"
-            title="召回连续性 + 文学 AI 复审并刷新批注"
-            @click="triggerAiReview"
-          >
-            <UiIcon name="review" />AI 复审
-          </button>
-        </div>
-      </div>
-
-      <div class="v2-ar-filters" role="tablist" aria-label="批注来源过滤">
-        <button type="button" :class="{ active: filter === 'all' }" @click="filter = 'all'">
-          全部 ({{ counts.all }})
-        </button>
-        <button type="button" :class="{ active: filter === 'clean' }" @click="filter = 'clean'">
-          纯净阅读
-        </button>
-        <button type="button" :class="{ active: filter === 'continuity' }" @click="filter = 'continuity'">
-          🟠 连贯 ({{ counts.continuity }})
-        </button>
-        <button type="button" :class="{ active: filter === 'editor' }" @click="filter = 'editor'">
-          🟣 文学 ({{ counts.editor }})
-        </button>
-        <button type="button" :class="{ active: filter === 'author' }" @click="filter = 'author'">
-          🔵 我的 ({{ counts.author }})
-        </button>
-      </div>
-    </header>
-
-    <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
-    <div v-if="statusMsg" class="v2-banner v2-banner-ok">{{ statusMsg }}</div>
-
-    <div v-if="pendingRevision" class="v2-ar-pending-rev">
-      <div>
-        <strong>{{ pendingRevision.kind === 'draft_generate' ? '初稿' : pendingRevision.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，待验收</strong>
-        <small class="v2-muted">
-          字数 {{ Number(pendingRevision.summary?.beforeWords ?? 0).toLocaleString() }} →
-          {{ Number(pendingRevision.summary?.afterWords ?? 0).toLocaleString() }} 字
-        </small>
-      </div>
-      <button type="button" class="primary v2-mini-btn" @click="emit('openRevision', pendingRevision)">
-        <UiIcon name="eye" />对照应用
-      </button>
-    </div>
-
-    <WorkflowTraceCard
-      v-if="activeGraphId"
-      :book-id="bookId"
-      :graph-id="activeGraphId"
-      :refresh-tick="wfRefreshTick"
-      compact
-      @done="onGraphDone"
-      @failed="onGraphFailed"
-      @open-revision="(g) => emit('openRevision', g)"
-    />
-
-    <!-- Quick manual annotation form -->
-    <form v-if="showNewForm" class="v2-new-ann-form" @submit.prevent="addManualAnnotation">
-      <input
-        v-model="newQuote"
-        type="text"
-        placeholder="可选：摘录正文片段（也可直接在左侧划词添加）"
-      />
-      <textarea
-        v-model="newIssue"
-        rows="2"
-        placeholder="输入你的具体修改意见…"
-        aria-label="批注修改意见"
-      />
-      <div class="v2-new-ann-btns">
-        <button type="submit" class="primary v2-mini-btn">保存批注</button>
-        <button type="button" class="v2-mini-btn" @click="showNewForm = false">取消</button>
-      </div>
-    </form>
-
-    <div ref="railListEl" class="v2-ar-list">
-      <p v-if="filter === 'clean'" class="v2-empty">
-        已开启纯净阅读模式，所有批注与正文高亮已临时隐藏。切换回「全部」可继续审阅。
-      </p>
-      <p v-else-if="loading" class="v2-empty">正在加载批注…</p>
-      <p v-else-if="!visibleAnnotations.length" class="v2-empty">
-        当前无待处理批注。可在左侧正文划词「添加批注」，或点击「AI 复审」获取连贯性与文学意见。
-      </p>
-
-      <article
-        v-for="ann in visibleAnnotations"
-        :key="ann.id"
-        :data-ann-id="ann.id"
-        class="v2-ann-card"
-        :class="[
-          sourceMeta(ann.source).cls,
-          'ann-st-' + ann.status,
-          { 'is-active': activeAnnotationId === ann.id },
-        ]"
-        @click="emit('activeChanged', ann.id)"
+  <Teleport to="body" :disabled="!isMobile">
+    <div
+      :class="isMobile ? 'v2-ar-modal-backdrop' : 'v2-ar-rail-host'"
+      :data-paper-theme="paperTheme || 'paper'"
+      :role="isMobile ? 'dialog' : undefined"
+      :aria-modal="isMobile ? 'true' : undefined"
+      :aria-label="isMobile ? '批注卡片审阅弹窗' : undefined"
+      @click.self="isMobile && emit('close')"
+    >
+      <aside
+        class="v2-annotation-rail"
+        :class="{ 'is-mobile-modal': isMobile }"
+        aria-label="统一批注轨道"
       >
-        <div class="v2-ann-top">
-          <span class="v2-ann-badge" :class="sourceMeta(ann.source).cls">
-            {{ sourceMeta(ann.source).label }}
-          </span>
-          <span v-if="ann.severity === 'critical'" class="v2-sev-crit">硬伤</span>
-          <span v-else-if="ann.severity === 'major'" class="v2-sev-maj">重要</span>
-          <span v-if="ann.stale" class="v2-stale-tag" title="正文已改动，原引文未找到">原文已改</span>
-          <span v-if="ann.status === 'accepted'" class="v2-st-pill">已采纳</span>
-          <span v-else-if="ann.status === 'resolved'" class="v2-st-pill done">已解决</span>
-          <span v-else-if="ann.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
-          <button
-            type="button"
-            class="v2-icon-btn v2-ann-del"
-            title="删除批注"
-            @click="removeAnnotation(ann)"
-          >
-            <UiIcon name="x" />
-          </button>
-        </div>
+        <header class="v2-ar-head">
+          <div class="v2-ar-title-row">
+            <div class="v2-ar-title-group">
+              <strong>{{ isMobile ? '批注审阅' : '批注轨道' }}</strong>
+              <span v-if="isMobile && visibleAnnotations.length" class="v2-ar-mobile-counter">
+                {{ activeCardIndex + 1 }}/{{ visibleAnnotations.length }}
+              </span>
+            </div>
+            <div class="v2-ar-head-btns">
+              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="showNewForm = !showNewForm">
+                <UiIcon name="plus" />{{ isMobile ? '新建' : '新建批注' }}
+              </button>
+              <button
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn"
+                :disabled="!draftText.trim()"
+                title="召回连续性 + 文学 AI 复审并刷新批注"
+                @click="triggerAiReview"
+              >
+                <UiIcon name="review" />AI 复审
+              </button>
+              <button
+                v-if="isMobile"
+                type="button"
+                class="v2-icon-btn v2-ar-close-btn"
+                aria-label="关闭批注弹窗"
+                @click="emit('close')"
+              >
+                <UiIcon name="x" />
+              </button>
+            </div>
+          </div>
 
-        <button
-          v-if="ann.quote"
-          type="button"
-          class="v2-ann-quote"
-          title="点击定位到正文原句"
-          @click.stop="emit('locate', ann.quote, ann.startOffset, ann.endOffset, ann.id)"
-        >
-          「{{ ann.quote }}」
-        </button>
-
-        <div class="v2-ann-issue">{{ ann.issue }}</div>
-        <div v-if="ann.evidence" class="v2-ann-evidence">依据：{{ ann.evidence }}</div>
-        <div v-if="ann.suggestion" class="v2-ann-suggestion">建议：{{ ann.suggestion }}</div>
-        <div v-if="ann.authorNote" class="v2-ann-author-note">作者追注：{{ ann.authorNote }}</div>
-
-        <!-- Inline append authorNote form -->
-        <form
-          v-if="editingNoteId === ann.id"
-          class="v2-ann-inline-form"
-          @submit.prevent="setStatus(ann, 'accepted', noteDraft)"
-        >
-          <input
-            v-model="noteDraft"
-            type="text"
-            placeholder="追加具体改法指示（如：按此方向改，但保留他摸刀的动作）"
-          />
-          <button type="submit" class="primary v2-mini-btn">采纳并保存追注</button>
-          <button type="button" class="v2-mini-btn" @click="editingNoteId = ''">取消</button>
-        </form>
-
-        <!-- Inline dismiss reason form -->
-        <form
-          v-else-if="dismissingId === ann.id"
-          class="v2-ann-inline-form"
-          @submit.prevent="setStatus(ann, 'dismissed', dismissReason)"
-        >
-          <input
-            v-model="dismissReason"
-            type="text"
-            placeholder="可选：说明忽略理由（记入本章决议，防复审重复误报）"
-          />
-          <button type="submit" class="v2-mini-btn">确认忽略</button>
-          <button type="button" class="v2-mini-btn" @click="dismissingId = ''">取消</button>
-        </form>
-
-        <!-- Lightweight action buttons -->
-        <div v-else-if="ann.status !== 'resolved'" class="v2-ann-actions">
-          <template v-if="ann.source !== 'author'">
+          <div class="v2-ar-filters" role="tablist" aria-label="批注来源过滤">
+            <button type="button" :class="{ active: filter === 'all' }" @click="setFilter('all')">
+              全部 ({{ counts.all }})
+            </button>
+            <button type="button" :class="{ active: filter === 'clean' }" @click="setFilter('clean')">
+              纯净阅读
+            </button>
             <button
               type="button"
-              class="v2-mini-btn"
-              :class="{ primary: ann.status === 'accepted' }"
-              @click="setStatus(ann, ann.status === 'accepted' ? 'open' : 'accepted')"
+              :class="{ active: filter === 'continuity' }"
+              @click="setFilter('continuity')"
             >
-              {{ ann.status === 'accepted' ? '取消采纳' : '采纳' }}
+              🟠 连贯 ({{ counts.continuity }})
             </button>
-            <button type="button" class="v2-mini-btn" @click="openAppendNote(ann)">采纳并追注</button>
-            <button type="button" class="v2-mini-btn" @click="openDismiss(ann)">忽略</button>
-          </template>
-          <template v-else>
-            <span class="v2-muted">已自动纳入待修改队列（最高优先）</span>
-          </template>
-        </div>
-      </article>
+            <button type="button" :class="{ active: filter === 'editor' }" @click="setFilter('editor')">
+              🟣 文学 ({{ counts.editor }})
+            </button>
+            <button type="button" :class="{ active: filter === 'author' }" @click="setFilter('author')">
+              🔵 我的 ({{ counts.author }})
+            </button>
+          </div>
 
-      <label v-if="hiddenCount > 0 || showResolved" class="v2-show-resolved">
-        <input v-model="showResolved" type="checkbox" />
-        <span>显示已解决 / 已忽略的历史批注（{{ hiddenCount }}）</span>
-      </label>
-    </div>
+          <!-- One-click Accept All / Unaccept All bar (Desktop & Mobile) -->
+          <div
+            v-if="filter !== 'clean' && selectableAiAnnotations.length > 0"
+            class="v2-ar-batch-bar"
+          >
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn v2-ar-batch-btn"
+              :class="{ primary: !allAiAccepted, 'is-all-accepted': allAiAccepted }"
+              :aria-pressed="allAiAccepted"
+              @click="toggleAcceptAll"
+            >
+              <UiIcon name="check" />
+              {{
+                allAiAccepted
+                  ? `取消全选采纳 (${selectableAiAnnotations.length})`
+                  : `一键全选采纳 (${unacceptedAiCount})`
+              }}
+            </button>
+            <span class="v2-ar-batch-stat">
+              已采纳 {{ acceptedAiCount }}/{{ selectableAiAnnotations.length }}
+            </span>
+            <button
+              v-if="isMobile && visibleAnnotations.length > 1"
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn v2-ar-view-toggle"
+              @click="mobileViewMode = mobileViewMode === 'card' ? 'list' : 'card'"
+            >
+              {{ mobileViewMode === 'card' ? '列表' : '卡片' }}
+            </button>
+          </div>
+        </header>
 
-    <!-- Bottom Sticky Confirmed Revision Bar -->
-    <footer class="v2-ar-footer" aria-label="确认式修订操作条">
-      <div v-if="planResult" class="v2-plan-preview">
-        <div class="v2-plan-head">
-          <strong>主编预判建议：{{ planResult.recommendedMode === 'local' ? '局部并行调整' : '整章统筹调整' }}</strong>
-          <button type="button" class="v2-icon-btn" @click="planResult = null"><UiIcon name="x" /></button>
+        <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
+        <div v-if="statusMsg" class="v2-banner v2-banner-ok">{{ statusMsg }}</div>
+
+        <div v-if="pendingRevision" class="v2-ar-pending-rev">
+          <div>
+            <strong>{{ pendingRevision.kind === 'draft_generate' ? '初稿' : pendingRevision.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，待验收</strong>
+            <small class="v2-muted">
+              字数 {{ Number(pendingRevision.summary?.beforeWords ?? 0).toLocaleString() }} →
+              {{ Number(pendingRevision.summary?.afterWords ?? 0).toLocaleString() }} 字
+            </small>
+          </div>
+          <button
+            type="button"
+            class="primary v2-mini-btn v2-nowrap-btn"
+            @click="emit('openRevision', pendingRevision); isMobile && emit('close')"
+          >
+            <UiIcon name="eye" />对照应用
+          </button>
         </div>
-        <p>{{ planResult.reason }}</p>
-        <div v-if="planResult.blocks.length" class="v2-plan-blocks">
-          <span v-for="blk in planResult.blocks" :key="blk.blockId" class="v2-plan-chip">
-            {{ blk.blockId }}（{{ blk.annotationCount }} 条）
-          </span>
-        </div>
-        <button
-          type="button"
-          class="primary v2-mini-btn"
-          :disabled="executing"
-          @click="executeRevision(planResult.recommendedMode)"
+
+        <WorkflowTraceCard
+          v-if="activeGraphId"
+          :book-id="bookId"
+          :graph-id="activeGraphId"
+          :refresh-tick="wfRefreshTick"
+          compact
+          @done="onGraphDone"
+          @failed="onGraphFailed"
+          @open-revision="(g) => { emit('openRevision', g); isMobile && emit('close') }"
+        />
+
+        <!-- Quick manual annotation form -->
+        <form v-if="showNewForm" class="v2-new-ann-form" @submit.prevent="addManualAnnotation">
+          <input
+            v-model="newQuote"
+            type="text"
+            placeholder="可选：摘录正文片段（也可直接在正文划词添加）"
+          />
+          <textarea
+            v-model="newIssue"
+            rows="2"
+            placeholder="输入你的具体修改意见…"
+            aria-label="批注修改意见"
+          />
+          <div class="v2-new-ann-btns">
+            <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">保存批注</button>
+            <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="showNewForm = false">取消</button>
+          </div>
+        </form>
+
+        <!-- Mobile Card-Deck View -->
+        <div
+          v-if="isMobile && mobileViewMode === 'card'"
+          class="v2-ar-mobile-stage"
+          @touchstart.passive="onCardTouchStart"
+          @touchend="onCardTouchEnd"
         >
-          <UiIcon name="spark" />确认按建议执行
-        </button>
-      </div>
+          <p v-if="filter === 'clean'" class="v2-empty">
+            已开启纯净阅读模式，所有批注与正文高亮已临时隐藏。切换回「全部」可继续审阅。
+          </p>
+          <p v-else-if="loading" class="v2-empty">正在加载批注…</p>
+          <p v-else-if="!currentCard" class="v2-empty">
+            当前无待处理批注。可在正文划词「添加批注」，或点击上方「AI 复审」获取连贯性与文学意见。
+          </p>
 
-      <input
-        v-model="extraInstruction"
-        type="text"
-        class="v2-ar-extra-input"
-        placeholder="可选：整章补充修订说明…"
-      />
+          <template v-else>
+            <div class="v2-ar-carousel-nav">
+              <button
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn v2-ar-nav-btn"
+                :disabled="activeCardIndex <= 0"
+                aria-label="上一条批注"
+                @click="prevCard"
+              >
+                <UiIcon name="chevron-left" />上一条
+              </button>
+              <span class="v2-ar-carousel-pos">
+                第 <strong>{{ activeCardIndex + 1 }}</strong> / {{ visibleAnnotations.length }} 条
+              </span>
+              <button
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn v2-ar-nav-btn"
+                :disabled="activeCardIndex >= visibleAnnotations.length - 1"
+                aria-label="下一条批注"
+                @click="nextCard"
+              >
+                下一条<UiIcon name="chevron-right" />
+              </button>
+            </div>
 
-      <div class="v2-ar-confirm-row">
-        <span class="v2-ar-queue-count">
-          已选 <strong>{{ queuedAnnotations.length }}</strong> 条意见
-        </span>
-        <div class="v2-ar-confirm-btns">
-          <button
-            type="button"
-            class="v2-mini-btn"
-            :disabled="planning || (!queuedAnnotations.length && !extraInstruction.trim())"
-            @click="requestPlan"
-          >
-            {{ planning ? '预判中…' : '主编预判' }}
-          </button>
-          <button
-            type="button"
-            class="primary v2-mini-btn"
-            :disabled="executing || !queuedAnnotations.length"
-            title="未批注段落一字不动，互不重叠选区并行改写"
-            @click="executeRevision('local')"
-          >
-            确认局部调整
-          </button>
-          <button
-            type="button"
-            class="v2-mini-btn"
-            :disabled="executing || (!queuedAnnotations.length && !extraInstruction.trim())"
-            title="统筹重写整章并保留未质疑有效情节"
-            @click="executeRevision('chapter')"
-          >
-            确认整章调整
-          </button>
+            <div class="v2-ar-card-scroll">
+              <article
+                :key="currentCard.id"
+                :data-ann-id="currentCard.id"
+                class="v2-ann-card v2-ann-card-mobile"
+                :class="[
+                  sourceMeta(currentCard.source).cls,
+                  'ann-st-' + currentCard.status,
+                  { 'is-syncing': pendingIds[currentCard.id] },
+                ]"
+              >
+                <div class="v2-ann-top">
+                  <span class="v2-ann-badge" :class="sourceMeta(currentCard.source).cls">
+                    {{ sourceMeta(currentCard.source).label }}
+                  </span>
+                  <span v-if="currentCard.severity === 'critical'" class="v2-sev-crit">硬伤</span>
+                  <span v-else-if="currentCard.severity === 'major'" class="v2-sev-maj">重要</span>
+                  <span v-if="currentCard.stale" class="v2-stale-tag" title="正文已改动，原引文未找到">原文已改</span>
+                  <span v-if="currentCard.status === 'accepted'" class="v2-st-pill">✓ 已采纳</span>
+                  <span v-else-if="currentCard.status === 'resolved'" class="v2-st-pill done">已解决</span>
+                  <span v-else-if="currentCard.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
+                  <button
+                    type="button"
+                    class="v2-icon-btn v2-ann-del"
+                    title="删除批注"
+                    aria-label="删除批注"
+                    @click.stop="removeAnnotation(currentCard)"
+                  >
+                    <UiIcon name="x" />
+                  </button>
+                </div>
+
+                <button
+                  v-if="currentCard.quote"
+                  type="button"
+                  class="v2-ann-quote v2-ann-quote-mobile"
+                  title="点击定位到正文原句"
+                  @click.stop="locateQuote(currentCard)"
+                >
+                  <span class="v2-ann-quote-text">「{{ currentCard.quote }}」</span>
+                  <span class="v2-ann-quote-jump">定位正文 ›</span>
+                </button>
+
+                <div class="v2-ann-issue">{{ currentCard.issue }}</div>
+                <div v-if="currentCard.evidence" class="v2-ann-evidence">
+                  <strong>依据：</strong>{{ currentCard.evidence }}
+                </div>
+                <div v-if="currentCard.suggestion" class="v2-ann-suggestion">
+                  <strong>建议：</strong>{{ currentCard.suggestion }}
+                </div>
+                <div v-if="currentCard.authorNote" class="v2-ann-author-note">
+                  作者追注：{{ currentCard.authorNote }}
+                </div>
+
+                <!-- Inline append authorNote form -->
+                <form
+                  v-if="editingNoteId === currentCard.id"
+                  class="v2-ann-inline-form"
+                  @submit.prevent="setStatus(currentCard, 'accepted', noteDraft)"
+                >
+                  <input
+                    v-model="noteDraft"
+                    type="text"
+                    placeholder="追加具体改法指示（如：按此方向改，但保留他摸刀的动作）"
+                  />
+                  <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存</button>
+                  <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+                </form>
+
+                <!-- Inline dismiss reason form -->
+                <form
+                  v-else-if="dismissingId === currentCard.id"
+                  class="v2-ann-inline-form"
+                  @submit.prevent="setStatus(currentCard, 'dismissed', dismissReason)"
+                >
+                  <input
+                    v-model="dismissReason"
+                    type="text"
+                    placeholder="可选：说明忽略理由（记入本章决议，防复审重复误报）"
+                  />
+                  <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
+                  <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+                </form>
+
+                <!-- Mobile spacious touch action buttons -->
+                <div v-else-if="currentCard.status !== 'resolved'" class="v2-ann-actions v2-ann-actions-mobile">
+                  <template v-if="currentCard.source !== 'author'">
+                    <button
+                      type="button"
+                      class="v2-ann-accept-btn v2-nowrap-btn"
+                      :class="{ primary: currentCard.status === 'accepted', 'is-accepted': currentCard.status === 'accepted' }"
+                      :aria-pressed="currentCard.status === 'accepted'"
+                      @click.stop="setStatus(currentCard, currentCard.status === 'accepted' ? 'open' : 'accepted')"
+                    >
+                      <UiIcon name="check" />{{ currentCard.status === 'accepted' ? '已采纳' : '采纳' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="v2-nowrap-btn"
+                      @click.stop="openAppendNote(currentCard)"
+                    >
+                      采纳并追注
+                    </button>
+                    <button
+                      type="button"
+                      class="v2-nowrap-btn"
+                      @click.stop="openDismiss(currentCard)"
+                    >
+                      忽略
+                    </button>
+                  </template>
+                  <template v-else>
+                    <span class="v2-muted">已自动纳入待修改队列（最高优先）</span>
+                  </template>
+                </div>
+              </article>
+            </div>
+
+            <div class="v2-ar-swipe-hint">
+              <span>左右滑动或点上方按钮切换</span>
+              <label v-if="hiddenCount > 0 || showResolved" class="v2-show-resolved-inline">
+                <input v-model="showResolved" type="checkbox" />
+                <span>含已处理 ({{ hiddenCount }})</span>
+              </label>
+            </div>
+          </template>
         </div>
-      </div>
-    </footer>
-  </aside>
+
+        <!-- Desktop Rail List OR Mobile Quick List Mode -->
+        <div v-else ref="railListEl" class="v2-ar-list">
+          <p v-if="filter === 'clean'" class="v2-empty">
+            已开启纯净阅读模式，所有批注与正文高亮已临时隐藏。切换回「全部」可继续审阅。
+          </p>
+          <p v-else-if="loading" class="v2-empty">正在加载批注…</p>
+          <p v-else-if="!visibleAnnotations.length" class="v2-empty">
+            当前无待处理批注。可在左侧正文划词「添加批注」，或点击「AI 复审」获取连贯性与文学意见。
+          </p>
+
+          <article
+            v-for="(ann, idx) in visibleAnnotations"
+            :key="ann.id"
+            :data-ann-id="ann.id"
+            class="v2-ann-card"
+            :class="[
+              sourceMeta(ann.source).cls,
+              'ann-st-' + ann.status,
+              { 'is-active': activeAnnotationId === ann.id, 'is-syncing': pendingIds[ann.id] },
+            ]"
+            @click="isMobile ? selectCardAt(idx) : emit('activeChanged', ann.id)"
+          >
+            <div class="v2-ann-top">
+              <span class="v2-ann-badge" :class="sourceMeta(ann.source).cls">
+                {{ sourceMeta(ann.source).label }}
+              </span>
+              <span v-if="ann.severity === 'critical'" class="v2-sev-crit">硬伤</span>
+              <span v-else-if="ann.severity === 'major'" class="v2-sev-maj">重要</span>
+              <span v-if="ann.stale" class="v2-stale-tag" title="正文已改动，原引文未找到">原文已改</span>
+              <span v-if="ann.status === 'accepted'" class="v2-st-pill">✓ 已采纳</span>
+              <span v-else-if="ann.status === 'resolved'" class="v2-st-pill done">已解决</span>
+              <span v-else-if="ann.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
+              <button
+                type="button"
+                class="v2-icon-btn v2-ann-del"
+                title="删除批注"
+                @click.stop="removeAnnotation(ann)"
+              >
+                <UiIcon name="x" />
+              </button>
+            </div>
+
+            <button
+              v-if="ann.quote"
+              type="button"
+              class="v2-ann-quote"
+              title="点击定位到正文原句"
+              @click.stop="locateQuote(ann)"
+            >
+              「{{ ann.quote }}」
+            </button>
+
+            <div class="v2-ann-issue">{{ ann.issue }}</div>
+            <div v-if="ann.evidence" class="v2-ann-evidence">依据：{{ ann.evidence }}</div>
+            <div v-if="ann.suggestion" class="v2-ann-suggestion">建议：{{ ann.suggestion }}</div>
+            <div v-if="ann.authorNote" class="v2-ann-author-note">作者追注：{{ ann.authorNote }}</div>
+
+            <!-- Inline append authorNote form -->
+            <form
+              v-if="editingNoteId === ann.id"
+              class="v2-ann-inline-form"
+              @click.stop
+              @submit.prevent="setStatus(ann, 'accepted', noteDraft)"
+            >
+              <input
+                v-model="noteDraft"
+                type="text"
+                placeholder="追加具体改法指示（如：按此方向改，但保留他摸刀的动作）"
+              />
+              <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存追注</button>
+              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+            </form>
+
+            <!-- Inline dismiss reason form -->
+            <form
+              v-else-if="dismissingId === ann.id"
+              class="v2-ann-inline-form"
+              @click.stop
+              @submit.prevent="setStatus(ann, 'dismissed', dismissReason)"
+            >
+              <input
+                v-model="dismissReason"
+                type="text"
+                placeholder="可选：说明忽略理由（记入本章决议，防复审重复误报）"
+              />
+              <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
+              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+            </form>
+
+            <!-- Lightweight action buttons -->
+            <div v-else-if="ann.status !== 'resolved'" class="v2-ann-actions">
+              <template v-if="ann.source !== 'author'">
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-ann-accept-btn v2-nowrap-btn"
+                  :class="{ primary: ann.status === 'accepted', 'is-accepted': ann.status === 'accepted' }"
+                  :aria-pressed="ann.status === 'accepted'"
+                  @click.stop="setStatus(ann, ann.status === 'accepted' ? 'open' : 'accepted')"
+                >
+                  {{ ann.status === 'accepted' ? '✓ 已采纳' : '采纳' }}
+                </button>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-nowrap-btn"
+                  @click.stop="openAppendNote(ann)"
+                >
+                  采纳并追注
+                </button>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-nowrap-btn"
+                  @click.stop="openDismiss(ann)"
+                >
+                  忽略
+                </button>
+              </template>
+              <template v-else>
+                <span class="v2-muted">已自动纳入待修改队列（最高优先）</span>
+              </template>
+            </div>
+          </article>
+
+          <label v-if="hiddenCount > 0 || showResolved" class="v2-show-resolved">
+            <input v-model="showResolved" type="checkbox" />
+            <span>显示已解决 / 已忽略的历史批注（{{ hiddenCount }}）</span>
+          </label>
+        </div>
+
+        <!-- Bottom Sticky Confirmed Revision Bar -->
+        <footer class="v2-ar-footer" aria-label="确认式修订操作条">
+          <div v-if="planResult" class="v2-plan-preview">
+            <div class="v2-plan-head">
+              <strong>主编预判建议：{{ planResult.recommendedMode === 'local' ? '局部并行调整' : '整章统筹调整' }}</strong>
+              <button type="button" class="v2-icon-btn" @click="planResult = null"><UiIcon name="x" /></button>
+            </div>
+            <p>{{ planResult.reason }}</p>
+            <div v-if="planResult.blocks.length" class="v2-plan-blocks">
+              <span v-for="blk in planResult.blocks" :key="blk.blockId" class="v2-plan-chip">
+                {{ blk.blockId }}（{{ blk.annotationCount }} 条）
+              </span>
+            </div>
+            <button
+              type="button"
+              class="primary v2-mini-btn v2-nowrap-btn"
+              :disabled="executing"
+              @click="executeRevision(planResult.recommendedMode)"
+            >
+              <UiIcon name="spark" />确认按建议执行
+            </button>
+          </div>
+
+          <input
+            v-model="extraInstruction"
+            type="text"
+            class="v2-ar-extra-input"
+            placeholder="可选：整章补充修订说明…"
+          />
+
+          <div class="v2-ar-confirm-row">
+            <span class="v2-ar-queue-count">
+              已选 <strong>{{ queuedAnnotations.length }}</strong> 条{{ isMobile ? '' : '意见' }}
+            </span>
+            <div class="v2-ar-confirm-btns">
+              <button
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn"
+                :disabled="planning || (!queuedAnnotations.length && !extraInstruction.trim())"
+                @click="requestPlan"
+              >
+                {{ planning ? '预判中…' : '主编预判' }}
+              </button>
+              <button
+                type="button"
+                class="primary v2-mini-btn v2-nowrap-btn"
+                :disabled="executing || !queuedAnnotations.length"
+                title="未批注段落一字不动，互不重叠选区并行改写"
+                @click="executeRevision('local')"
+              >
+                {{ isMobile ? '局部调整' : '确认局部调整' }}
+              </button>
+              <button
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn"
+                :disabled="executing || (!queuedAnnotations.length && !extraInstruction.trim())"
+                title="统筹重写整章并保留未质疑有效情节"
+                @click="executeRevision('chapter')"
+              >
+                {{ isMobile ? '整章调整' : '确认整章调整' }}
+              </button>
+            </div>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  </Teleport>
 </template>

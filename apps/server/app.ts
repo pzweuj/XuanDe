@@ -755,13 +755,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   // 4. Unified Annotations & AI Re-Review (Stage 4)
   app.get(cp + '/annotations', async (r) => {
     const b = book(r)
-    b.sync()
-    return listReconciledAnnotations(b, cid(r))
+    const chId = cid(r)
+    b.sync(chId)
+    return listReconciledAnnotations(b, chId)
   })
   app.post(cp + '/annotations', async (r) => {
     const b = book(r)
-    b.sync()
     const chId = cid(r)
+    b.sync(chId)
     const ch = b.chapter(chId)
     const text = b.draft(ch).text
     const body = z
@@ -821,6 +822,17 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       })
     }
     return updated
+  })
+  app.post(cp + '/annotations/batch', async (r) => {
+    const b = book(r)
+    const body = z
+      .object({
+        ids: z.array(uid).min(1).max(200),
+        status: z.enum(['open', 'accepted', 'dismissed']),
+      })
+      .parse(r.body)
+    const updated = b.batchUpdateAnnotationsStatus(cid(r), body.ids, body.status)
+    return { ok: true, updated }
   })
   app.delete(cp + '/annotations/:aid', async (r) => {
     book(r).deleteAnnotation(params(r).aid)
