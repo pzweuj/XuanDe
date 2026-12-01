@@ -499,6 +499,7 @@ export interface WorkflowGraph {
   id: string
   bookId: string
   chapter: string
+  chapterTitle?: string
   kind: string
   status: WorkflowGraphStatus
   input: Record<string, any>
@@ -506,6 +507,54 @@ export interface WorkflowGraph {
   created: number
   updated: number
   nodes: WorkflowNode[]
+}
+export interface DebugCallItem {
+  id: number
+  run: string
+  role: string
+  chapterId: string
+  chapterTitle: string
+  profile: Record<string, any>
+  instructionsLen: number
+  materialLen: number
+  tools: ToolTraceItem[]
+}
+export interface DebugCallDetail {
+  id: number
+  run: string
+  role: string
+  profile: Record<string, any>
+  instructions: string
+  material: string
+  tools: ToolTraceItem[]
+}
+export interface DebugBinding {
+  role: string
+  bound: boolean
+  modelName: string
+  modelId: string
+  gatewayName: string
+  gatewayUrl: string
+  protocol: string
+  timeoutSec: number | null
+  maxTokens: number | null
+  thinkingLevel: ThinkingLevel
+}
+export interface DebugBundle {
+  serverTime: number
+  workflows: WorkflowGraph[]
+  calls: DebugCallItem[]
+  runs: Array<{
+    id: string
+    chapter: string
+    chapterTitle: string
+    kind: string
+    status: string
+    stage: string
+    error: string
+    created: number
+  }>
+  bindings: DebugBinding[]
 }
 export interface AssetAuditLog {
   id: string

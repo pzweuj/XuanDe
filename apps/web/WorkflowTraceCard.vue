@@ -13,14 +13,33 @@ const emit = defineEmits<{
   done: [graph: WorkflowGraph]
   failed: [graph: WorkflowGraph]
   updated: [graph: WorkflowGraph]
+  retried: [graphId: string]
+  openDebug: [graphId: string]
 }>()
 
 const graph = ref<WorkflowGraph | null>(null)
 const expanded = ref(!props.compact)
 const inspectNodeKey = ref('')
 const cancelling = ref(false)
+const retrying = ref(false)
+const retryErr = ref('')
 let es: EventSource | null = null
 let notifiedTerminal = false
+
+const retryableKinds = new Set([
+  'complete_archive',
+  'annotations_review',
+  'draft_generate',
+  'revise_local',
+  'revise_chapter',
+])
+
+const canRetry = computed(
+  () =>
+    Boolean(graph.value) &&
+    retryableKinds.has(graph.value!.kind) &&
+    ['failed', 'cancelled', 'interrupted'].includes(graph.value!.status),
+)
 
 function closeStream() {
   if (es) {
@@ -115,6 +134,24 @@ async function cancel() {
     cancelling.value = false
   }
 }
+
+async function retry() {
+  if (!graph.value || retrying.value) return
+  retrying.value = true
+  retryErr.value = ''
+  try {
+    const res = await api<{ graphId: string }>(
+      `/books/${props.bookId}/workflows/${graph.value.id}/retry`,
+      'POST',
+      {},
+    )
+    emit('retried', res.graphId)
+  } catch (e: any) {
+    retryErr.value = e?.message || '重试失败'
+  } finally {
+    retrying.value = false
+  }
+}
 </script>
 
 <template>
@@ -147,6 +184,24 @@ async function cancel() {
         >
           <UiIcon name="stop" />取消
         </button>
+        <button
+          v-else-if="canRetry"
+          type="button"
+          class="wf-cancel-btn"
+          :disabled="retrying"
+          @click="retry"
+        >
+          <UiIcon name="reset" />{{ retrying ? '重试中…' : '重试' }}
+        </button>
+        <button
+          v-if="graph.status === 'failed' || graph.status === 'interrupted'"
+          type="button"
+          class="wf-cancel-btn"
+          title="在 Debug 诊断台查看完整失败明细"
+          @click="emit('openDebug', graph.id)"
+        >
+          <UiIcon name="bug" />详情
+        </button>
       </div>
     </header>
 
@@ -173,6 +228,7 @@ async function cancel() {
             <span v-else-if="durationText(node)" class="wf-node-dur">{{ durationText(node) }}</span>
           </div>
           <div v-if="inspectNodeKey === node.nodeKey" class="wf-node-detail">
+            <div v-if="node.error" class="wf-meta-line wf-node-err-full">错误信息：{{ node.error }}</div>
             <div v-if="node.inputSummary" class="wf-meta-line">输入摘要：{{ node.inputSummary }}</div>
             <div v-if="node.dependsOn.length" class="wf-meta-line">
               前置依赖：{{ node.dependsOn.join(', ') }}
@@ -220,7 +276,8 @@ async function cancel() {
       </div>
 
       <div v-else-if="graph.status === 'failed' && graph.summary?.error" class="wf-error-box">
-        {{ graph.summary.error }}
+        <div>{{ graph.summary.error }}</div>
+        <div v-if="retryErr" class="wf-meta-line">{{ retryErr }}</div>
       </div>
     </div>
   </section>

@@ -522,6 +522,25 @@ export class WorkflowScheduler {
 
         const inFlight = new Map<string, Promise<void>>()
         let firstError: Error | null = null
+        let firstFailedMeta: { nodeKey: string; label: string; role: string } | null = null
+
+        const serializeErr = (errObj: Error) => {
+          const anyErr = errObj as Error & { code?: unknown; cause?: unknown; status?: unknown }
+          const causeMsg =
+            anyErr.cause instanceof Error
+              ? anyErr.cause.message
+              : anyErr.cause !== undefined
+                ? String(anyErr.cause)
+                : undefined
+          return {
+            name: errObj.name || 'Error',
+            message: errObj.message || String(errObj),
+            ...(anyErr.code !== undefined ? { code: String(anyErr.code) } : {}),
+            ...(anyErr.status !== undefined ? { status: Number(anyErr.status) } : {}),
+            ...(causeMsg ? { cause: causeMsg.slice(0, 600) } : {}),
+            ...(errObj.stack ? { stack: errObj.stack.split('\n').slice(0, 10).join('\n') } : {}),
+          }
+        }
 
         const scheduleReady = (): boolean => {
           let startedAny = false
@@ -599,14 +618,27 @@ export class WorkflowScheduler {
                 emitUpdate()
               } catch (err) {
                 const errObj = err instanceof Error ? err : new Error(String(err))
-                if (!firstError) firstError = errObj
+                if (!firstError) {
+                  firstError = errObj
+                  firstFailedMeta = {
+                    nodeKey: nodeSpec.nodeKey,
+                    label: nodeSpec.label,
+                    role: nodeSpec.role,
+                  }
+                }
                 statuses.set(nodeSpec.nodeKey, 'failed')
                 liveActivities.delete(nodeSpec.nodeKey)
                 book.db
                   .prepare(
-                    "UPDATE workflow_nodes SET status='failed',error=?,finished_at=? WHERE graph_id=? AND node_key=?",
+                    "UPDATE workflow_nodes SET status='failed',error=?,result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
                   )
-                  .run(errObj.message, Date.now(), graphId, nodeSpec.nodeKey)
+                  .run(
+                    errObj.message,
+                    JSON.stringify({ _error: serializeErr(errObj) }),
+                    Date.now(),
+                    graphId,
+                    nodeSpec.nodeKey,
+                  )
                 emitUpdate()
               } finally {
                 inFlight.delete(nodeSpec.nodeKey)
@@ -639,9 +671,23 @@ export class WorkflowScheduler {
         }
 
         if (firstError) {
+          const failedInfo = firstFailedMeta as { nodeKey: string; label: string; role: string } | null
           book.db
             .prepare("UPDATE workflow_graphs SET status='failed',summary_json=?,updated=? WHERE id=?")
-            .run(JSON.stringify({ error: (firstError as Error).message }), Date.now(), graphId)
+            .run(
+              JSON.stringify({
+                error: (firstError as Error).message,
+                ...(failedInfo
+                  ? {
+                      failedNodeKey: failedInfo.nodeKey,
+                      failedNodeLabel: failedInfo.label,
+                      failedRole: failedInfo.role,
+                    }
+                  : {}),
+              }),
+              Date.now(),
+              graphId,
+            )
           emitUpdate()
           return
         }

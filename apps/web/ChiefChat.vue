@@ -22,7 +22,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   graphDispatched: [graphId: string]
   workflowDone: [graph: WorkflowGraph]
+  workflowFailed: [graph: WorkflowGraph]
   bookChanged: []
+  openDebug: [graphId?: string]
+  failedCountChanged: [count: number]
 }>()
 
 const scope = ref<'chapter' | 'book'>(props.chapterId ? 'chapter' : 'book')
@@ -87,6 +90,10 @@ async function loadRecentGraphs() {
   try {
     const qs = props.chapterId ? `?chapter=${encodeURIComponent(props.chapterId)}` : ''
     recentGraphs.value = await api<WorkflowGraph[]>(`/books/${props.bookId}/workflows${qs}`)
+    const fails = recentGraphs.value.filter(
+      (g) => g.status === 'failed' || g.status === 'interrupted',
+    ).length
+    emit('failedCountChanged', fails)
     if (!props.activeGraphId && recentGraphs.value.length) {
       if (!selectedGraphId.value || !recentGraphs.value.some((g) => g.id === selectedGraphId.value)) {
         selectedGraphId.value = recentGraphs.value[0].id
@@ -119,13 +126,32 @@ watch(
   { immediate: true },
 )
 
+function syncComposerHeight() {
+  const el = inputEl.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.max(44, Math.min(132, el.scrollHeight))}px`
+}
+
 function useQuickPrompt(text: string) {
   input.value = text
+  void nextTick(syncComposerHeight)
 }
 
 function handleWorkflowDone(g: WorkflowGraph) {
   void loadRecentGraphs()
   emit('workflowDone', g)
+}
+
+function handleWorkflowFailed(g: WorkflowGraph) {
+  void loadRecentGraphs()
+  emit('workflowFailed', g)
+}
+
+function handleWorkflowRetried(gid: string) {
+  selectedGraphId.value = gid
+  emit('graphDispatched', gid)
+  void loadRecentGraphs()
 }
 
 async function sendMessage() {
@@ -134,6 +160,7 @@ async function sendMessage() {
   errorMsg.value = ''
   sending.value = true
   input.value = ''
+  void nextTick(syncComposerHeight)
   streamingText.value = ''
   liveTools.value = []
 
@@ -247,6 +274,7 @@ function prefillPrompt(text: string, targetScope?: 'chapter' | 'book') {
   else if (targetScope === 'book') scope.value = 'book'
   input.value = text
   void nextTick(() => {
+    syncComposerHeight()
     inputEl.value?.focus()
   })
 }
@@ -342,6 +370,9 @@ defineExpose({ prefillPrompt, refresh })
       :graph-id="displayedGraphId"
       :compact="!activeGraphId"
       @done="handleWorkflowDone"
+      @failed="handleWorkflowFailed"
+      @retried="handleWorkflowRetried"
+      @open-debug="(gid) => emit('openDebug', gid)"
     />
 
     <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
@@ -392,7 +423,10 @@ defineExpose({ prefillPrompt, refresh })
             :book-id="bookId"
             :graph-id="m.workflowId"
             compact
-            @done="(g) => emit('workflowDone', g)"
+            @done="handleWorkflowDone"
+            @failed="handleWorkflowFailed"
+            @retried="handleWorkflowRetried"
+            @open-debug="(gid) => emit('openDebug', gid)"
           />
         </div>
       </div>
@@ -411,17 +445,18 @@ defineExpose({ prefillPrompt, refresh })
       <textarea
         ref="inputEl"
         v-model="input"
-        rows="2"
+        rows="1"
         :placeholder="
           scope === 'chapter'
-            ? `向主编发指令（当前：${chapterTitle || '本章'}）… Ctrl+Enter 发送`
-            : '向主编发全书级指令（查伏笔、改纲、定长期规则）… Ctrl+Enter 发送'
+            ? '向主编发本章指令…'
+            : '向主编发全书指令…'
         "
         aria-label="主编对话输入"
+        @input="syncComposerHeight"
         @keydown.ctrl.enter.prevent="sendMessage"
         @keydown.meta.enter.prevent="sendMessage"
       />
-      <button type="submit" class="primary" :disabled="sending || !input.trim()">
+      <button type="submit" class="primary v2-chat-send-btn" :disabled="sending || !input.trim()">
         <UiIcon name="send" />发送
       </button>
     </form>

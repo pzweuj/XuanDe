@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
 import ChiefChat from './ChiefChat.vue'
+import ChiefDebugDrawer from './ChiefDebugDrawer.vue'
 import UiIcon from './UiIcon.vue'
 import type { Detail, WorkflowGraph } from './client'
 
@@ -25,10 +26,14 @@ const emit = defineEmits<{
   resetWidth: []
   graphDispatched: [graphId: string]
   workflowDone: [graph: WorkflowGraph]
+  workflowFailed: [graph: WorkflowGraph]
 }>()
 
 const chatRef = ref<InstanceType<typeof ChiefChat>>()
 const resizing = ref(false)
+const showDebug = ref(false)
+const debugGraphId = ref('')
+const failedCount = ref(0)
 let dragStartX = 0
 let dragStartWidth = 0
 
@@ -62,14 +67,29 @@ function stopResize() {
 onBeforeUnmount(stopResize)
 
 function askChief(prompt: string, scope: 'chapter' | 'book' = 'chapter') {
+  showDebug.value = false
   chatRef.value?.prefillPrompt(prompt, scope)
+}
+
+function openDebug(graphId = '') {
+  debugGraphId.value = graphId
+  showDebug.value = true
+}
+
+function toggleDebug() {
+  if (showDebug.value) {
+    showDebug.value = false
+  } else {
+    debugGraphId.value = props.activeGraphId || ''
+    showDebug.value = true
+  }
 }
 
 function refresh() {
   chatRef.value?.refresh()
 }
 
-defineExpose({ askChief, refresh })
+defineExpose({ askChief, openDebug, refresh })
 </script>
 
 <template>
@@ -90,15 +110,29 @@ defineExpose({ askChief, refresh })
         <span class="v2-chief-dot" aria-hidden="true"></span>
         <h2>主编指挥台</h2>
       </div>
-      <button
-        type="button"
-        class="assistant-close"
-        title="收起主编指挥台，专注写作"
-        aria-label="收起主编指挥台"
-        @click="emit('close')"
-      >
-        <UiIcon name="x" />
-      </button>
+      <div class="v2-chief-topbar-ops">
+        <button
+          type="button"
+          class="v2-debug-toggle-btn"
+          :class="{ active: showDebug, 'has-errors': failedCount > 0 }"
+          :aria-pressed="showDebug"
+          title="查看工作流、归档与模型调用的详细错误日志"
+          @click="toggleDebug"
+        >
+          <UiIcon name="bug" />
+          <span>{{ showDebug ? '返回对话' : 'Debug' }}</span>
+          <small v-if="!showDebug && failedCount > 0" class="v2-debug-err-badge">{{ failedCount }}</small>
+        </button>
+        <button
+          type="button"
+          class="assistant-close"
+          title="收起主编指挥台，专注写作"
+          aria-label="收起主编指挥台"
+          @click="emit('close')"
+        >
+          <UiIcon name="x" />
+        </button>
+      </div>
     </header>
 
     <div v-if="!modelReady" class="v2-model-alert" role="status">
@@ -109,7 +143,17 @@ defineExpose({ askChief, refresh })
     </div>
 
     <div class="assistant-body v2-chief-body">
+      <ChiefDebugDrawer
+        v-if="showDebug"
+        :book-id="book"
+        :chapter-id="chapter.id"
+        :focus-graph-id="debugGraphId"
+        @close="showDebug = false"
+        @retried="(gid) => emit('graphDispatched', gid)"
+        @open-settings="emit('openSettings', $event)"
+      />
       <ChiefChat
+        v-show="!showDebug"
         ref="chatRef"
         :book-id="book"
         :chapter-id="chapter.id"
@@ -117,7 +161,10 @@ defineExpose({ askChief, refresh })
         :active-graph-id="activeGraphId"
         @graph-dispatched="emit('graphDispatched', $event)"
         @workflow-done="emit('workflowDone', $event)"
+        @workflow-failed="emit('workflowFailed', $event)"
         @book-changed="emit('refresh')"
+        @open-debug="openDebug"
+        @failed-count-changed="(n) => (failedCount = n)"
       />
     </div>
   </aside>

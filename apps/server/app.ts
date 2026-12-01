@@ -969,6 +969,134 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     scheduler.getGraph(book(r), params(r).graphId)
     return { ok: true, cancelled: scheduler.cancelGraph(params(r).graphId) }
   })
+  app.post(bp + '/workflows/:graphId/retry', async (r) => {
+    const { graphId } = orchestrator.retryWorkflow(book(r), params(r).graphId)
+    return { graphId }
+  })
+
+  // 9. Chief Command Center Debug Diagnostics
+  app.get(bp + '/debug', async (r) => {
+    const b = book(r)
+    const q = r.query as Record<string, string>
+    const chapterFilter = q?.chapter ? uid.parse(q.chapter) : undefined
+    const limit = Math.max(5, Math.min(80, Number.parseInt(q?.limit || '30', 10) || 30))
+    const chapterTitles = new Map(b.chapters().map((c) => [c.id, c.title]))
+
+    const workflows = scheduler.listGraphs(b, chapterFilter, limit).map((g) => ({
+      ...g,
+      chapterTitle: g.chapter ? (chapterTitles.get(g.chapter) ?? '') : '',
+    }))
+
+    const rawCalls = b.db
+      .prepare(
+        `SELECT id, run, role, profile, length(instructions) AS instructionsLen, length(material) AS materialLen, tools
+         FROM calls
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(limit * 2)
+
+    const calls = rawCalls
+      .map((row) => {
+        let profile: Record<string, unknown> = {}
+        let tools: unknown[] = []
+        try {
+          profile = JSON.parse(String(row.profile || '{}'))
+        } catch {}
+        try {
+          tools = JSON.parse(String(row.tools || '[]'))
+        } catch {}
+        const cid = typeof profile.chapterId === 'string' ? profile.chapterId : ''
+        return {
+          id: Number(row.id),
+          run: String(row.run),
+          role: String(row.role),
+          chapterId: cid,
+          chapterTitle: cid ? (chapterTitles.get(cid) ?? '') : '',
+          profile,
+          instructionsLen: Number(row.instructionsLen ?? 0),
+          materialLen: Number(row.materialLen ?? 0),
+          tools,
+        }
+      })
+      .filter((c) => {
+        if (!chapterFilter) return true
+        if (c.chapterId === chapterFilter) return true
+        return workflows.some((w) => w.id === c.run)
+      })
+      .slice(0, limit)
+
+    const recentRuns = (
+      chapterFilter
+        ? b.db
+            .prepare(
+              'SELECT id, chapter, kind, status, stage, error, created FROM runs WHERE chapter=? ORDER BY rowid DESC LIMIT 20',
+            )
+            .all(chapterFilter)
+        : b.db
+            .prepare(
+              'SELECT id, chapter, kind, status, stage, error, created FROM runs ORDER BY rowid DESC LIMIT 20',
+            )
+            .all()
+    ).map((row) => ({
+      id: String(row.id),
+      chapter: String(row.chapter),
+      chapterTitle: chapterTitles.get(String(row.chapter)) ?? '',
+      kind: String(row.kind),
+      status: String(row.status),
+      stage: String(row.stage),
+      error: String(row.error),
+      created: Number(row.created),
+    }))
+
+    const cfg = settings.list()
+    const gatewaysById = new Map(cfg.gateways.map((g) => [g.id, g]))
+    const modelsById = new Map(cfg.models.map((m) => [m.id, m]))
+    const bindings = roles.map((role) => {
+      const mid = cfg.bindings[role]
+      const m = mid ? modelsById.get(mid) : undefined
+      const gw = m ? gatewaysById.get(m.gateway) : undefined
+      return {
+        role,
+        bound: Boolean(m && gw),
+        modelName: m?.name ?? '',
+        modelId: m?.model ?? '',
+        gatewayName: gw?.name ?? '',
+        gatewayUrl: gw?.url ?? '',
+        protocol: m?.protocol ?? gw?.protocol ?? '',
+        timeoutSec: m?.timeoutSec ?? null,
+        maxTokens: m?.maxTokens ?? null,
+        thinkingLevel: settings.roleThinking(role),
+      }
+    })
+
+    return {
+      serverTime: Date.now(),
+      workflows,
+      calls,
+      runs: recentRuns,
+      bindings,
+    }
+  })
+
+  app.get(bp + '/debug/calls/:callId', async (r) => {
+    const b = book(r)
+    const callId = Number.parseInt(params(r).callId, 10)
+    if (!Number.isFinite(callId) || callId <= 0) fail(400, '无效的调用 ID')
+    const row = b.db
+      .prepare('SELECT id, run, role, profile, instructions, material, tools FROM calls WHERE id=?')
+      .get(callId)
+    if (!row) fail(404, '调用记录不存在')
+    return {
+      id: Number(row.id),
+      run: String(row.run),
+      role: String(row.role),
+      profile: JSON.parse(String(row.profile || '{}')),
+      instructions: String(row.instructions || ''),
+      material: String(row.material || ''),
+      tools: JSON.parse(String(row.tools || '[]')),
+    }
+  })
   app.get(bp + '/workflows/:graphId/stream', async (r, p) => {
     const b = book(r)
     const graphId = uid.parse(params(r).graphId)

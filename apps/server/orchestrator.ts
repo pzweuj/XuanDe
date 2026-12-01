@@ -32,7 +32,9 @@ import {
   runAgent,
   systemText,
   type AgentTool,
+  type PiActivityLogItem,
   type TokenUsage,
+  type ToolTraceItem,
 } from './runtime-pi.js'
 import {
   collectBookSecrets,
@@ -166,6 +168,8 @@ export class Orchestrator {
     signal: AbortSignal,
     opts: {
       ctx?: NodeContext
+      callRunId?: string
+      stepLabel?: string
       systemOverride?: string
       tools?: AgentTool<any>[]
       validate?: (text: string) => T
@@ -205,13 +209,56 @@ export class Orchestrator {
       ? capThinkingLevel(rawThinking, opts.maxThinkingLevel)
       : rawThinking
     const sessionId = isEphemeralWriter ? undefined : `xuande:${book.bookId}:${role}:${cfg.id}`
+    const maxTokens = cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role]
+    const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
+
+    const startedAt = Date.now()
+    const callRunKey = opts.ctx?.graphId ?? opts.callRunId ?? ''
+    const baseMeta: Record<string, unknown> = {
+      id: cfg.id,
+      model: cfg.model,
+      name: cfg.name,
+      gatewayUrl: cfg.url,
+      protocol: cfg.protocol,
+      version: promptVersion,
+      thinkingLevel,
+      maxTokens,
+      timeoutSec,
+      inputChars: msg.length,
+      systemChars: sys.length,
+      ...(opts.ctx ? { nodeKey: opts.ctx.nodeKey } : {}),
+      ...(opts.stepLabel ? { stepLabel: opts.stepLabel } : {}),
+      ...(cid ? { chapterId: cid } : {}),
+      startedAt,
+      status: 'running',
+    }
+
+    let callId: number | null = null
+    if (callRunKey) {
+      try {
+        const inserted = book.db
+          .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
+          .run(callRunKey, role, JSON.stringify(baseMeta), sys, msg, '[]')
+        callId = Number(inserted.lastInsertRowid)
+        opts.ctx?.recordCallId(callId)
+      } catch {
+        // best-effort call logging
+      }
+    }
+
+    const activityEvents: PiActivityLogItem[] = []
+    const toolTraceSnapshot: ToolTraceItem[] = []
+    let lastPhase = 'connecting'
+    let thinkingChars = 0
+    let outputChars = 0
+    let thinkingPreview = ''
 
     const run = () =>
       runAgent<T>(cfg, sys, msg, signal, {
         delta: opts.delta,
         temperature: roleTemperatures[role],
-        maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
-        timeoutSec: cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
+        maxTokens,
+        timeoutSec,
         thinkingLevel,
         cacheRetention: isEphemeralWriter ? 'none' : 'short',
         sessionId,
@@ -220,40 +267,103 @@ export class Orchestrator {
         maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
         allowEmptyWithTools: opts.allowEmptyWithTools,
         validate: opts.validate,
+        onActivity: (evt) => {
+          lastPhase = evt.phase
+          if (evt.thinkingChars !== undefined) thinkingChars = evt.thinkingChars
+          if (evt.outputChars !== undefined) outputChars = evt.outputChars
+          if (evt.thinkingPreview !== undefined) thinkingPreview = evt.thinkingPreview
+          if (evt.log) {
+            activityEvents.push(evt.log)
+            if (activityEvents.length > 40) {
+              activityEvents.splice(0, activityEvents.length - 40)
+            }
+            if (evt.log.kind === 'retry' || evt.log.kind === 'repair') {
+              opts.ctx?.setActivity(evt.log.text)
+            }
+          }
+        },
         onToolEvent: (evt) => {
           if (evt.phase === 'start') {
             const desc = describeToolCall(evt.toolName, evt.args)
             opts.ctx?.setActivity(desc)
             opts.onToolDesc?.(desc)
+          } else {
+            toolTraceSnapshot.push({
+              toolName: evt.toolName,
+              args: evt.args,
+              summary: evt.summary ?? '',
+              isError: Boolean(evt.isError),
+            })
           }
         },
       })
 
-    const res = opts.ctx
-      ? await opts.ctx.withGatewaySlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run)
-      : await this.scheduler.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run, signal)
+    try {
+      const res = opts.ctx
+        ? await opts.ctx.withGatewaySlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run)
+        : await this.scheduler.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run, signal)
 
-    // Record call audit in `calls` table linked to graphId if available
-    if (opts.ctx) {
-      try {
-        const profileMeta = {
-          id: cfg.id,
-          model: cfg.model,
-          name: cfg.name,
-          protocol: cfg.protocol,
-          version: promptVersion,
-          usage: res.usage,
+      if (callId !== null) {
+        try {
+          const finishedAt = Date.now()
+          const doneMeta = {
+            ...baseMeta,
+            status: 'done',
+            phase: 'done',
+            finishedAt,
+            durationMs: Math.max(0, finishedAt - startedAt),
+            thinkingChars,
+            outputChars: outputChars || res.text.length,
+            usage: res.usage,
+            activityEvents,
+          }
+          book.db
+            .prepare('UPDATE calls SET profile=?,tools=? WHERE id=?')
+            .run(JSON.stringify(doneMeta), JSON.stringify(res.toolTrace), callId)
+        } catch {
+          // best-effort call logging
         }
-        const inserted = book.db
-          .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
-          .run(opts.ctx.graphId, role, JSON.stringify(profileMeta), sys, msg, JSON.stringify(res.toolTrace))
-        opts.ctx.recordCallId(Number(inserted.lastInsertRowid))
-      } catch {
-        // best-effort call logging
       }
-    }
 
-    return { text: res.text, data: res.data, usage: res.usage }
+      return { text: res.text, data: res.data, usage: res.usage }
+    } catch (err) {
+      if (callId !== null) {
+        try {
+          const finishedAt = Date.now()
+          const errObj = err instanceof Error ? err : new Error(String(err))
+          const anyErr = errObj as Error & { code?: unknown; cause?: unknown }
+          const failedMeta = {
+            ...baseMeta,
+            status: signal.aborted ? 'cancelled' : 'failed',
+            phase: lastPhase,
+            finishedAt,
+            durationMs: Math.max(0, finishedAt - startedAt),
+            thinkingChars,
+            outputChars,
+            ...(thinkingPreview ? { thinkingPreview } : {}),
+            error: errObj.message,
+            errorName: errObj.name,
+            ...(anyErr.code !== undefined ? { errorCode: String(anyErr.code) } : {}),
+            ...(anyErr.cause !== undefined
+              ? {
+                  errorCause:
+                    anyErr.cause instanceof Error
+                      ? anyErr.cause.message
+                      : String(anyErr.cause).slice(0, 400),
+                }
+              : {}),
+            ...(errObj.stack ? { errorStack: errObj.stack.split('\n').slice(0, 10).join('\n') } : {}),
+            activityEvents,
+          }
+          book.db
+            .prepare('UPDATE calls SET profile=?,tools=? WHERE id=?')
+            .run(JSON.stringify(failedMeta), JSON.stringify(toolTraceSnapshot), callId)
+        } catch {
+          // best-effort call logging
+        }
+      }
+      throw err
+    }
   }
 
   private async runReviewPass(
@@ -1571,6 +1681,7 @@ export class Orchestrator {
             ctx.signal,
             {
               ctx,
+              stepLabel: '归档第1步：场景切片识别',
               maxThinkingLevel: 'low',
               maxTokens: 4096,
               validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
@@ -1612,6 +1723,7 @@ export class Orchestrator {
             ctx.signal,
             {
               ctx,
+              stepLabel: '归档第2步：正史与资产增量提取',
               maxThinkingLevel: 'low',
               validate: (t) => {
                 const parsed = archiveAnswerSchema.parse(jsonResult(t))
@@ -1818,6 +1930,8 @@ export class Orchestrator {
     ]
 
     const { text } = await this.invokeRole(book, cid, 'chief', payload, signal, {
+      callRunId: 'chief_chat:' + authorMessage.id,
+      stepLabel: scope === 'chapter' ? '主编本章对话' : '主编全书对话',
       tools: chiefTools,
       maxTurns: 8,
       allowEmptyWithTools: true,
@@ -1844,5 +1958,48 @@ export class Orchestrator {
       actions,
       workflowId: linkedWorkflowId,
     }
+  }
+
+  /**
+   * Re-launch a failed/cancelled/interrupted workflow cleanly from the Debug console or trace card.
+   */
+  retryWorkflow(book: Book, graphId: string): { graphId: string; done: Promise<void> } {
+    const g = this.scheduler.getGraph(book, graphId)
+    if (['queued', 'running'].includes(g.status)) {
+      fail(409, '该工作流仍在执行中，无需重试')
+    }
+    if (!g.chapter) {
+      fail(400, '该工作流未关联具体章节，请在对应页面重新发起')
+    }
+    book.sync()
+    const ch = book.chapter(g.chapter)
+    if (g.kind === 'complete_archive') {
+      if (!ch.revision) fail(409, '本章尚未定稿，请先点击「确认本章完成」')
+      if (!this.settings.list().bindings.archivist) {
+        fail(400, '尚未为「归档」角色绑定模型，请先在设置中配置')
+      }
+      return this.startSilentArchive(book, ch.id, ch.revision)
+    }
+    if (g.kind === 'annotations_review') {
+      return this.startReviewAnnotations(book, ch.id)
+    }
+    if (g.kind === 'draft_generate') {
+      return this.startDraftPipeline(book, ch.id, {
+        instruction: String(g.input?.instruction ?? ''),
+        applyToDraft: g.input?.applyToDraft !== false,
+      })
+    }
+    if (g.kind === 'revise_local' || g.kind === 'revise_chapter') {
+      const mode = g.kind === 'revise_local' ? 'local' : 'chapter'
+      const annotationIds = Array.isArray(g.input?.annotationIds)
+        ? (g.input.annotationIds as string[])
+        : undefined
+      return this.startRevision(book, ch.id, {
+        mode,
+        annotationIds,
+        instruction: String(g.input?.instruction ?? ''),
+      })
+    }
+    fail(400, `暂不支持直接重试 ${g.kind} 类型工作流，请重新发起`)
   }
 }

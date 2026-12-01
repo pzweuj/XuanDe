@@ -114,6 +114,8 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
 
     return new Promise<Response>((resolve, reject) => {
       let settled = false
+      let abortedBySignal = false
+      let idleTimedOut = false
       let activeRes: http.IncomingMessage | null = null
       const transport = url.protocol === 'https:' ? https : http
       const req = transport.request(
@@ -168,6 +170,14 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
           const cleanupOnFinish = () => {
             if (signal) signal.removeEventListener('abort', onAbort)
           }
+          res.once('aborted', () => {
+            if (!abortedBySignal && !idleTimedOut && !res.destroyed) {
+              const streamErr = new Error(
+                `Upstream response stream aborted before EOF (stream aborted / Premature close · HTTP ${status})`,
+              )
+              res.destroy(streamErr)
+            }
+          })
           res.once('end', cleanupOnFinish)
           res.once('close', cleanupOnFinish)
           res.once('error', cleanupOnFinish)
@@ -189,6 +199,7 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
       )
 
       const onAbort = () => {
+        abortedBySignal = true
         const err = signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
         req.destroy(err instanceof Error ? err : new Error(String(err)))
         if (activeRes && !activeRes.destroyed) {
@@ -213,14 +224,21 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
       })
 
       req.on('timeout', () => {
+        idleTimedOut = true
         const err = new Error(
           `Socket idle timeout after ${Math.round(idleTimeoutMs / 1000)}s (UND_ERR_BODY_TIMEOUT)`,
         )
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy(err)
+        }
         req.destroy(err)
       })
 
       req.on('error', (err) => {
         cleanup()
+        if (activeRes && !activeRes.destroyed && !abortedBySignal) {
+          activeRes.destroy(err)
+        }
         if (!settled) {
           settled = true
           reject(err)
@@ -631,14 +649,19 @@ export async function runAgent<T = string>(
     }
   })
 
+  const startedAt = Date.now()
   const internalTimeout = AbortSignal.timeout(timeoutSec * 1000)
   const bounded = AbortSignal.any([signal, internalTimeout])
   const stop = () => agent.abort()
   bounded.addEventListener('abort', stop, { once: true })
 
   const isTransientNetErr = (msg: string) =>
-    /UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|Body Timeout Error|Headers Timeout Error|Connect Timeout Error|Socket idle timeout|Premature close|stream ended without a stop reason|Connection error|AggregateError|other side closed|terminated|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket hang up/i.test(
+    /UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|Body Timeout Error|Headers Timeout Error|Connect Timeout Error|Socket idle timeout|Premature close|stream ended without a stop reason|stream aborted|request was aborted|\baborted\b|Connection error|AggregateError|other side closed|terminated|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EPIPE|ERR_STREAM_PREMATURE_CLOSE|fetch failed|socket hang up/i.test(
       msg,
+    )
+  const isBareAbortErr = (msg: string) =>
+    /^(aborted|request was aborted\.?|the operation was aborted\.?|upstream response stream aborted.*)$/i.test(
+      msg.trim(),
     )
   const isUnsupportedReasoningErr = (msg: string) =>
     /reasoning|thinking|unsupported.*param|unknown.*param|invalid.*effort|unsupported.*value.*(minimal|low|medium|high|none)|not supported.*(minimal|low|medium|high)|supported values.*(low|medium|high)/i.test(
@@ -674,19 +697,29 @@ export async function runAgent<T = string>(
     return `\n\n【前序只读查证摘要（已核实，无需重复调用工具）】\n${lines.join('\n').slice(0, 3000)}`
   }
 
-  const checkError = () => {
+  const sanitizeKey = (msg: string) => (config.key ? msg.replaceAll(config.key, '***') : msg)
+
+  const formatUnexpectedAbort = (raw: string) => {
+    const elapsedSec = Math.max(0, Math.round((Date.now() - startedAt) / 100) / 10)
+    return (
+      `上游模型连接在响应完成前意外中断（${sanitizeKey(raw)}；模型 ${config.model} · 协议 ${config.protocol} · 耗时 ${elapsedSec}s` +
+      ` · 思考 ${thinkingChars} 字 / 输出 ${outputChars} 字）。` +
+      '常见原因：网关或反向代理提前断开长连接、或模型服务端过载，可在主编指挥台 Debug 面板查看明细并重试。'
+    )
+  }
+
+  const checkError = (fallbackErr = '') => {
     if (signal.aborted) signal.throwIfAborted()
     if (internalTimeout.aborted) {
       throw new Error(
         `模型响应超时（已超过 ${timeoutSec} 秒，timeout），可在「模型设置」中调高该模型的单次超时上限`,
       )
     }
-    if (agent.state.errorMessage)
-      throw new Error(
-        config.key
-          ? agent.state.errorMessage.replaceAll(config.key, '***')
-          : agent.state.errorMessage,
-      )
+    const rawErr = agent.state.errorMessage || fallbackErr
+    if (rawErr) {
+      const cleaned = sanitizeKey(rawErr)
+      throw new Error(isBareAbortErr(cleaned) ? formatUnexpectedAbort(cleaned) : cleaned)
+    }
   }
 
   const retryBackoff = options.retryBackoffMs ?? [1500, 3000, 5000]
@@ -696,17 +729,33 @@ export async function runAgent<T = string>(
     retryOpts: { resetFallbackPrompt?: string; allowRetryWithTools?: boolean } = {},
   ) => {
     let currentPrompt = initialPrompt
+    let lastThrownErr = ''
     for (let attempt = 0; attempt < 4; attempt++) {
-      await agent.prompt(currentPrompt)
+      let promptErr = ''
+      lastThrownErr = ''
+      try {
+        await agent.prompt(currentPrompt)
+        promptErr = agent.state.errorMessage ?? ''
+      } catch (err) {
+        if (signal.aborted) signal.throwIfAborted()
+        if (internalTimeout.aborted) {
+          throw new Error(
+            `模型响应超时（已超过 ${timeoutSec} 秒，timeout），可在「模型设置」中调高该模型的单次超时上限`,
+          )
+        }
+        promptErr = err instanceof Error ? err.message : String(err)
+        lastThrownErr = promptErr
+      }
+      const hasStreamedToCaller = Boolean(options.delta && turnText.trim())
       const canRetry =
         attempt < 3 &&
         !bounded.aborted &&
-        Boolean(agent.state.errorMessage) &&
-        !turnText.trim() &&
+        Boolean(promptErr) &&
+        !hasStreamedToCaller &&
         (retryOpts.allowRetryWithTools || toolTrace.length === 0)
       if (!canRetry) break
 
-      const errMsg = agent.state.errorMessage!
+      const errMsg = promptErr
       if (activeThinking !== 'off' && isUnsupportedReasoningErr(errMsg)) {
         const prevThinking = activeThinking
         activeThinking = prevThinking === 'minimal' ? 'low' : 'off'
@@ -740,7 +789,7 @@ export async function runAgent<T = string>(
         emitProgress('repairing', true, {
           at: Date.now(),
           kind: 'retry',
-          text: `检测到网络连接异常（${errMsg.slice(0, 80)}），${Math.max(1, Math.round(backoffMs / 1000))} 秒后进行第 ${attempt + 1}/3 次自动重试`,
+          text: `检测到网络连接异常（${sanitizeKey(errMsg).slice(0, 80)}），${Math.max(1, Math.round(backoffMs / 1000))} 秒后进行第 ${attempt + 1}/3 次自动重试`,
         })
         agent.reset()
         if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
@@ -749,7 +798,7 @@ export async function runAgent<T = string>(
       }
       break
     }
-    checkError()
+    checkError(lastThrownErr)
   }
 
   try {

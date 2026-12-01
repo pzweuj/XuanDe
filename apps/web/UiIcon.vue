@@ -42,6 +42,7 @@ const paths = {
   'arrow-right': 'M5 12h14 M13 6l6 6-6 6',
   'panel-close': 'M3 4h18v16H3z M15 4v16 M9 9l3 3-3 3',
   send: 'M22 2 11 13 M22 2l-7 20-4-9-9-4z',
+  bug: 'M8 2l1.88 1.88 M14.12 3.88 16 2 M9 7.13v-1a3.003 3.003 0 1 1 6 0v1 M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6z M12 20v-9 M6.53 9C4.6 8.8 3 7.1 3 5 M6 13H2 M3 21c0-2.1 1.7-3.9 3.8-4 M20.97 5c0 2.1-1.6 3.8-3.5 4 M22 13h-4 M17.2 17c2.1.1 3.8 1.9 3.8 4',
 }
 export type IconName = keyof typeof paths
 defineProps<{ name: IconName }>()

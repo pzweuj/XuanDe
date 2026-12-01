@@ -76,6 +76,7 @@ const activeAnnotationId = ref('')
 const showStoryboardDrawer = ref(false)
 const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
+const mobileAssetsOpen = ref(false)
 const activeV2GraphId = ref('')
 const draftGenerating = ref(false)
 const bgArchivingChapters = ref<string[]>([])
@@ -1065,6 +1066,18 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
   }
 }
+async function onV2WorkflowFailed(graph: WorkflowGraph) {
+  if (graph.chapter) {
+    bgArchivingChapters.value = bgArchivingChapters.value.filter((id) => id !== graph.chapter)
+  }
+  await refresh().catch(() => {})
+  const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
+  if (graph.kind === 'complete_archive') {
+    notice(`归档入库失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情并重试）`)
+  } else {
+    notice(`工作流失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
+  }
+}
 async function discardFinalizedRevision() {
   if (!detail.value?.revision) return
   text.value = detail.value.text
@@ -1484,76 +1497,102 @@ function archiveRange() {
       </section>
 
       <nav v-if="book && !settingsPage" class="nav-group v2-assets-nav" aria-label="文学资产">
-        <h2>文学资产</h2>
-        <button
-          :class="{ current: workPage === '作品设定' && noteTab === 'characters' }"
-          @click="notes('characters')"
-        >
-          <UiIcon name="user" />人物设定
-        </button>
-        <button
-          :class="{ current: workPage === '作品设定' && noteTab === 'lore' }"
-          @click="notes('lore')"
-        >
-          <UiIcon name="book" />词条百科
-        </button>
-        <button
-          :class="{ current: workPage === '作品设定' && noteTab === 'canon' }"
-          @click="notes('canon')"
-        >
-          <UiIcon name="archive" />正史台账
-        </button>
-        <button
-          :class="{ current: workPage === '作品设定' && noteTab === 'proposals' }"
-          @click="notes('proposals')"
-        >
-          <UiIcon name="clock" />自动入库审计
-        </button>
-        <button
-          :class="{ current: workPage === '作品设定' && (isTextNoteTab || noteTab === 'timeline' || noteTab === 'structure') }"
-          @click="notes('world')"
-        >
-          <UiIcon name="layers" />设定集与时间轴
-        </button>
-        <div class="v2-nav-tools-row">
+        <h2 class="v2-assets-desktop-title">文学资产</h2>
+        <div class="v2-assets-mobile-head">
           <button
+            type="button"
+            class="v2-assets-mobile-toggle"
+            :aria-expanded="mobileAssetsOpen"
+            @click="mobileAssetsOpen = !mobileAssetsOpen"
+          >
+            <UiIcon :name="mobileAssetsOpen ? 'chevron-down' : 'chevron-right'" />
+            <span>文学资产</span>
+            <small class="v2-muted">人物 / 词条 / 正史</small>
+          </button>
+          <button
+            type="button"
+            class="v2-assets-mobile-search"
             :class="{ current: workPage === '全书检索' }"
             aria-label="全书检索"
             @click="openSearch"
           >
-            <UiIcon name="search" />
-            <span class="nav-label">检索</span>
-            <kbd class="nav-kbd" aria-hidden="true">Ctrl+K</kbd>
+            <UiIcon name="search" />检索
+          </button>
+        </div>
+        <div class="v2-assets-nav-items" :class="{ 'is-open': mobileAssetsOpen }">
+          <button
+            :class="{ current: workPage === '作品设定' && noteTab === 'characters' }"
+            @click="notes('characters')"
+          >
+            <UiIcon name="user" />人物设定
           </button>
           <button
-            :class="{ current: workPage === '主编收件箱' }"
-            title="批量导入并整理零碎设定、大纲与草稿文件"
-            @click="openOrganizer"
+            :class="{ current: workPage === '作品设定' && noteTab === 'lore' }"
+            @click="notes('lore')"
           >
-            <UiIcon name="spark" />收件箱
+            <UiIcon name="book" />词条百科
           </button>
+          <button
+            :class="{ current: workPage === '作品设定' && noteTab === 'canon' }"
+            @click="notes('canon')"
+          >
+            <UiIcon name="archive" />正史台账
+          </button>
+          <button
+            :class="{ current: workPage === '作品设定' && noteTab === 'proposals' }"
+            @click="notes('proposals')"
+          >
+            <UiIcon name="clock" />自动入库审计
+          </button>
+          <button
+            :class="{ current: workPage === '作品设定' && (isTextNoteTab || noteTab === 'timeline' || noteTab === 'structure') }"
+            @click="notes('world')"
+          >
+            <UiIcon name="layers" />设定集与时间轴
+          </button>
+          <div class="v2-nav-tools-row">
+            <button
+              class="v2-nav-search-desktop"
+              :class="{ current: workPage === '全书检索' }"
+              aria-label="全书检索"
+              @click="openSearch"
+            >
+              <UiIcon name="search" />
+              <span class="nav-label">检索</span>
+              <kbd class="nav-kbd" aria-hidden="true">Ctrl+K</kbd>
+            </button>
+            <button
+              :class="{ current: workPage === '主编收件箱' }"
+              title="批量导入并整理零碎设定、大纲与草稿文件"
+              @click="openOrganizer"
+            >
+              <UiIcon name="spark" />收件箱
+            </button>
+          </div>
         </div>
       </nav>
 
       <nav class="nav-group global-config" aria-label="配置">
-        <h2>配置</h2>
-        <button
-          v-for="link in settingsLinks"
-          :key="link.id"
-          :class="{ current: settingsPage && settingsTab === link.id }"
-          :aria-label="link.label"
-          :aria-current="settingsPage && settingsTab === link.id ? 'page' : undefined"
-          @click="navigateSettings(true, link.id)"
-        >
-          <UiIcon :name="link.icon" />
-          <span class="nav-label">{{ link.label }}</span>
-          <span
-            v-if="link.id === 'models' && !modelReady"
-            class="nav-dot-warn"
-            aria-hidden="true"
-            title="尚未配置模型"
-          ></span>
-        </button>
+        <h2 class="v2-config-desktop-title">配置</h2>
+        <div class="v2-config-items">
+          <button
+            v-for="link in settingsLinks"
+            :key="link.id"
+            :class="{ current: settingsPage && settingsTab === link.id }"
+            :aria-label="link.label"
+            :aria-current="settingsPage && settingsTab === link.id ? 'page' : undefined"
+            @click="navigateSettings(true, link.id)"
+          >
+            <UiIcon :name="link.icon" />
+            <span class="nav-label">{{ link.label }}</span>
+            <span
+              v-if="link.id === 'models' && !modelReady"
+              class="nav-dot-warn"
+              aria-hidden="true"
+              title="尚未配置模型"
+            ></span>
+          </button>
+        </div>
       </nav>
     </aside>
 
@@ -1763,80 +1802,83 @@ function archiveRange() {
               </button>
             </div>
 
-            <div class="actions editor-tools-actions">
+            <div v-if="chapterMode === 'prose'" class="actions editor-tools-actions">
               <button
+                type="button"
                 class="mobile-focus-btn"
                 :aria-pressed="mobileFocus"
-                aria-label="沉浸写作"
+                aria-label="专注写作"
                 @click="toggleMobileFocus"
               >
-                <UiIcon name="maximize" />沉浸
+                <UiIcon name="maximize" />专注
               </button>
 
-              <template v-if="chapterMode === 'prose'">
-                <button
-                  type="button"
-                  :class="{ active: showStoryboardDrawer }"
-                  title="滑出只读分镜速查抽屉，边写正文边对照导演分镜"
-                  @click="showStoryboardDrawer = !showStoryboardDrawer"
-                >
-                  <UiIcon name="plan" />分镜速查
-                </button>
-                <button
-                  type="button"
-                  class="v2-rail-toggle"
-                  :class="{ active: showAnnotationRail }"
-                  @click="showAnnotationRail = !showAnnotationRail"
-                >
-                  <UiIcon name="bookmark" />批注
-                  <small v-if="openAnnotationCount" class="v2-rail-count">
-                    {{ openAnnotationCount }}
-                  </small>
-                </button>
-                <button
-                  type="button"
-                  :disabled="!text.trim()"
-                  title="手动召回 AI 连贯性与文学复审，刷新挂载批注"
-                  @click="triggerTopbarAiReview"
-                >
-                  <UiIcon name="review" />AI 复审
-                </button>
-                <button
-                  type="button"
-                  class="primary"
-                  :disabled="!text.trim() || completingChapter"
-                  title="确认本章完成：落盘定稿并在后台静默自动归档合并人物/词条/正史，零阻塞进入下一章"
-                  @click="completeChapterV2"
-                >
-                  <UiIcon name="check" />{{ completingChapter ? '提交中…' : '确认本章完成' }}
-                </button>
-              </template>
+              <button
+                type="button"
+                :class="{ active: showStoryboardDrawer }"
+                title="滑出只读分镜速查抽屉，边写正文边对照导演分镜"
+                @click="showStoryboardDrawer = !showStoryboardDrawer"
+              >
+                <UiIcon name="plan" />分镜速查
+              </button>
+              <button
+                type="button"
+                class="v2-rail-toggle"
+                :class="{ active: showAnnotationRail }"
+                @click="showAnnotationRail = !showAnnotationRail"
+              >
+                <UiIcon name="bookmark" />批注
+                <small v-if="openAnnotationCount" class="v2-rail-count">
+                  {{ openAnnotationCount }}
+                </small>
+              </button>
+              <button
+                type="button"
+                :disabled="!text.trim()"
+                title="手动召回 AI 连贯性与文学复审，刷新挂载批注"
+                @click="triggerTopbarAiReview"
+              >
+                <UiIcon name="review" />AI 复审
+              </button>
+              <button
+                type="button"
+                class="primary"
+                :disabled="!text.trim() || completingChapter"
+                title="确认本章完成：落盘定稿并在后台静默自动归档合并人物/词条/正史，零阻塞进入下一章"
+                @click="completeChapterV2"
+              >
+                <UiIcon name="check" />{{ completingChapter ? '提交中…' : '确认本章完成' }}
+              </button>
+            </div>
 
-              <div class="v2-dropdown-wrap" @click.stop>
+            <div class="v2-dropdown-wrap v2-more-wrap" @click.stop>
+              <button
+                type="button"
+                class="v2-more-btn"
+                aria-label="更多写作选项"
+                title="版本、排版、专注写作、基准字数"
+                :aria-expanded="showMoreMenu"
+                @click="showMoreMenu = !showMoreMenu"
+              >
+                更多 ⋯
+              </button>
+              <div v-if="showMoreMenu" class="v2-dropdown-menu v2-dropdown-right">
+                <button type="button" @click="showMoreMenu = false; openHistory()">
+                  <UiIcon name="clock" />版本对照
+                </button>
+                <button type="button" @click="showMoreMenu = false; showAppearance = !showAppearance">
+                  <UiIcon name="sliders" />纸面与字号排版
+                </button>
+                <button type="button" @click="showMoreMenu = false; openWordTargetBar()">
+                  <UiIcon name="compass" />设置本章基准字数
+                </button>
                 <button
                   type="button"
-                  class="v2-more-btn"
-                  aria-label="更多写作选项"
-                  title="版本、排版、专注写作、基准字数"
-                  :aria-expanded="showMoreMenu"
-                  @click="showMoreMenu = !showMoreMenu"
+                  class="desktop-only"
+                  @click="showMoreMenu = false; assistantVisible = !assistantVisible"
                 >
-                  更多 ⋯
+                  <UiIcon name="menu" />{{ assistantVisible ? '收起主编（专注写作）' : '展开主编指挥台' }}
                 </button>
-                <div v-if="showMoreMenu" class="v2-dropdown-menu v2-dropdown-right">
-                  <button type="button" @click="showMoreMenu = false; openHistory()">
-                    <UiIcon name="clock" />版本对照
-                  </button>
-                  <button type="button" @click="showMoreMenu = false; showAppearance = !showAppearance">
-                    <UiIcon name="sliders" />纸面与字号排版
-                  </button>
-                  <button type="button" @click="showMoreMenu = false; openWordTargetBar()">
-                    <UiIcon name="compass" />设置本章基准字数
-                  </button>
-                  <button type="button" @click="showMoreMenu = false; assistantVisible = !assistantVisible">
-                    <UiIcon name="menu" />{{ assistantVisible ? '收起主编（专注写作）' : '展开主编指挥台' }}
-                  </button>
-                </div>
               </div>
             </div>
           </header>
@@ -2123,6 +2165,7 @@ function archiveRange() {
           :active-graph-id="activeV2GraphId"
           @graph-dispatched="(gid) => (activeV2GraphId = gid)"
           @workflow-done="onV2WorkflowDone"
+          @workflow-failed="onV2WorkflowFailed"
           @refresh="refresh"
           @open-settings="navigateSettings(true, $event)"
           @close="assistantVisible = false"
