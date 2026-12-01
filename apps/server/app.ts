@@ -618,6 +618,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const b = book(r),
       run = jobs.get(b, params(r).rid)
     if (['queued', 'running'].includes(String(run.status))) fail(409, '任务正在运行')
+    if (run.kind === 'archive') {
+      b.sync(String(run.chapter))
+      if (run.input.revision !== b.chapter(String(run.chapter)).revision) fail(409, '已有新版，本次归档已跳过')
+    }
     return { id: jobs.start(b, String(run.chapter), taskSchema.parse(run.input)) }
   })
   app.post(cp + '/accept/:rid', async (r) => {

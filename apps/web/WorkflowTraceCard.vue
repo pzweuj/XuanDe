@@ -124,7 +124,8 @@ const isCompletedRevision = computed(
   () =>
     Boolean(graph.value) &&
     graph.value!.status === 'done' &&
-    (graph.value!.kind === 'revise_local' || graph.value!.kind === 'revise_chapter') &&
+    (graph.value!.kind === 'revise_local' || graph.value!.kind === 'revise_chapter' ||
+      (graph.value!.kind === 'draft_generate' && graph.value!.summary?.appliedToDraft === false)) &&
     typeof graph.value!.summary?.text === 'string' &&
     graph.value!.summary.text.trim().length > 0,
 )
@@ -180,7 +181,7 @@ async function retry() {
 <template>
   <section v-if="graph" class="wf-trace-card" :class="['wf-st-' + graph.status]" aria-label="编辑部协作进度">
     <header class="wf-head">
-      <button type="button" class="wf-toggle" @click="expanded = !expanded">
+      <button type="button" class="wf-toggle" :aria-expanded="expanded" @click="expanded = !expanded">
         <UiIcon :name="expanded ? 'chevron-down' : 'chevron-right'" />
         <span class="wf-title">{{ kindLabel }}</span>
         <span class="wf-badge" :class="'badge-' + graph.status">
@@ -188,12 +189,12 @@ async function retry() {
             graph.status === 'running'
               ? `执行中 ${doneCount}/${totalCount}`
               : graph.status === 'done'
-                ? '已完成'
+                ? (graph.summary?.skipped ? '已有新版，已跳过' : '已完成')
                 : graph.status === 'failed'
                   ? '失败'
                   : graph.status === 'cancelled'
                     ? '已取消'
-                    : '排队中'
+                    : graph.status === 'interrupted' ? '已中断' : '排队中'
           }}
         </span>
       </button>
@@ -244,7 +245,7 @@ async function retry() {
       </span>
       <template v-else>
         <span class="wf-rev-pending">
-          修订稿待验收（{{ Number(graph!.summary?.beforeWords ?? 0).toLocaleString() }} →
+          {{ graph.kind === 'draft_generate' ? '初稿' : '修订稿' }}待验收（{{ Number(graph!.summary?.beforeWords ?? 0).toLocaleString() }} →
           {{ Number(graph!.summary?.afterWords ?? 0).toLocaleString() }} 字）
         </span>
         <button
@@ -265,13 +266,13 @@ async function retry() {
           class="wf-node"
           :class="['node-' + node.status]"
         >
-          <div class="wf-node-row" @click="toggleInspect(node.nodeKey)">
+          <button type="button" class="wf-node-row" :aria-expanded="inspectNodeKey === node.nodeKey" @click="toggleInspect(node.nodeKey)">
             <span class="wf-node-mark">{{ statusIcon(node.status) }}</span>
             <span class="wf-node-label">{{ node.label }}</span>
             <span v-if="node.liveActivity" class="wf-node-live">{{ node.liveActivity }}</span>
             <span v-else-if="node.error" class="wf-node-err">{{ node.error }}</span>
             <span v-else-if="durationText(node)" class="wf-node-dur">{{ durationText(node) }}</span>
-          </div>
+          </button>
           <div v-if="inspectNodeKey === node.nodeKey" class="wf-node-detail">
             <div v-if="node.error" class="wf-meta-line wf-node-err-full">错误信息：{{ node.error }}</div>
             <div v-if="node.inputSummary" class="wf-meta-line">输入摘要：{{ node.inputSummary }}</div>

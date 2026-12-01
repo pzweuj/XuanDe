@@ -79,6 +79,7 @@ const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
 const activeV2GraphId = ref('')
 const pendingRevisionGraph = ref<WorkflowGraph | null>(null)
+const comparedDraft = ref<Draft | null>(null)
 const revisionModalGraph = ref<WorkflowGraph | null>(null)
 const applyingRevision = ref(false)
 const discardingRevision = ref(false)
@@ -666,7 +667,7 @@ async function loadChapterAnnotations(bookId: string, chapterId: string) {
 
 function isPendingRevisionGraph(g: WorkflowGraph, currentText: string): boolean {
   if (g.status !== 'done') return false
-  if (g.kind !== 'revise_local' && g.kind !== 'revise_chapter') return false
+  if (g.kind !== 'revise_local' && g.kind !== 'revise_chapter' && !(g.kind === 'draft_generate' && g.summary?.appliedToDraft === false)) return false
   const revText = typeof g.summary?.text === 'string' ? g.summary.text : ''
   if (!revText.trim()) return false
   if (g.summary?.resolution === 'applied' || g.summary?.resolution === 'discarded') return false
@@ -681,18 +682,12 @@ async function loadChapterPendingRevision(bookId: string, chapterId: string) {
     )
     if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
     const latestRev = graphs.find(
-      (g) => g.kind === 'revise_local' || g.kind === 'revise_chapter',
+      (g) => g.kind === 'revise_local' || g.kind === 'revise_chapter' || (g.kind === 'draft_generate' && !g.summary?.appliedToDraft),
     )
-    if (!latestRev) {
-      pendingRevisionGraph.value = null
-      return
-    }
-    if (latestRev.status === 'queued' || latestRev.status === 'running') {
+    if (latestRev?.status === 'queued' || latestRev?.status === 'running') {
       activeV2GraphId.value = latestRev.id
-      pendingRevisionGraph.value = null
-      return
     }
-    pendingRevisionGraph.value = isPendingRevisionGraph(latestRev, text.value) ? latestRev : null
+    pendingRevisionGraph.value = graphs.find(g => isPendingRevisionGraph(g, text.value)) ?? null
   } catch {
     // ignore background workflow fetch error
   }
@@ -1030,7 +1025,15 @@ function locateAnnotationQuote(
   })
 }
 
-function openRevisionModal(g: WorkflowGraph) {
+async function openRevisionModal(g: WorkflowGraph) {
+  if (g.kind === 'draft_generate') {
+    if (detail.value?.id !== g.chapter) { notice('请先打开候选稿对应的章节'); return }
+    try {
+      const snapshot = await flush()
+      if (detail.value?.id !== g.chapter) return
+      comparedDraft.value = { ...snapshot }
+    } catch (error) { caught(error); return }
+  }
   if (typeof g.summary?.text !== 'string' || !g.summary.text.trim()) return
   if (detail.value && g.chapter === detail.value.id && isPendingRevisionGraph(g, text.value)) {
     pendingRevisionGraph.value = g
@@ -1057,6 +1060,17 @@ async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
   }
   const nextText = typeof g.summary?.text === 'string' ? g.summary.text : ''
   if (!nextText.trim()) return
+  const snapshot = g.kind === 'draft_generate' ? comparedDraft.value : null
+  if (g.kind === 'draft_generate' && (revisionModalGraph.value?.id !== g.id || !snapshot)) {
+    await openRevisionModal(g)
+    return
+  }
+  if (snapshot && (snapshot.text !== text.value || snapshot.version !== detail.value.draft.version ||
+      snapshot.base !== detail.value.revision)) {
+    await openRevisionModal(g)
+    notice('工作稿已变化，请重新核对差异')
+    return
+  }
   applyingRevision.value = true
   try {
     clearTimeout(timer)
@@ -1072,8 +1086,8 @@ async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
       clearedCount?: number
     }>(`/books/${book.value.id}/chapters/${detail.value.id}/revise/apply`, 'POST', {
       text: nextText,
-      base: detail.value.draft.base,
-      version: detail.value.draft.version,
+      base: snapshot?.base ?? detail.value.draft.base,
+      version: snapshot?.version ?? detail.value.draft.version,
       appliedAnnotationIds: appliedIds,
       graphId: g.id,
       mode,
@@ -1096,7 +1110,12 @@ async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
     panel.value?.refresh?.()
     await refreshBookOnly()
   } catch (e) {
-    caught(e)
+    if (snapshot && e instanceof ApiError && e.status === 409) {
+      revisionModalGraph.value = null
+      comparedDraft.value = null
+      await refresh()
+      notice('工作稿或候选稿已变化，请重新打开差异对照')
+    } else caught(e)
   } finally {
     applyingRevision.value = false
   }
@@ -1126,6 +1145,9 @@ async function startV2DraftGenerate(instruction = '') {
   if (!book.value || !detail.value || draftGenerating.value) return
   draftGenerating.value = true
   try {
+    const path = cp.value
+    await flush()
+    if (cp.value !== path) return
     const res = await api<{ graphId: string }>(
       `/books/${book.value.id}/chapters/${detail.value.id}/draft/generate`,
       'POST',
@@ -1176,6 +1198,13 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
   }
   await refresh()
   if (graph.kind === 'draft_generate') {
+    if (graph.summary?.appliedToDraft === false) {
+      if (detail.value?.id === graph.chapter && isPendingRevisionGraph(graph, text.value)) {
+        pendingRevisionGraph.value = graph
+        notice('AI 初稿已保存为候选稿，可打开对照后采纳')
+      }
+      return
+    }
     chapterMode.value = 'prose'
     showAnnotationRail.value = true
     await nextTick()
@@ -1186,7 +1215,7 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
       `初稿已交付（${graph.summary?.wordCount ?? 0} 字）${annCount ? `，已挂载 ${annCount} 条精准批注` : ''}`,
     )
   } else if (graph.kind === 'complete_archive') {
-    notice('后台静默归档完成：正史与文学资产已自动合并入库（可在审计日志随时撤销）')
+    notice(graph.summary?.skipped ? '已有新版，本次归档已跳过' : '后台静默归档完成：正史与文学资产已自动合并入库（可在审计日志随时撤销）')
   } else if (graph.kind === 'annotations_review') {
     showAnnotationRail.value = true
     await nextTick()
@@ -2112,7 +2141,7 @@ function archiveRange() {
                 <span class="pending-revision-info">
                   <UiIcon name="spark" />
                   <strong>
-                    AI {{ pendingRevisionGraph.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，尚未落实到草稿
+                    AI {{ pendingRevisionGraph.kind === 'draft_generate' ? '初稿' : pendingRevisionGraph.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，尚未落实到草稿
                   </strong>
                   <small>
                     字数 {{ Number(pendingRevisionGraph.summary?.beforeWords ?? 0).toLocaleString() }} →
@@ -2125,6 +2154,7 @@ function archiveRange() {
                   </button>
                   <button
                     type="button"
+                    v-if="pendingRevisionGraph.kind !== 'draft_generate'"
                     :disabled="applyingRevision"
                     @click="applyPendingRevision(pendingRevisionGraph)"
                   >
@@ -2642,14 +2672,14 @@ function archiveRange() {
                 {{
                   revisionModalGraph.kind === 'revise_local'
                     ? '局部并行修订 · 字词级 Diff 验收'
-                    : '整章统筹修订 · 字词级 Diff 验收'
+                    : revisionModalGraph.kind === 'draft_generate' ? 'AI 初稿 · 差异对照' : '整章统筹修订 · 字词级 Diff 验收'
                 }}
               </h3>
               <p class="v2-muted">
                 {{
                   revisionModalGraph.kind === 'revise_local'
                     ? '仅改动批注所指选区，其余未批注段落一字未动'
-                    : '携带原始必达分镜与全部有效批注约束统筹修订'
+                    : revisionModalGraph.kind === 'draft_generate' ? '请核对候选稿与作者当前工作稿的差异' : '携带原始必达分镜与全部有效批注约束统筹修订'
                 }}
                 · 字数 {{ Number(revisionModalGraph.summary?.beforeWords ?? countWords(text)).toLocaleString() }} →
                 {{ Number(revisionModalGraph.summary?.afterWords ?? countWords(String(revisionModalGraph.summary?.text ?? ''))).toLocaleString() }} 字
@@ -2661,10 +2691,10 @@ function archiveRange() {
           </header>
           <div class="v2-diff-modal-body">
             <DiffView
-              :old-text="text || String(revisionModalGraph.summary?.baseText ?? '')"
+              :old-text="revisionModalGraph.kind === 'draft_generate' ? comparedDraft?.text ?? text : text"
               :new-text="String(revisionModalGraph.summary?.text ?? '')"
               old-label="当前工作稿"
-              :new-label="revisionModalGraph.kind === 'revise_local' ? '局部修订稿' : '整章修订稿'"
+              :new-label="revisionModalGraph.kind === 'revise_local' ? '局部修订稿' : revisionModalGraph.kind === 'draft_generate' ? 'AI 初稿' : '整章修订稿'"
               default-mode="inline"
             />
           </div>
@@ -2673,7 +2703,7 @@ function archiveRange() {
               {{
                 revisionModalGraph.kind === 'revise_local'
                   ? '应用后将自动把已处理批注标记为「已解决」'
-                  : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
+                  : revisionModalGraph.kind === 'draft_generate' ? '应用后写入初稿，并挂载对应批注与引用' : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
               }}
             </span>
             <div class="v2-candidate-actions">

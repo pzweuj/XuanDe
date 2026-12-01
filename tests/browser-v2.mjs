@@ -7,7 +7,7 @@ import { buildApp } from '../dist/server/app.js'
 import { gateway } from './gateway.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'xuande-v2-e2e-'))
-const { app } = await buildApp(root, 'v2-password')
+const { app, library, scheduler, orchestrator } = await buildApp(root, 'v2-password')
 
 const mock = await gateway(({ payload }) => {
   if (payload === 'OK') return 'OK'
@@ -279,6 +279,74 @@ try {
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
 
+  // Render the same running graph in the pinned panel and in a historic chat bubble.
+  const book = library.get(library.list()[0].id)
+  const chapter = book.chapters()[0]
+  const held = Promise.withResolvers()
+  const activity = '正在逐段核对前章人物关系与本章伏笔。'.repeat(5)
+  const identifier = 'upstream_request_'.repeat(18)
+  const trace = scheduler.startGraph(book, {
+    kind: 'annotations_review', chapter: chapter.id,
+    nodes: [
+      ...['editor', 'continuity'].map(role => ({
+        nodeKey: role, role, label: '审稿专员核对叙事线索与人物关系',
+        run: async ctx => { ctx.setActivity(activity); await held.promise },
+      })),
+      { nodeKey: 'lookup', role: 'chief', label: '查阅材料',
+        run: async () => { throw new Error('查阅失败：' + identifier) } },
+    ],
+  })
+  try {
+    book.addChiefMessage({ role: 'chief', scope: 'chapter', scopeId: chapter.id,
+      content: '本章审稿进度', workflowId: trace.graphId })
+    await page.evaluate(() => localStorage.setItem('xuande.assistantWidth', '370'))
+    await page.goto(url + '/?view=manuscript&book=' + book.bookId)
+    await page.locator('.mobile-tabs').getByRole('button', { name: '主编' }).click()
+    const cards = page.locator('.wf-trace-card:visible').filter({ hasText: activity })
+    for (const width of [320, 375, 430, 1280]) {
+      await page.setViewportSize({ width, height: 844 })
+      await cards.nth(1).waitFor()
+      for (const card of await cards.all()) {
+        const toggle = card.locator('.wf-toggle')
+        if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+        const failed = card.locator('.node-failed .wf-node-row')
+        if (await failed.getAttribute('aria-expanded') !== 'true') {
+          await failed.focus()
+          await page.keyboard.press('Enter')
+        }
+        await card.locator('.wf-node-detail .wf-json').waitFor()
+        const metrics = await card.evaluate(el => {
+          const rect = selector => el.querySelector(selector).getBoundingClientRect()
+          return { width: el.clientWidth, overflow: el.scrollWidth - el.clientWidth,
+            titleBottom: rect('.node-running .wf-node-label').bottom,
+            activityTop: rect('.node-running .wf-node-live').top,
+            pageOverflow: document.documentElement.scrollWidth - innerWidth }
+        })
+        assert.ok(metrics.width > 160 && metrics.width < 480, JSON.stringify({ width, ...metrics }))
+        assert.ok(metrics.overflow <= 1 && metrics.pageOverflow <= 1, JSON.stringify({ width, ...metrics }))
+        assert.ok(metrics.activityTop >= metrics.titleBottom - 1, '进度应在标题的下一行')
+      }
+    }
+  } finally { held.resolve(); await trace.done }
+
+  const pending = orchestrator.startDraftPipeline(book, chapter.id, { applyToDraft: false })
+  await pending.done
+  assert.equal(scheduler.getGraph(book, pending.graphId).summary.appliedToDraft, false)
+  await page.reload()
+  const candidateBar = page.locator('.pending-revision-bar:visible')
+  await candidateBar.getByRole('button', { name: '对照差异并应用' }).click()
+  const latest = book.draft(book.chapter(chapter.id))
+  book.saveDraft(chapter.id, '另一标签页保存的正文。', latest.base, latest.version)
+  await diffModal.getByRole('button', { name: '确认应用修改' }).click()
+  await diffModal.waitFor({ state: 'hidden' })
+  assert.equal(book.draft(book.chapter(chapter.id)).text, '另一标签页保存的正文。')
+  await candidateBar.getByRole('button', { name: '对照差异并应用' }).click()
+  await diffModal.getByRole('button', { name: '放弃修订' }).click()
+  await page.reload()
+  await editor.waitFor()
+  assert.equal(await editor.inputValue(), '另一标签页保存的正文。')
+  assert.equal(scheduler.getGraph(book, pending.graphId).summary.resolution, 'discarded')
+  assert.equal(await candidateBar.count(), 0)
   assert.deepEqual(errors, [])
   console.log(
     'XuanDe V2.0 全链路浏览器 E2E 验收通过：立项蓝图 → 导演分镜 → 方式B初稿闭环 → 统一批注局部精准修订Diff验收 → 主编对话与决议账本 → 完章静默自动资产入库与审计日志。',

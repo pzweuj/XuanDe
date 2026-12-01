@@ -13,7 +13,9 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
   let reviewEditorCalls = 0
   let writerRepairCalls = 0
 
-  const mock = await gateway(({ payload }) => {
+  let pauseWriter: (() => Promise<void>) | undefined
+  const mock = await gateway(async ({ payload }) => {
+    if (payload?.scene && pauseWriter) await pauseWriter()
     // 1. Planner compiles SceneSpec[] (with parallel tracks: dependsOn: [])
     if (payload?.task?.includes('beatIds')) {
       return JSON.stringify([
@@ -235,4 +237,31 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
   assert.equal(gB.nodes.find((n: any) => n.nodeKey === 'review_final_continuity').status, 'skipped')
   const anns2 = await req('GET', `${bp}/chapters/${ch2.id}/annotations`)
   assert.ok(anns2.length >= 2, '无硬伤直通时初审建议应直接挂载为正文批注')
+
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  pauseWriter = () => { started.resolve(); return resume.promise }
+  const cp = `${bp}/chapters/${ch2.id}`
+  const graph = await req('POST', cp + '/draft/generate', {})
+  await started.promise
+  const old = book.draft(book.chapter(ch2.id))
+  const edited = await req('PUT', cp + '/draft', { ...old, text: '作者在生成期间的手改。' })
+  const annotations = book.annotations(ch2.id).map(a => a.id)
+  resume.resolve()
+  await scheduler.waitGraph(graph.graphId)
+  const candidate = await req('GET', bp + '/workflows/' + graph.graphId)
+  assert.equal(candidate.summary.appliedToDraft, false)
+  assert.equal(book.draft(book.chapter(ch2.id)).text, edited.text)
+  assert.deepEqual(book.annotations(ch2.id).map(a => a.id), annotations)
+  const current = await req('PUT', cp + '/draft', { ...edited, text: '对照期间再次修改。' })
+  const apply = { text: candidate.summary.text, graphId: graph.graphId, base: edited.base, version: edited.version }
+  const conflict = await app.inject({ method: 'POST', url: '/api' + cp + '/revise/apply', headers: {cookie}, payload: apply })
+  assert.equal(conflict.statusCode, 409)
+  assert.equal(book.draft(book.chapter(ch2.id)).text, current.text)
+  await req('POST', cp + '/revise/apply', { ...apply, version: current.version })
+  assert.equal(book.draft(book.chapter(ch2.id)).text, candidate.summary.text)
+  assert.equal(book.annotations(ch2.id).some(a => a.runId === graph.graphId), true)
+  const applied = await req('GET', bp + '/workflows/' + graph.graphId)
+  assert.equal(applied.summary.resolution, 'applied')
+  assert.equal(applied.summary.text, candidate.summary.text)
 })

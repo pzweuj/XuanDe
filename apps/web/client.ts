@@ -567,6 +567,7 @@ export interface AssetAuditLog {
   before: Record<string, any> | null
   after: Record<string, any> | null
   reverted: boolean
+  revertResult?: { outcome: 'full' | 'partial' | 'preserved'; restored: string[]; preserved: string[] }
   created: number
 }
 export interface RevisionPlanResult {

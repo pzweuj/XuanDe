@@ -386,7 +386,7 @@ function onGraphFailed(g: WorkflowGraph) {
 
     <div v-if="pendingRevision" class="v2-ar-pending-rev">
       <div>
-        <strong>{{ pendingRevision.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，待验收</strong>
+        <strong>{{ pendingRevision.kind === 'draft_generate' ? '初稿' : pendingRevision.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，待验收</strong>
         <small class="v2-muted">
           字数 {{ Number(pendingRevision.summary?.beforeWords ?? 0).toLocaleString() }} →
           {{ Number(pendingRevision.summary?.afterWords ?? 0).toLocaleString() }} 字

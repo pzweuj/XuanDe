@@ -143,6 +143,7 @@ export interface AssetAuditLogRecord {
   before: Record<string, unknown> | null
   after: Record<string, unknown> | null
   reverted: boolean
+  revertResult?: { outcome: 'full' | 'partial' | 'preserved'; restored: string[]; preserved: string[] }
   created: number
 }
 

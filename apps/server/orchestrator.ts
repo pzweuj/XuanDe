@@ -530,6 +530,7 @@ export class Orchestrator {
     const existingScenes: Scene[] = JSON.parse(ch.scenes)
     const secrets = collectBookSecrets(book, cid)
     const applyToDraft = opts.applyToDraft ?? true
+    const initialDraft = book.draft(ch)
 
     let compiledScenes: Scene[] = existingScenes
     let currentDraft = ''
@@ -662,11 +663,6 @@ export class Orchestrator {
             strippedTotal += res.strippedCount
             return res.value
           })
-
-          // Persist compiled machine scenes to chapter
-          book.db
-            .prepare('UPDATE chapters SET scenes=? WHERE id=?')
-            .run(JSON.stringify(compiledScenes), cid)
 
           return {
             sceneCount: compiledScenes.length,
@@ -1110,13 +1106,17 @@ export class Orchestrator {
         label: '交付初稿并挂载正文批注',
         dependsOn: ['review_final_continuity', 'review_final_editor', 'review_final_storyboard'],
         run: async (ctx) => {
+          book.sync(cid)
           const latestCh = book.chapter(cid)
           const existingDraft = book.draft(latestCh)
           const baseText = existingDraft.text
 
           let savedDraftVersion = existingDraft.version
-          if (applyToDraft || !baseText.trim()) {
-            const saved = book.saveDraft(cid, currentDraft, latestCh.revision, existingDraft.version)
+          const applied = applyToDraft && latestCh.revision === ch.revision
+            && existingDraft.version === initialDraft.version && latestCh.scenes === ch.scenes
+          if (applied) {
+            const saved = book.saveDraft(cid, currentDraft, ch.revision, initialDraft.version)
+            book.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(compiledScenes), cid)
             savedDraftVersion = saved.version
             for (const d of usedSources) {
               book.db
@@ -1162,10 +1162,11 @@ export class Orchestrator {
               })),
           ]
 
-          const mounted = mountReviewAnnotations(book, cid, ctx.graphId, reportsToMount)
+          const mounted = applied ? mountReviewAnnotations(book, cid, ctx.graphId, reportsToMount) : []
 
           return {
-            appliedToDraft: applyToDraft || !baseText.trim(),
+            appliedToDraft: applied,
+            candidate: applied ? undefined : { reports: reportsToMount, sources: usedSources, scenes: compiledScenes, originalScenes: ch.scenes },
             draftVersion: savedDraftVersion,
             wordCount: wordCount(currentDraft),
             repairTriggered,
@@ -1198,6 +1199,8 @@ export class Orchestrator {
           mountedAnnotationCount: delivery.mountedAnnotationCount ?? 0,
           storyboardChecks: delivery.storyboardChecks ?? [],
           appliedToDraft: delivery.appliedToDraft ?? false,
+          beforeWords: wordCount(String(delivery.baseText ?? '')),
+          afterWords: delivery.wordCount,
           sceneCount: compiledScenes.length,
           text: currentDraft,
           baseText: delivery.baseText ?? '',
@@ -1592,6 +1595,27 @@ export class Orchestrator {
       mode?: 'local' | 'chapter'
     },
   ) {
+    const graph = input.graphId ? this.scheduler.getGraph(book, input.graphId) : undefined
+    if (graph && (graph.chapter !== cid || graph.status !== 'done' || graph.summary.resolution ||
+        !['draft_generate', 'revise_local', 'revise_chapter'].includes(graph.kind)))
+      fail(409, '候选稿状态已变化，请重新比较')
+    if (graph?.kind === 'draft_generate') {
+      if (graph.summary.appliedToDraft || graph.summary.text !== input.text) fail(409, '初稿已更新，请重新比较')
+      const candidate = graph.nodes.find(n => n.nodeKey === 'deliver_draft')?.result.candidate as
+        { reports: ReviewReportLike[]; sources: { source: string; excerpt: string }[]; scenes: Scene[]; originalScenes: string } | undefined
+      const draft = book.saveDraft(cid, input.text, input.base, input.version)
+      transaction(book.db, () => {
+        if (candidate) {
+          book.db.prepare('UPDATE chapters SET scenes=? WHERE id=? AND scenes=?')
+            .run(JSON.stringify(candidate.scenes), cid, candidate.originalScenes)
+          for (const d of candidate.sources)
+            book.db.prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)').run(cid, d.source, d.excerpt)
+          mountReviewAnnotations(book, cid, graph.id, candidate.reports)
+        }
+        this.scheduler.updateGraphSummary(book, graph.id, { ...graph.summary, resolution: 'applied', appliedAt: Date.now() })
+      })
+      return { draft, resolvedCount: 0, clearedCount: 0 }
+    }
     const saved = book.saveDraft(cid, input.text, input.base, input.version)
     const nextHash = hash(input.text)
     const resolvedIds: string[] = []
@@ -1604,21 +1628,11 @@ export class Orchestrator {
       }
     }
     let effectiveMode = input.mode
-    if (input.graphId) {
-      try {
-        const g = this.scheduler.getGraph(book, input.graphId)
-        if (!effectiveMode) {
-          effectiveMode =
-            g.kind === 'revise_chapter' ? 'chapter' : g.kind === 'revise_local' ? 'local' : undefined
-        }
-        this.scheduler.updateGraphSummary(book, input.graphId, {
-          ...(g.summary ?? {}),
-          resolution: 'applied',
-          appliedAt: Date.now(),
-        })
-      } catch {
-        // ignore if graph no longer exists
-      }
+    if (graph) {
+      effectiveMode ??= graph.kind === 'revise_chapter' ? 'chapter' : 'local'
+      this.scheduler.updateGraphSummary(book, graph.id, {
+        ...graph.summary, resolution: 'applied', appliedAt: Date.now(),
+      })
     }
     // For full-chapter revisions, also clear leftover unaccepted open AI annotations from the pre-rewrite draft
     // so stale AI highlights do not linger over the newly rewritten prose.
@@ -1631,7 +1645,8 @@ export class Orchestrator {
    */
   discardRevision(book: Book, cid: string, graphId: string) {
     const g = this.scheduler.getGraph(book, graphId)
-    if (g.chapter !== cid || (g.kind !== 'revise_local' && g.kind !== 'revise_chapter')) {
+    if (g.chapter !== cid || g.status !== 'done' || g.summary.resolution ||
+        !(g.kind === 'revise_local' || g.kind === 'revise_chapter' || (g.kind === 'draft_generate' && g.summary.appliedToDraft === false))) {
       fail(400, '无效的修订任务')
     }
     this.scheduler.updateGraphSummary(book, graphId, {
@@ -1675,6 +1690,13 @@ export class Orchestrator {
     let extractedFacts: RecordFact[] = []
     let extractedProposals: z.infer<typeof proposalItemSchema>[] = []
     let mergeReport: AutoMergeReport | null = null
+    let superseded = false
+    const obsolete = () => {
+      book.sync(cid)
+      superseded = book.chapter(cid).revision !== revision
+      return superseded
+    }
+    const skipped = { skipped: true, reason: '已有新版，本次归档已跳过' }
 
     const nodes: WorkflowNodeSpec[] = [
       {
@@ -1694,10 +1716,8 @@ export class Orchestrator {
         label: '归档专员 · 提取正史变化、场景切片与人物/词条资产',
         dependsOn: ['wait_prev_archive'],
         run: async (ctx) => {
+          if (obsolete()) return skipped
           const ch = book.chapter(cid)
-          if (ch.revision !== revision) {
-            return { skipped: true, reason: '章节已有更新版本，跳过旧版本归档' }
-          }
           const text = book.revision(revision)
           const scenes: Scene[] = JSON.parse(ch.scenes)
           const allCharacters = book.characters()
@@ -1782,7 +1802,9 @@ export class Orchestrator {
           extractedFacts = data.records
           extractedProposals = data.extracted.proposals ?? []
 
+          if (obsolete()) return skipped
           transaction(book.db, () => {
+            if (book.chapter(cid).revision !== revision) { superseded = true; return }
             for (const dep of book.deps(cid)) {
               if (!text.includes(String(dep.excerpt))) {
                 book.db
@@ -1811,9 +1833,9 @@ export class Orchestrator {
             }
             book.db
               .prepare(
-                "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=?",
+                "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=? AND revision=?",
               )
-              .run(times.at(-1) ?? null, JSON.stringify(markers), cid)
+              .run(times.at(-1) ?? null, JSON.stringify(markers), cid, revision)
           })
 
           return {
@@ -1829,6 +1851,7 @@ export class Orchestrator {
         label: '自动资产合并入库（手工字段保护 + 审计留痕）',
         dependsOn: ['archivist_extract'],
         run: async () => {
+          if (superseded || obsolete()) return skipped
           mergeReport = autoMergeChapterAssets(book, cid, revision, extractedProposals, extractedFacts, {
             autoAcceptInferredFacts: true,
           })
@@ -1844,7 +1867,7 @@ export class Orchestrator {
       nodes,
       onComplete: () => ({
         revision,
-        ...(mergeReport ?? {}),
+        ...(superseded ? skipped : mergeReport ?? {}),
       }),
     })
 
@@ -2018,6 +2041,7 @@ export class Orchestrator {
     book.sync()
     const ch = book.chapter(g.chapter)
     if (g.kind === 'complete_archive') {
+      if (g.input.revision !== ch.revision) fail(409, '已有新版，本次归档已跳过')
       if (!ch.revision) fail(409, '本章尚未定稿，请先点击「确认本章完成」')
       if (!this.settings.list().bindings.archivist) {
         fail(400, '尚未为「归档」角色绑定模型，请先在设置中配置')

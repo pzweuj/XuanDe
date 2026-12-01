@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -1275,4 +1275,47 @@ test('模型自定义 maxTokens 持久化、透传大上限（不被128K截断�
   )
   assert.equal(res.text, 'OK')
   assert.deepEqual(ladderSeen, [393216, 65536, 32768])
+})
+
+test('单章保存、增量检索与分卷目录边界', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-storage-'))
+  const lib = new Library(dir)
+  t.after(() => { lib.close(); rmSync(dir, { recursive: true, force: true }) })
+  const book = lib.get(lib.create('索引与清理').id)
+  const [first, second] = book.import('旧卷', [
+    { title: '一', text: '雨中 Alias' }, { title: '二', text: '雨夜' },
+  ], randomUUID())
+  const chapters = book.chapters()
+  const current = book.draft(chapters[0])
+  assert.deepEqual(book.search('雨').map(x => x.id), [first, second])
+  assert.equal(book.search('alias')[0].matchText, 'Alias')
+  const initial = book.search('雨')
+  const draftReader = t.mock.method(book, 'draft')
+  assert.deepEqual(book.search('雨'), initial)
+  assert.equal(draftReader.mock.callCount(), 0)
+  const secondPath = book.path(chapters[1])
+  writeFileSync(secondPath, '新词 abc')
+  book.saveDraft(first, '手改', chapters[0].revision, current.version)
+  assert.equal(book.chapter(second).revision, chapters[1].revision)
+  book.sync()
+  assert.deepEqual(book.search('新词').map(x => x.id), [second])
+  assert.deepEqual(book.search('雨'), [])
+  book.moveChapterVolume(first, '新卷')
+  assert.equal(book.search('手改')[0].subtitle, '新卷 · 正文')
+  book.db.prepare('DELETE FROM volumes WHERE name=?').run('旧卷')
+  assert.throws(() => book.deleteVolume('无记录'), /不存在/)
+  assert.throws(() => book.deleteVolume('无效.卷名'), /卷名/)
+  const volume = join(book.root, 'manuscript', '旧卷')
+  writeFileSync(join(volume, '作者笔记.txt'), '保留')
+  book.deleteVolume('旧卷', { mode: 'delete_chapters' })
+  assert.ok(existsSync(join(volume, '作者笔记.txt')))
+  assert.equal(book.search('新词').length, 0)
+  book.saveVolume('联接卷', '')
+  const link = join(book.root, 'manuscript', '联接卷')
+  const target = join(dir, '外部资料')
+  mkdirSync(target)
+  symlinkSync(target, link, 'junction')
+  assert.throws(() => book.deleteVolume('联接卷'), /目录/)
+  assert.ok(existsSync(target))
+  unlinkSync(link)
 })

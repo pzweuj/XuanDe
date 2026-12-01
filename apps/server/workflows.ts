@@ -434,6 +434,8 @@ export class Jobs {
   ): Promise<any> {
     book.sync()
     const ch = book.chapter(cid)
+    const skippedArchive = { revision, skipped: true, reason: '已有新版，本次归档已跳过' }
+    if (input.kind === 'archive' && ch.revision !== revision) return skippedArchive
     if (ch.revision !== revision) fail(409, '任务对应的正文已变化')
     const stamp = sourceStamp(book, cid)
     const check = () => {
@@ -1003,9 +1005,12 @@ export class Jobs {
         )
           f.status = 'pending'
       }
+      book.sync(cid)
+      if (book.chapter(cid).revision !== revision) return skippedArchive
       check()
       let proposalsCreated = 0
-      transaction(book.db, () => {
+      const committed = transaction(book.db, () => {
+        if (book.chapter(cid).revision !== revision) return false
         for (const dep of book.deps(cid))
           if (!text.includes(String(dep.excerpt)))
             book.db
@@ -1038,10 +1043,12 @@ export class Jobs {
             .run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
         book.db
           .prepare(
-            "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=?",
+            "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=? AND revision=?",
           )
-          .run(times.at(-1) ?? null, JSON.stringify(markers), cid)
+          .run(times.at(-1) ?? null, JSON.stringify(markers), cid, revision)
+        return true
       })
+      if (!committed) return skippedArchive
       for (const prop of extracted.proposals ?? []) {
         try {
           book.addProposal({

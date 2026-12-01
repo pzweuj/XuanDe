@@ -4133,6 +4133,46 @@ summary {
   margin-bottom: 4px;
 }
 
+.wf-trace-card {
+  container-type: inline-size;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+}
+.v2-chat-bubble:has(.wf-trace-card) { width: 100%; min-width: 0; }
+.wf-node-row {
+  width: 100%;
+  text-align: start;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: normal;
+}
+.wf-node-mark, .wf-node-dur { flex: none; }
+.wf-node, .wf-body, .wf-nodes, .wf-node-detail, .wf-sub-block { min-inline-size: 0; }
+.wf-node-label, .wf-node-live, .wf-node-err, .wf-meta-line, .wf-live-pill, .wf-error-box {
+  overflow-wrap: anywhere;
+}
+@container (max-width: 480px) {
+  .wf-head, .wf-head-actions, .wf-toggle { flex-wrap: wrap; gap: 5px 8px; }
+  .wf-head-actions { max-inline-size: 100%; }
+  .wf-node-row {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 3px 7px;
+    padding-block: 7px;
+    line-height: 1.55;
+  }
+  .wf-node-label { grid-column: 2; }
+  .wf-node-dur { grid-column: 3; }
+  .wf-node-live, .wf-node-err { grid-column: 2 / -1; }
+  .wf-node-detail { margin-inline-start: 0; line-height: 1.6; overflow-wrap: anywhere; }
+  .wf-live-pill { display: block; }
+  .wf-json { max-inline-size: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+
 /* Chief Topbar Debug Button & Debug Diagnostics Drawer */
 .v2-chief-topbar-ops {
   display: inline-flex;

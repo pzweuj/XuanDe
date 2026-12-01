@@ -66,7 +66,8 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
   let mode: 'drop_once_then_ok' | 'always_fail' | 'always_ok' = 'drop_once_then_ok'
   let segAttempts = 0
 
-  const gw = await startFlakyGateway((body, _attempt, _req, res) => {
+  let pauseExtraction: (() => Promise<void>) | undefined
+  const gw = await startFlakyGateway(async (body, _attempt, _req, res) => {
     const rawUserContent = body?.messages?.find((m: any) => m.role === 'user')?.content
     const userMsg = Array.isArray(rawUserContent)
       ? rawUserContent.map((c: any) => (typeof c === 'string' ? c : c?.text ?? '')).join('')
@@ -113,6 +114,7 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
     }
 
     if (payload?.parts) {
+      if (pauseExtraction) await pauseExtraction()
       const s = payload.parts[0].scene
       sendChatSse(
         res,
@@ -142,7 +144,7 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
     sendChatSse(res, 'OK')
   })
 
-  const { app, scheduler } = await buildApp(dir, 'debug-pw')
+  const { app, scheduler, library } = await buildApp(dir, 'debug-pw')
   t.after(async () => {
     await app.close()
     await gw.close()
@@ -233,4 +235,30 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
   await scheduler.waitGraph(retried.graphId)
   const g2Retry = await req('GET', `${bp}/workflows/${retried.graphId}`)
   assert.equal(g2Retry.status, 'done', `重试后归档应成功，实际: ${JSON.stringify(g2Retry.summary)}`)
+
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  pauseExtraction = () => { pauseExtraction = undefined; started.resolve(); return resume.promise }
+  const cp = `${bp}/chapters/${ch2.id}`
+  const chapter = await req('GET', cp)
+  const older = await req('POST', cp + '/complete', { ...chapter.draft, text: chapter.text + '旧稿。' })
+  await started.promise
+  try {
+    const newer = await req('POST', cp + '/complete', { ...(await req('GET', cp)).draft, text: chapter.text + '新版。' })
+    await scheduler.waitGraph(newer.graphId)
+    const book = library.get(b.id)
+    assert.equal(book.chapter(ch2.id).archive, 'ready')
+    const facts = book.facts()
+    const logs = book.auditLogs(ch2.id)
+    resume.resolve()
+    await scheduler.waitGraph(older.graphId)
+    assert.equal(scheduler.getGraph(book, older.graphId).summary.skipped, true)
+    const retry = await app.inject({ method: 'POST', url: '/api' + bp + '/workflows/' + older.graphId + '/retry',
+      headers: { cookie }, payload: {} })
+    assert.equal(retry.statusCode, 409)
+    assert.equal(book.chapter(ch2.id).revision, newer.revision)
+    assert.deepEqual(book.facts(), facts)
+    assert.deepEqual(book.auditLogs(ch2.id), logs)
+    assert.equal(book.db.prepare('SELECT COUNT(*) n FROM scene_spans WHERE revision=?').get(older.revision)?.n, 0)
+  } finally { resume.resolve() }
 })

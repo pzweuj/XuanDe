@@ -276,6 +276,38 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
   assert.equal(linReverted.appearance, '', '回滚 update 审计应还原之前的外貌字段')
   assert.equal(linReverted.personality, '作者亲手写的性格：沉稳寡言')
 
+  const loreLog = logs.find((l: any) => l.assetKind === 'lore' && l.action === 'create')
+  const entry = book.lore().find(l => l.id === loreLog.assetId)!
+  book.saveLore(entry.id, { ...entry, summary: '作者补记' }, entry.version, { trackManual: true })
+  const keep = await req('POST', `${bp}/assets/audit/${loreLog.id}/revert`, {})
+  assert.equal(keep.revertResult.outcome, 'preserved')
+  assert.equal(book.lore().find(l => l.id === entry.id)?.summary, '作者补记')
+  assert.deepEqual(await req('POST', `${bp}/assets/audit/${loreLog.id}/revert`, {}), keep)
+
+  const { id: cardId, version, ...before } = linReverted
+  const after = { ...before, appearance: '新外貌', motivation: '新动机' }
+  const updated = book.saveCharacter(cardId, after, version)
+  const log = book.addAuditLog({ chapter: ch1.id, assetKind: 'character', assetId: cardId, action: 'update', before, after })
+  book.saveCharacter(cardId, { ...after, motivation: '作者自己的动机' }, updated.version, { trackManual: true })
+  const partial = await req('POST', `${bp}/assets/audit/${log.id}/revert`, {})
+  assert.deepEqual(partial.revertResult, { outcome: 'partial', restored: ['appearance'], preserved: ['motivation'] })
+  const finalCard = book.characters().find(c => c.id === cardId)!
+  assert.equal(finalCard.motivation, '作者自己的动机')
+  assert.equal(finalCard.appearance, before.appearance)
+  assert.ok(finalCard._meta?.manualFields.includes('motivation'))
+
+  const factLog = logs.find((l: any) => l.assetKind === 'fact')
+  assert.ok(factLog)
+  const oldLog = book.addAuditLog({ chapter: ch1.id, revision: factLog.revision, assetKind: 'fact',
+    assetId: factLog.assetId, action: 'create', before: null, after: { value: factLog.after.value } })
+  const oldResult = await req('POST', `${bp}/assets/audit/${oldLog.id}/revert`, {})
+  assert.equal(oldResult.revertResult.outcome, 'preserved')
+  assert.equal(book.facts().find(f => f.id === factLog.assetId)?.status, 'accepted')
+  book.updateFact(factLog.assetId, { evidence: '作者重新核对的证据' })
+  const factResult = await req('POST', `${bp}/assets/audit/${factLog.id}/revert`, {})
+  assert.equal(factResult.revertResult.outcome, 'preserved')
+  assert.equal(book.facts().find(f => f.id === factLog.assetId)?.evidence, '作者重新核对的证据')
+
   // 4. Chief multi-turn chat calls upsert_decision and persists messages & decisions
   const chatRes = await req('POST', `${bp}/chief/chat`, {
     scope: 'book',

@@ -53,14 +53,28 @@ async function load() {
   }
 }
 
+function revertLabel(log: AssetAuditLog) {
+  const result = log.revertResult
+  if (!result) return '已撤销'
+  const labels: Record<string, string> = { name: '姓名', aliases: '别名', title: '名称', status: '状态',
+    role: '定位', faction: '阵营', tags: '标签', identity: '身份', appearance: '外貌', personality: '性格',
+    motivation: '动机', relationships: '关系', background: '背景', summary: '摘要', content: '内容',
+    category: '分类', visibility: '可见性', _meta: '编辑记录' }
+  const fieldNames = (keys: string[]) => keys.map(k => labels[k] ?? k).join('、')
+  return [result.outcome === 'partial' ? '部分撤销' : result.outcome === 'preserved' ? '已保留' : '全部撤销',
+    result.restored.length ? '已撤销：' + fieldNames(result.restored) : '',
+    result.preserved.length ? '已保留：' + fieldNames(result.preserved) : ''].filter(Boolean).join(' · ')
+}
 async function revertLog(log: AssetAuditLog) {
   if (revertingId.value || log.reverted) return
   revertingId.value = log.id
   try {
-    await api(`/books/${props.bookId}/assets/audit/${log.id}/revert`, 'POST', {})
+    const updated = await api<AssetAuditLog>(`/books/${props.bookId}/assets/audit/${log.id}/revert`, 'POST', {})
     await load()
     emit('changed')
-    emit('notice', '已撤销该次自动资产变更并还原')
+    emit('notice', revertLabel(updated))
+  } catch (error) {
+    emit('notice', error instanceof Error ? error.message : '撤销失败，请重试')
   } finally {
     revertingId.value = ''
   }
@@ -282,7 +296,7 @@ async function runCurate() {
           >
             <UiIcon name="reset" />{{ revertingId === log.id ? '撤销中…' : '一键撤销' }}
           </button>
-          <span v-else class="v2-muted">已撤销</span>
+          <span v-else class="v2-muted">{{ revertLabel(log) }}</span>
         </div>
         <div v-if="log.after?.value || log.after?.summary || log.after?.identity" class="v2-audit-desc">
           {{ log.after?.value || log.after?.summary || log.after?.identity }}

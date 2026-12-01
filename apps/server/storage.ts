@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { stringify } from 'yaml'
 import { atomic, closeDb, fail, hash, id, migrate, openDb, read, transaction, uid } from './util.js'
 import {
@@ -286,6 +286,11 @@ export class Book {
        CREATE INDEX IF NOT EXISTS idx_wf_graphs_chapter ON workflow_graphs(chapter, created);
        CREATE INDEX IF NOT EXISTS idx_wf_nodes_graph ON workflow_nodes(graph_id);
        CREATE INDEX IF NOT EXISTS idx_audit_chapter ON asset_audit_log(chapter, created);`,
+      `ALTER TABLE asset_audit_log ADD COLUMN revert_result TEXT;
+       CREATE TABLE search_docs(kind TEXT, id TEXT, signature TEXT NOT NULL, seq INTEGER NOT NULL,
+         title TEXT NOT NULL, subtitle TEXT NOT NULL, chapter TEXT, section TEXT,
+         body TEXT NOT NULL, folded TEXT NOT NULL, PRIMARY KEY(kind,id));
+       CREATE INDEX search_order ON search_docs(seq);`,
     ])
     if (title && !this.db.prepare('SELECT title FROM info').get()) {
       this.db.prepare('INSERT INTO info VALUES(?)').run(title)
@@ -596,7 +601,23 @@ export class Book {
     options: { mode?: 'empty' | 'move' | 'delete_chapters'; targetVolume?: string } = {},
   ) {
     const clean = name.trim()
-    if (!clean) fail(400, '分卷名称不能为空')
+    validateVolume(clean)
+    if (!this.volumes().some((volume) => volume.name === clean)) fail(404, '分卷不存在')
+    const verifyDirectory = (path: string) => {
+      const entry = lstatSync(path, { throwIfNoEntry: false })
+      if (entry && (!entry.isDirectory() || realpathSync(path) !== resolve(path)))
+        fail(409, '分卷目录不是作品内的普通目录')
+    }
+    // Resolve the book root once so an intentionally linked data mount still works.
+    const root = realpathSync(this.root)
+    const manuscriptRoot = join(root, 'manuscript')
+    verifyDirectory(manuscriptRoot)
+    verifyDirectory(join(manuscriptRoot, clean))
+    if (options.mode === 'move' && options.targetVolume) {
+      const target = options.targetVolume.trim()
+      validateVolume(target)
+      verifyDirectory(join(manuscriptRoot, target))
+    }
     const affected = this.chapters().filter((c) => c.volume === clean)
     for (const ch of affected) {
       const activeRun = this.db
@@ -638,11 +659,10 @@ export class Book {
     })
     const volDir = join(this.root, 'manuscript', clean)
     try {
-      if (existsSync(volDir) && readdirSync(volDir).length === 0) {
-        rmSync(volDir, { recursive: true, force: true })
-      }
-    } catch {
-      // ignore non-empty or already removed directory
+      rmdirSync(volDir)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
     }
     this.checked.clear()
     this.manifest()
@@ -721,7 +741,7 @@ export class Book {
       : { text: ch.revision ? this.revision(ch.revision) : '', base: ch.revision, version: '' }
   }
   saveDraft(cid: string, text: string, base: string, expected: string) {
-    this.sync()
+    this.sync(cid)
     const ch = this.chapter(cid)
     if (this.draft(ch).version !== expected || ch.revision !== base)
       fail(409, '正文或工作稿已更改，请比较后选择版本')
@@ -825,8 +845,11 @@ export class Book {
       this.db.prepare('INSERT OR REPLACE INTO pending VALUES(?,?,?)').run(ch.id, ch.revision, rid)
     return rid
   }
-  sync() {
-    const pendingRows = this.db.prepare('SELECT chapter,previous,revision FROM pending').all() as {
+  sync(cid?: string) {
+    const query = 'SELECT chapter,previous,revision FROM pending'
+    const pendingRows = (cid
+      ? this.db.prepare(query + ' WHERE chapter=?').all(cid)
+      : this.db.prepare(query).all()) as {
       chapter: string
       previous: string
       revision: string
@@ -834,7 +857,7 @@ export class Book {
     const pendingByCh = pendingRows.length
       ? new Map(pendingRows.map((p) => [p.chapter, p]))
       : null
-    for (const ch of this.chapters()) {
+    for (const ch of cid ? [this.chapter(cid)] : this.chapters()) {
       const path = this.path(ch)
       const stage = pendingByCh?.get(ch.id)
       // Finish a committed write after restart, preserving a competing external edit.
@@ -1257,136 +1280,78 @@ export class Book {
     const q = rawQuery.trim()
     if (!q) return []
     const needle = q.toLowerCase()
-    const results: {
-      type: 'chapter' | 'outline' | 'character' | 'lore' | 'fact' | 'note'
-      id: string
-      title: string
-      subtitle: string
-      snippet: string
-      matchText: string
-      chapterId?: string
-      section?: string
-    }[] = []
-    const excerpt = (text: string) => {
-      const idx = text.toLowerCase().indexOf(needle)
-      if (idx < 0) return null
-      const start = Math.max(0, idx - 36)
-      const end = Math.min(text.length, idx + q.length + 54)
-      return {
-        snippet: (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ') + (end < text.length ? '…' : ''),
-        matchText: text.slice(idx, idx + q.length),
+    type Kind = 'chapter' | 'outline' | 'character' | 'lore' | 'fact' | 'note'
+    type Entry = { kind: Kind; id: string; title: string; subtitle: string; chapter?: string; section?: string }
+    const previous = new Map(this.db.prepare('SELECT kind,id,signature,seq,title,subtitle FROM search_docs').all()
+      .map(row => [row.kind + '/' + row.id, row]))
+    const upsert = this.db.prepare(`INSERT INTO search_docs(kind,id,signature,seq,title,subtitle,chapter,section,body,folded)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET signature=excluded.signature,
+      seq=excluded.seq,title=excluded.title,subtitle=excluded.subtitle,chapter=excluded.chapter,
+      section=excluded.section,body=excluded.body,folded=excluded.folded`)
+    const move = this.db.prepare('UPDATE search_docs SET seq=?,title=?,subtitle=? WHERE kind=? AND id=?')
+    let seq = 0
+    const index = (entry: Entry, signature: string, content: () => string) => {
+      const key = entry.kind + '/' + entry.id
+      const old = previous.get(key)
+      previous.delete(key)
+      seq++
+      if (old?.signature === signature) {
+        if (old.seq !== seq || old.title !== entry.title || old.subtitle !== entry.subtitle)
+          move.run(seq, entry.title, entry.subtitle, entry.kind, entry.id)
+        return
       }
+      const body = content()
+      upsert.run(entry.kind, entry.id, signature, seq, entry.title, entry.subtitle,
+        entry.chapter ?? null, entry.section ?? null, body, body.toLowerCase())
     }
-    for (const ch of this.chapters()) {
-      const body = this.draft(ch).text
-      const m = excerpt(body)
-      if (m) {
-        results.push({
-          type: 'chapter',
-          id: ch.id,
-          chapterId: ch.id,
-          title: ch.title,
-          subtitle: ch.volume + ' · 正文',
-          ...m,
-        })
+    const signature = (path: string) => {
+      const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+      return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : ''
+    }
+    transaction(this.db, () => {
+      for (const ch of this.chapters()) {
+        const entry = { id: ch.id, chapter: ch.id, title: ch.title }
+        index({ ...entry, kind: 'chapter', subtitle: ch.volume + ' · 正文' },
+          signature(this.draftPath(ch.id)) + '/' + ch.revision, () => this.draft(ch).text)
+        const outline = join(this.root, 'planning', 'chapter-outlines', ch.id + '.md')
+        index({ ...entry, kind: 'outline', subtitle: ch.volume + ' · 章节小纲' }, signature(outline), () => read(outline))
       }
-      const outline = this.chapterOutline(ch.id)
-      const om = excerpt(outline)
-      if (om) {
-        results.push({
-          type: 'outline',
-          id: ch.id,
-          chapterId: ch.id,
-          title: ch.title,
-          subtitle: ch.volume + ' · 章节小纲',
-          ...om,
-        })
+      for (const c of this.characters()) {
+        index({ kind: 'character', id: c.id, title: c.name, subtitle: c.identity || '人物档案' }, c.version,
+          () => [c.name, ...c.aliases, c.faction, c.identity, c.appearance, c.personality, c.motivation,
+            c.relationships, c.background].filter(Boolean).join(' · '))
       }
-    }
-    for (const c of this.characters()) {
-      const hay = [
-        c.name,
-        ...c.aliases,
-        c.faction,
-        c.identity,
-        c.appearance,
-        c.personality,
-        c.motivation,
-        c.relationships,
-        c.background,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-      const m = excerpt(hay)
-      if (m) {
-        results.push({
-          type: 'character',
-          id: c.id,
-          title: c.name,
-          subtitle: c.identity || '人物档案',
-          ...m,
-        })
+      const categories: Record<string,string> = { location: '地点地理', faction: '势力组织', item: '重要道具',
+        rule: '世界规则', term: '专有名词', plot: '伏笔与暗线', other: '其他词条' }
+      for (const l of this.lore()) {
+        index({ kind: 'lore', id: l.id, title: l.title, subtitle: '词条百科 · ' + (categories[l.category] ?? l.category) },
+          l.version, () => [l.title, ...l.aliases, ...l.tags, l.summary, l.content].filter(Boolean).join(' · '))
       }
-    }
-    const loreCatNames: Record<string, string> = {
-      location: '地点地理',
-      faction: '势力组织',
-      item: '重要道具',
-      rule: '世界规则',
-      term: '专有名词',
-      plot: '伏笔与暗线',
-      other: '其他词条',
-    }
-    for (const entry of this.lore()) {
-      const hay = [entry.title, ...entry.aliases, ...entry.tags, entry.summary, entry.content]
-        .filter(Boolean)
-        .join(' · ')
-      const m = excerpt(hay)
-      if (m) {
-        results.push({
-          type: 'lore',
-          id: entry.id,
-          title: entry.title,
-          subtitle: '词条百科 · ' + (loreCatNames[entry.category] ?? entry.category),
-          ...m,
-        })
+      for (const f of this.facts()) {
+        const body = [f.subject, f.key, f.value, f.evidence].filter(Boolean).join(' · ')
+        index({ kind: 'fact', id: f.id, chapter: f.chapter, title: f.subject + ' · ' + f.key,
+          subtitle: (f.chapterTitle ?? '正史') + ' · ' + f.value }, hash(body), () => body)
       }
-    }
-    for (const f of this.facts()) {
-      const hay = [f.subject, f.key, f.value, f.evidence].filter(Boolean).join(' · ')
-      const m = excerpt(hay)
-      if (m) {
-        results.push({
-          type: 'fact',
-          id: f.id,
-          chapterId: f.chapter,
-          title: f.subject + ' · ' + f.key,
-          subtitle: (f.chapterTitle ?? '正史') + ' · ' + f.value,
-          ...m,
-        })
+      const notes = { world: '世界观', outline: '全书大纲', characters: '原有人物设定', notes: '作者笔记', style: '作品文风' }
+      for (const [key, title] of Object.entries(notes)) {
+        const path = key === 'style' ? join(this.root, 'style.md') : join(this.root, 'planning', key + '.md')
+        index({ kind: 'note', id: key, section: key, title, subtitle: '作品设定' }, signature(path), () => read(path))
       }
-    }
-    const noteNames: Record<string, string> = {
-      world: '世界观',
-      outline: '全书大纲',
-      characters: '原有人物设定',
-      notes: '作者笔记',
-      style: '作品文风',
-    }
-    for (const [k, text] of Object.entries(this.notes())) {
-      const m = excerpt(text)
-      if (m) {
-        results.push({
-          type: 'note',
-          id: k,
-          section: k,
-          title: noteNames[k] ?? k,
-          subtitle: '作品设定',
-          ...m,
-        })
-      }
-    }
-    return results.slice(0, 80)
+      const remove = this.db.prepare('DELETE FROM search_docs WHERE kind=? AND id=?')
+      for (const row of previous.values()) remove.run(row.kind, row.id)
+    })
+    return this.db.prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80').all(needle)
+      .map(row => {
+        const body = String(row.body)
+        const idx = String(row.folded).indexOf(needle)
+        const start = Math.max(0, idx - 36)
+        const end = Math.min(body.length, idx + q.length + 54)
+        return { type: row.kind as Kind, id: String(row.id), title: String(row.title), subtitle: String(row.subtitle),
+          chapterId: row.chapter === null ? undefined : String(row.chapter),
+          section: row.section === null ? undefined : String(row.section),
+          snippet: (start ? '…' : '') + body.slice(start, end).replace(/\s+/g, ' ') + (end < body.length ? '…' : ''),
+          matchText: body.slice(idx, idx + q.length) }
+      })
   }
   exportBook(format: 'md' | 'txt') {
     const meta = this.bookMeta()
@@ -2012,19 +1977,19 @@ export class Book {
       created: now,
     }
   }
-  auditLogs(chapter?: string, limit = 120): AssetAuditLogRecord[] {
-    const chTitles = new Map(this.chapters().map((c) => [c.id, c.title]))
-    const rows = chapter
+  auditLogs(chapter?: string, limit = 120, logId?: string): AssetAuditLogRecord[] {
+    const query = 'SELECT a.*, c.title AS chapterTitle FROM asset_audit_log a LEFT JOIN chapters c ON c.id=a.chapter'
+    const rows = logId ? this.db.prepare(query + ' WHERE a.id=?').all(uid.parse(logId)) : chapter
       ? this.db
-          .prepare('SELECT * FROM asset_audit_log WHERE chapter=? ORDER BY created DESC, rowid DESC LIMIT ?')
+          .prepare(query + ' WHERE a.chapter=? ORDER BY a.created DESC, a.rowid DESC LIMIT ?')
           .all(uid.parse(chapter), limit)
       : this.db
-          .prepare('SELECT * FROM asset_audit_log ORDER BY created DESC, rowid DESC LIMIT ?')
+          .prepare(query + ' ORDER BY a.created DESC, a.rowid DESC LIMIT ?')
           .all(limit)
     return rows.map((r) => ({
       id: String(r.id),
       chapter: String(r.chapter),
-      chapterTitle: chTitles.get(String(r.chapter)) ?? '',
+      chapterTitle: String(r.chapterTitle ?? ''),
       revision: String(r.revision),
       assetKind: String(r.asset_kind) as AssetAuditLogRecord['assetKind'],
       assetId: String(r.asset_id),
@@ -2032,6 +1997,7 @@ export class Book {
       before: r.before_json ? JSON.parse(String(r.before_json)) : null,
       after: r.after_json ? JSON.parse(String(r.after_json)) : null,
       reverted: Boolean(r.reverted),
+      revertResult: r.revert_result ? JSON.parse(String(r.revert_result)) : undefined,
       created: Number(r.created),
     }))
   }
@@ -2063,10 +2029,10 @@ export class Book {
         JSON.stringify(input.after ?? null),
         now,
       )
-    return this.auditLogs(undefined, 1).find((x) => x.id === lid)!
+    return this.auditLogs(undefined, 1, lid)[0]
   }
-  markAuditReverted(logId: string) {
-    this.db.prepare('UPDATE asset_audit_log SET reverted=1 WHERE id=?').run(uid.parse(logId))
+  markAuditReverted(logId: string, result: NonNullable<AssetAuditLogRecord['revertResult']>) {
+    this.db.prepare('UPDATE asset_audit_log SET reverted=1,revert_result=? WHERE id=?').run(JSON.stringify(result), uid.parse(logId))
   }
 }
 export class Library {

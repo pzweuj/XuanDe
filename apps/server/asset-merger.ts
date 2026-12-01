@@ -1,3 +1,4 @@
+import { isDeepStrictEqual as equal } from 'node:util'
 import {
   buildAliasMap,
   characterSchema,
@@ -373,13 +374,7 @@ export function autoMergeChapterAssets(
         assetId: f.id,
         action: 'create',
         before: null,
-        after: {
-          subject: f.subject,
-          kind: f.kind,
-          key: f.key,
-          value: f.value,
-          certainty: f.certainty,
-        },
+        after: { ...f },
       })
       report.auditLogIds.push(log.id)
     }
@@ -393,36 +388,60 @@ export function autoMergeChapterAssets(
  */
 export function revertAuditLog(book: Book, logId: string): AssetAuditLogRecord {
   uid.parse(logId)
-  const log = book.auditLogs(undefined, 500).find((x) => x.id === logId)
+  const log = book.auditLogs(undefined, 1, logId)[0]
   if (!log) fail(404, '审计日志不存在')
-  if (log.reverted) fail(409, '该自动变更已撤销')
+  if (log.reverted) return log
 
-  if (log.assetKind === 'character') {
-    if (log.action === 'create') {
-      const existing = book.characters().find((c) => c.id === log.assetId)
-      if (existing) book.deleteCharacter(log.assetId)
-    } else if (log.before) {
-      const existing = book.characters().find((c) => c.id === log.assetId)
-      const prev = characterSchema.parse(log.before)
-      book.saveCharacter(log.assetId, prev, existing?.version ?? '', { trackManual: false })
-    }
-  } else if (log.assetKind === 'lore') {
-    if (log.action === 'create') {
-      const existing = book.lore().find((l) => l.id === log.assetId)
-      if (existing) book.deleteLore(log.assetId)
-    } else if (log.before) {
-      const existing = book.lore().find((l) => l.id === log.assetId)
-      const prev = loreSchema.parse(log.before)
-      book.saveLore(log.assetId, prev, existing?.version ?? '', { trackManual: false })
-    }
-  } else if (log.assetKind === 'fact') {
-    try {
+  const restored: string[] = []
+  const preserved: string[] = []
+  const after = log.after ?? {}
+  if (log.assetKind === 'fact') {
+    const row = book.db.prepare('SELECT data,status FROM facts WHERE id=? AND chapter=? AND revision=?')
+      .get(log.assetId, log.chapter, log.revision)
+    const current = row && JSON.parse(String(row.data))
+    // Older logs only recorded five descriptive fields and cannot prove the fact is unchanged.
+    if (current && after.id === log.assetId && row.status === 'accepted' && equal(current, after)
+      && book.facts().some(f => f.id === log.assetId)) {
       book.updateFact(log.assetId, { status: 'rejected' })
-    } catch {
-      // Fact may already be superseded by newer revision
+      restored.push('status')
+    } else preserved.push('正史记录')
+  } else {
+    const character = log.assetKind === 'character'
+    const current = character ? book.characters().find(c => c.id === log.assetId)
+      : book.lore().find(l => l.id === log.assetId)
+    if (!current) {
+      preserved.push('资产已删除')
+    } else {
+      const { id: assetId, version, ...profile } = current
+      const fields: Record<string, unknown> = { ...profile }
+      if (log.action === 'create') {
+        if (equal(fields, after)) {
+          if (character) book.deleteCharacter(assetId)
+          else book.deleteLore(assetId)
+          restored.push('整张卡片')
+        } else preserved.push(...Object.keys(fields).filter(k => !equal(fields[k], after[k])))
+      } else if (log.before && log.after) {
+        const locks = new Set(profile._meta?.manualFields ?? [])
+        for (const key of Object.keys(after)) {
+          if (key === '_meta' || equal(log.before[key], after[key])) continue
+          if (locks.has(key) || !equal(fields[key], after[key])) {
+            preserved.push(key)
+            continue
+          }
+          fields[key] = log.before[key]
+          restored.push(key)
+        }
+        if (restored.length) {
+          if (character) book.saveCharacter(assetId, characterSchema.parse(fields), version)
+          else book.saveLore(assetId, loreSchema.parse(fields), version)
+        }
+      } else preserved.push('历史快照不完整')
     }
   }
-
-  book.markAuditReverted(log.id)
-  return { ...log, reverted: true }
+  const result: NonNullable<AssetAuditLogRecord['revertResult']> = {
+    outcome: !restored.length ? 'preserved' : preserved.length ? 'partial' : 'full',
+    restored, preserved,
+  }
+  book.markAuditReverted(log.id, result)
+  return { ...log, reverted: true, revertResult: result }
 }
