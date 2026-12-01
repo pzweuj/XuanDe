@@ -12,7 +12,7 @@ ENV NODE_ENV=production DATA_DIR=/data PORT=3000 NODE_OPTIONS="--max-old-space-s
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json ./
+COPY package.json LICENSE ./
 RUN apk add --no-cache python3 \
     && mkdir -p /data && chown node:node /data
 USER node
