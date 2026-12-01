@@ -454,7 +454,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const cfg = settings.list().bindings.writer ? settings.profile('writer') : null
     return {
       materials: material(b, ch.id, ch.scenes[i], b.sceneDays(ch.id, ch.scenes)[i], [], '', ch.scenes.length),
-      instructions: cfg ? systemText('writer', cfg, b.notes().style, settings.rolePrompt('writer')) : '',
+      instructions: cfg ? systemText('writer', cfg, b.style(), settings.rolePrompt('writer')) : '',
       dependencies: b
         .earlier(ch.id)
         .filter((c) => c.archive !== 'ready')

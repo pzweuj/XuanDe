@@ -9,6 +9,7 @@ import {
 import { autoMergeChapterAssets, type AutoMergeReport } from './asset-merger.js'
 import type { BlueprintService } from './blueprint.js'
 import {
+  buildArchiveExtractionUnits,
   buildArchiveSources,
   buildContinuityAssets,
   buildPlannerPayload,
@@ -183,14 +184,14 @@ export class Orchestrator {
   ): Promise<{ text: string; data: T; usage: TokenUsage }> {
     signal.throwIfAborted()
     const cfg = this.settings.profile(role)
-    const notes = book.notes()
     const isEphemeralWriter = role === 'writer'
+    const style = role === 'writer' || role === 'editor' ? book.style() : ''
     const sys =
       opts.systemOverride ??
       systemText(
         role,
         cfg,
-        role === 'writer' || role === 'editor' ? notes.style : '',
+        style,
         this.settings.rolePrompt(role),
       )
 
@@ -1666,7 +1667,7 @@ export class Orchestrator {
     cid: string,
     input: { text: string; base: string; version: string },
   ): { revision: string; graphId: string | null; done: Promise<void> | null } {
-    book.sync()
+    book.sync(cid)
     const ch = book.chapter(cid)
     if (book.draft(ch).version !== input.version && !(ch.revision && book.revision(ch.revision) === input.text)) {
       fail(409, '工作稿已更新，请先比较')
@@ -1721,9 +1722,11 @@ export class Orchestrator {
           const text = book.revision(revision)
           const scenes: Scene[] = JSON.parse(ch.scenes)
           const allCharacters = book.characters()
-          const characterDirectory = allCharacters
-            .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && text.includes(n.trim())))
-            .map((c) => ({ name: c.name, aliases: c.aliases }))
+          const filterDirectory = (scopeText: string) =>
+            allCharacters
+              .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && scopeText.includes(n.trim())))
+              .map((c) => ({ name: c.name, aliases: c.aliases }))
+          const characterDirectory = filterDirectory(text)
 
           ctx.setActivity('归档专员正在识别章节场景切片…')
           const segmentSchema = z
@@ -1738,7 +1741,7 @@ export class Orchestrator {
             cid,
             'archivist',
             {
-              task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（前10~25字）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。',
+              task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
               characterDirectory,
               text,
             },
@@ -1752,6 +1755,8 @@ export class Orchestrator {
             },
           )
 
+          if (obsolete()) return skipped
+
           const markers = segments.map((s, i) => ({
             ...s,
             id: scenes[i]?.id ?? id(),
@@ -1760,6 +1765,17 @@ export class Orchestrator {
             topics: [],
             visible: [],
           }))
+          for (let i = 0; i < markers.length; i++) {
+            const marker = markers[i]
+            const previous = book.db
+              .prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
+              .get(revision, starts[i])
+            if (previous) marker.id = String(previous.id)
+            const override = book.db
+              .prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
+              .get(revision, marker.id)
+            if (override) marker.time = String(override.time)
+          }
           const times = book.sceneDays(cid, markers)
           const parts = markers.map((s, i) => ({
             scene: s.id,
@@ -1767,40 +1783,148 @@ export class Orchestrator {
             day: times[i],
           }))
 
-          ctx.setActivity('归档专员正在提取正史变化与资产增量…')
           const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
-          const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+          const validSourceIds = new Set<string>()
           const archiveTaskPrompt =
             factFormat +
-            ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章依赖该状态的逐字原句}],proposals:[可选，提取本章新出现或有新信息的重要人物与关键词条，过滤一次性路人，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文依据,data:{...}}]}。'
+            ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
 
-          const { data } = await this.invokeRole(
-            book,
-            cid,
-            'archivist',
-            {
-              task: archiveTaskPrompt,
-              characterDirectory,
-              parts,
-              sources,
-            },
-            ctx.signal,
-            {
-              ctx,
-              stepLabel: '归档第2步：正史与资产增量提取',
-              maxThinkingLevel: 'low',
-              validate: (t) => {
-                const parsed = archiveAnswerSchema.parse(jsonResult(t))
-                return {
-                  extracted: parsed,
-                  records: verifyFacts(parsed.facts, parts, cid, revision),
+          const units = buildArchiveExtractionUnits(parts)
+          let extractedUses: { source: string; quote: string }[] = []
+
+          if (units.length > 1) {
+            const concurrency = Math.min(3, units.length)
+            let completed = 0
+            ctx.setActivity(`归档专员正在并发提取正史与资产（0/${units.length} 段）…`)
+            const unitResults: Array<{
+              extracted: z.infer<typeof archiveAnswerSchema>
+              records: RecordFact[]
+            } | null> = new Array(units.length).fill(null)
+            let nextIdx = 0
+
+            const worker = async () => {
+              while (true) {
+                if (obsolete()) break
+                const idx = nextIdx++
+                if (idx >= units.length) break
+                const unit = units[idx]
+                const unitText = unit.map((p) => p.text).join('\n')
+                const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
+                for (const s of unitSources) validSourceIds.add(s.id)
+                const { data } = await this.invokeRole(
+                  book,
+                  cid,
+                  'archivist',
+                  {
+                    task: archiveTaskPrompt,
+                    characterDirectory: filterDirectory(unitText),
+                    parts: unit,
+                    sources: unitSources,
+                  },
+                  ctx.signal,
+                  {
+                    ctx,
+                    stepLabel: `归档第2步：分段提取（${idx + 1}/${units.length}）`,
+                    maxThinkingLevel: 'low',
+                    maxTokens: 6144,
+                    validate: (t) => {
+                      const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                      return {
+                        extracted: parsed,
+                        records: verifyFacts(parsed.facts, unit, cid, revision),
+                      }
+                    },
+                  },
+                )
+                unitResults[idx] = data
+                completed++
+                ctx.setActivity(`归档专员正在并发提取正史与资产（${completed}/${units.length} 段）…`)
+              }
+            }
+
+            await Promise.all(Array.from({ length: concurrency }, () => worker()))
+            if (obsolete()) return skipped
+
+            const mergedUses: { source: string; quote: string }[] = []
+            const seenUses = new Set<string>()
+            const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
+            const seenProposals = new Set<string>()
+            const mergedRecords: RecordFact[] = []
+            const seenRecords = new Set<string>()
+            for (const item of unitResults) {
+              if (!item) continue
+              for (const u of item.extracted.uses) {
+                const key = `${u.source}\0${u.quote}`
+                if (!seenUses.has(key)) {
+                  seenUses.add(key)
+                  mergedUses.push(u)
                 }
+              }
+              for (const p of item.extracted.proposals ?? []) {
+                const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
+                const key = `${p.kind}\0${nameKey}`
+                if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
+                  if (nameKey) seenProposals.add(key)
+                  mergedProposals.push(p)
+                }
+              }
+              for (const rec of item.records) {
+                if (!seenRecords.has(rec.id)) {
+                  seenRecords.add(rec.id)
+                  mergedRecords.push(rec)
+                }
+              }
+            }
+            extractedFacts = mergedRecords
+            extractedUses = mergedUses
+            extractedProposals = mergedProposals
+          } else {
+            ctx.setActivity('归档专员正在提取正史变化与资产增量…')
+            const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+            for (const s of sources) validSourceIds.add(s.id)
+            const { data } = await this.invokeRole(
+              book,
+              cid,
+              'archivist',
+              {
+                task: archiveTaskPrompt,
+                characterDirectory,
+                parts,
+                sources,
               },
-            },
-          )
+              ctx.signal,
+              {
+                ctx,
+                stepLabel: '归档第2步：正史与资产增量提取',
+                maxThinkingLevel: 'low',
+                validate: (t) => {
+                  const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                  return {
+                    extracted: parsed,
+                    records: verifyFacts(parsed.facts, parts, cid, revision),
+                  }
+                },
+              },
+            )
+            extractedFacts = data.records
+            extractedUses = data.extracted.uses
+            extractedProposals = data.extracted.proposals ?? []
+          }
 
-          extractedFacts = data.records
-          extractedProposals = data.extracted.proposals ?? []
+          for (const f of extractedFacts) {
+            if (
+              extractedFacts.some(
+                (other) =>
+                  other.scene === f.scene &&
+                  other.kind === f.kind &&
+                  other.subject === f.subject &&
+                  other.key === f.key &&
+                  other.value !== f.value,
+              )
+            ) {
+              f.status = 'pending'
+            }
+          }
 
           if (obsolete()) return skipped
           transaction(book.db, () => {
@@ -1812,8 +1936,8 @@ export class Orchestrator {
                   .run(cid, dep.source, dep.excerpt)
               }
             }
-            for (const dep of data.extracted.uses) {
-              if (text.includes(dep.quote) && sources.some((s) => s.id === dep.source)) {
+            for (const dep of extractedUses) {
+              if (text.includes(dep.quote) && validSourceIds.has(dep.source)) {
                 book.db
                   .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
                   .run(cid, dep.source, dep.quote)
@@ -2038,7 +2162,7 @@ export class Orchestrator {
     if (!g.chapter) {
       fail(400, '该工作流未关联具体章节，请在对应页面重新发起')
     }
-    book.sync()
+    book.sync(g.chapter)
     const ch = book.chapter(g.chapter)
     if (g.kind === 'complete_archive') {
       if (g.input.revision !== ch.revision) fail(409, '已有新版，本次归档已跳过')

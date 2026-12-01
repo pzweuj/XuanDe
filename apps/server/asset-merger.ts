@@ -11,7 +11,7 @@ import {
   type RecordFact,
 } from './story.js'
 import type { Book } from './storage.js'
-import { fail, id, uid } from './util.js'
+import { fail, id, transaction, uid } from './util.js'
 
 const BYSTANDER_PATTERN =
   /^(?:路人|甲|乙|丙|丁|某人|无名|匿名|小二|店小二|掌柜|伙计|门房|侍卫|护卫|衙役|兵丁|士兵|车夫|船夫|老汉|妇人|女子|男子|少年|孩童|老者|黑衣人|蒙面人|刺客|来人|众人|旁人|宾客|茶客|食客|侍女|丫鬟|小厮|仆人|下人)(?:[甲乙丙丁戊己\d一二三四五六七八九十]*)$/
@@ -358,26 +358,33 @@ export function autoMergeChapterAssets(
   }
 
   const acceptInferred = opts.autoAcceptInferredFacts ?? true
-  for (const f of facts) {
-    if (f.status === 'accepted' || (acceptInferred && f.status === 'pending')) {
-      if (f.status !== 'accepted') {
-        f.status = 'accepted'
-        book.db
-          .prepare("UPDATE facts SET status='accepted', data=? WHERE id=?")
-          .run(JSON.stringify(f), f.id)
+  const eligibleFacts = facts.filter((f) => f.status === 'accepted' || (acceptInferred && f.status === 'pending'))
+  if (eligibleFacts.length) {
+    const chRow = book.db.prepare('SELECT title FROM chapters WHERE id=?').get(cid) as
+      | { title: string }
+      | undefined
+    const chapterTitle = String(chRow?.title ?? '')
+    const updateFactStmt = book.db.prepare("UPDATE facts SET status='accepted', data=? WHERE id=?")
+    transaction(book.db, () => {
+      for (const f of eligibleFacts) {
+        if (f.status !== 'accepted') {
+          f.status = 'accepted'
+          updateFactStmt.run(JSON.stringify(f), f.id)
+        }
+        report.factsAccepted++
+        const log = book.addAuditLog({
+          chapter: cid,
+          revision,
+          assetKind: 'fact',
+          assetId: f.id,
+          action: 'create',
+          before: null,
+          after: { ...f },
+          chapterTitle,
+        })
+        report.auditLogIds.push(log.id)
       }
-      report.factsAccepted++
-      const log = book.addAuditLog({
-        chapter: cid,
-        revision,
-        assetKind: 'fact',
-        assetId: f.id,
-        action: 'create',
-        before: null,
-        after: { ...f },
-      })
-      report.auditLogIds.push(log.id)
-    }
+    })
   }
 
   return report

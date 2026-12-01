@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Library, wordCount } from '../apps/server/storage.js'
 import {
+  buildArchiveExtractionUnits,
   buildArchiveSources,
   buildPlannerPayload,
   compactFacts,
@@ -1318,4 +1319,178 @@ test('单章保存、增量检索与分卷目录边界', t => {
   assert.throws(() => book.deleteVolume('联接卷'), /目录/)
   assert.ok(existsSync(target))
   unlinkSync(link)
+})
+
+test('长章静默归档分段并发抽取、单章定稿隔离 sync 与批量聚合摘要', async (t) => {
+  // 1. Unit tests for buildArchiveExtractionUnits
+  const shortUnits = buildArchiveExtractionUnits([
+    { scene: 's1', text: '短章第一场。'.repeat(50), day: 1 },
+    { scene: 's2', text: '短章第二场。'.repeat(50), day: 1 },
+  ])
+  assert.equal(shortUnits.length, 1, '短章应保持单次调用')
+
+  const singleHugeScene = Array.from({ length: 100 }, (_, i) => `第${i + 1}段：林远在夜雨渡口逐一盘点账册与铁令，水声拍打木栈道，灯笼在风中微微摇晃，远岸传来更夫报时声，船帮伙计低声核对货箱编号。`).join('\n\n')
+  assert.ok(singleHugeScene.length > 6000)
+  const hugeSceneUnits = buildArchiveExtractionUnits([{ scene: 's-huge', text: singleHugeScene, day: 2 }])
+  assert.ok(hugeSceneUnits.length >= 2, `单场超大正文应拆分为多段，实际 ${hugeSceneUnits.length}`)
+  for (const unit of hugeSceneUnits) {
+    assert.equal(unit.length, 1)
+    assert.equal(unit[0].scene, 's-huge')
+    assert.equal(unit[0].day, 2)
+    assert.ok(unit[0].text.length <= 4000, `每段长度应受控，实际 ${unit[0].text.length}`)
+  }
+
+  const manySmallScenes = Array.from({ length: 10 }, (_, i) => ({
+    scene: `s-${i}`,
+    text: `场景${i}正文。`.repeat(140), // ~980 chars each -> ~9800 chars total
+    day: 3,
+  }))
+  const packedUnits = buildArchiveExtractionUnits(manySmallScenes)
+  assert.ok(packedUnits.length >= 3 && packedUnits.length <= 5, `10 个小场应打包为 3~5 组，实际 ${packedUnits.length}`)
+  assert.equal(packedUnits.flat().length, 10, '打包不得丢场')
+
+  // 2. End-to-end V2 complete_archive on a ~10,000-char chapter with concurrent extraction
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-long-archive-'))
+  let inFlight = 0
+  let maxInFlight = 0
+  let extractCalls = 0
+
+  const gw = await gateway(async (req) => {
+    const payload = req.payload
+    if (payload?.task?.includes('按实际正文分场')) {
+      const full = String(payload.text)
+      const s2Idx = full.indexOf('【第二场】')
+      const s3Idx = full.indexOf('【第三场】')
+      return JSON.stringify([
+        { start: full.slice(0, 18), time: '次日清晨', pov: '林远' },
+        { start: full.slice(s2Idx, s2Idx + 18), time: '同日午后', pov: '林远' },
+        { start: full.slice(s3Idx, s3Idx + 18), time: '同日入夜', pov: '顾长风' },
+      ])
+    }
+    if (payload?.parts) {
+      extractCalls++
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 40))
+      inFlight--
+      const part = payload.parts[0]
+      const snippet = String(part.text).trim().slice(0, 24)
+      return JSON.stringify({
+        facts: [
+          {
+            scene: part.scene,
+            kind: 'event',
+            subject: '林远',
+            key: `事件_${extractCalls}`,
+            value: `完成片段 ${extractCalls} 推进`,
+            evidence: snippet,
+            topics: ['渡口'],
+            certainty: 'explicit',
+            audience: 'visible',
+            action: 'set',
+            windowDays: null,
+          },
+        ],
+        uses: [],
+        proposals: [
+          {
+            kind: 'lore',
+            mode: 'create',
+            reason: '关键道具',
+            evidence: snippet,
+            data: { title: '黑水渡铁令', category: 'item', summary: '船帮暗记铁令', visibility: 'public' },
+          },
+        ],
+      })
+    }
+    return 'OK'
+  })
+
+  const service = await buildApp(join(dir, 'data'), 'long-archive-pw')
+  t.after(async () => {
+    await service.app.close()
+    await gw.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const { app, library, scheduler } = service
+  const login = await app.inject({ method: 'POST', url: '/api/login', payload: { password: 'long-archive-pw' } })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+  const req = async (method: 'GET' | 'POST' | 'PUT', url: string, payload?: unknown) => {
+    const r = await app.inject({ method, url: '/api' + url, headers: { cookie }, payload })
+    assert.equal(r.statusCode, 200, `${method} ${url} failed: ${r.body}`)
+    return r.json()
+  }
+
+  const g = await req('POST', '/settings/gateways', {
+    name: 'FastGW',
+    url: gw.url,
+    protocol: 'chat',
+    maxConcurrency: 3,
+  })
+  await req('POST', '/settings/models', { gateway: g.id, name: 'Arch', model: 'arch-fast', prompt: '' })
+
+  const { id: bid } = await req('POST', '/books', { title: '长篇性能验证' })
+  const book = library.get(bid)
+  const ch1 = book.add('第一章', '第一卷')
+  const ch2 = book.add('第二章', '第一卷')
+  const ch3 = book.add('第三章', '第一卷')
+  book.finalize(ch1.id, '第一章定稿正文，林远初到黑水渡。', '')
+  book.finalize(ch3.id, '第三章既有定稿正文。', '')
+
+  // Verify chapterSummaries aggregated openAnnotationCount matches per-chapter annotations
+  book.addAnnotation({
+    chapter: ch2.id,
+    draftHash: 'h',
+    source: 'author',
+    quote: '测试',
+    startOffset: 0,
+    endOffset: 2,
+    issue: '批注1',
+    status: 'open',
+  })
+  book.addAnnotation({
+    chapter: ch2.id,
+    draftHash: 'h',
+    source: 'author',
+    quote: '测试2',
+    startOffset: 2,
+    endOffset: 5,
+    issue: '批注2',
+    status: 'resolved',
+  })
+  const summaries = book.chapterSummaries()
+  assert.equal(summaries.find((c) => c.id === ch2.id)?.openAnnotationCount, 1)
+  assert.equal(summaries.find((c) => c.id === ch3.id)?.openAnnotationCount, 0)
+
+  // Modify ch3 on disk without syncing -> completing ch2 must NOT scan/sync ch3
+  const ch3RevBefore = book.chapter(ch3.id).revision
+  writeFileSync(book.path(book.chapter(ch3.id)), '外部静默修改第三章')
+
+  const notesSpy = t.mock.method(book, 'notes')
+  const filler = '黑水渡码头雾气沉沉，林远提灯巡查货栈与船舱，记录每一箱盐铁的去向与交接人姓名。'.repeat(85)
+  const longText = `【第一场】晨雾未散，林远踏上木栈道。\n\n${filler}\n\n【第二场】午后潮涨，林远在账房核对黑水渡铁令。\n\n${filler}\n\n【第三场】入夜风急，顾长风按刀守在北岸石碑旁。\n\n${filler}`
+  assert.ok(longText.length > 9000, `测试正文应接近万字，实际 ${longText.length}`)
+
+  const draft = await req('PUT', `/books/${bid}/chapters/${ch2.id}/draft`, {
+    text: longText,
+    base: '',
+    version: '',
+  })
+  const completed = await req('POST', `/books/${bid}/chapters/${ch2.id}/complete`, {
+    text: draft.text,
+    base: draft.base,
+    version: draft.version,
+  })
+  assert.ok(completed.graphId)
+  await scheduler.waitGraph(completed.graphId)
+
+  const graph = await req('GET', `/books/${bid}/workflows/${completed.graphId}`)
+  assert.equal(graph.status, 'done', `静默归档应成功，实际: ${JSON.stringify(graph.summary)}`)
+  assert.ok(extractCalls >= 3, `万字三场应拆分为至少 3 次分段抽取，实际 ${extractCalls}`)
+  assert.ok(maxInFlight >= 2, `分段抽取应并发执行，实际最大并发 ${maxInFlight}`)
+  assert.equal(notesSpy.mock.callCount(), 0, '归档专员调用不应读取全书 notes 文件')
+  assert.equal(book.chapter(ch3.id).revision, ch3RevBefore, '定稿第 2 章不应顺带全书 sync 扫描第 3 章')
+  assert.equal(book.lore().filter((l) => l.title === '黑水渡铁令').length, 1, '重复词条提案应去重仅建档一次')
+  assert.ok(book.auditLogs(ch2.id).length >= extractCalls, '正史与词条审计日志应完整落库')
 })

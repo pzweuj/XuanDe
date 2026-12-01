@@ -443,14 +443,14 @@ export class Book {
       if (f.status === 'pending') cur.pending++
       factsByCh.set(f.chapter, cur)
     }
+    const openAnnRows = this.db
+      .prepare("SELECT chapter, COUNT(*) AS n FROM annotations WHERE status IN ('open','accepted') GROUP BY chapter")
+      .all() as { chapter: string; n: number }[]
+    const openAnnByCh = new Map(openAnnRows.map((r) => [String(r.chapter), Number(r.n)]))
     return list.map((ch) => {
       const scenes = JSON.parse(ch.scenes) as Scene[]
       const counts = factsByCh.get(ch.id) ?? { total: 0, pending: 0 }
-      const openAnnotationCount = Number(
-        this.db
-          .prepare("SELECT COUNT(*) AS n FROM annotations WHERE chapter=? AND status IN ('open','accepted')")
-          .get(ch.id)?.n ?? 0,
-      )
+      const openAnnotationCount = openAnnByCh.get(ch.id) ?? 0
       return {
         ...ch,
         wordCount: this.chapterWordCount(ch),
@@ -892,19 +892,19 @@ export class Book {
     return this.db.prepare('SELECT hash FROM revisions WHERE id=?').get(rid)?.hash
   }
   finalize(cid: string, text: string, base: string) {
-    this.sync()
+    this.sync(cid)
     const ch = this.chapter(cid)
     if (ch.revision && this.revHash(ch.revision) === hash(text)) return ch.revision
     if (base !== ch.revision) fail(409, '定稿前正文已变化，请先比较版本')
     if (!text.trim()) fail(400, '正文为空')
     const rid = this.snapshot(ch, text, 'author', true)
-    this.sync()
+    this.sync(cid)
     atomic(this.draftPath(cid), JSON.stringify({ text, base: rid, version: id() }))
     this.draftWordCountCache.delete(cid)
     return rid
   }
   details(cid: string) {
-    this.sync()
+    this.sync(cid)
     const ch = this.chapter(cid)
     return {
       ...ch,
@@ -1636,13 +1636,16 @@ export class Book {
       )
       .run(cid, cid, keepRuns)
   }
+  style() {
+    return read(join(this.root, 'style.md'))
+  }
   notes() {
     return {
       world: read(join(this.root, 'planning', 'world.md')),
       outline: read(join(this.root, 'planning', 'outline.md')),
       characters: read(join(this.root, 'planning', 'characters.md')),
       notes: read(join(this.root, 'planning', 'notes.md')),
-      style: read(join(this.root, 'style.md')),
+      style: this.style(),
     }
   }
   storyboardPath(cid: string) {
@@ -2009,6 +2012,7 @@ export class Book {
     action: 'create' | 'update'
     before: Record<string, unknown> | null
     after: Record<string, unknown> | null
+    chapterTitle?: string
   }): AssetAuditLogRecord {
     const lid = id()
     const now = Date.now()
@@ -2029,7 +2033,26 @@ export class Book {
         JSON.stringify(input.after ?? null),
         now,
       )
-    return this.auditLogs(undefined, 1, lid)[0]
+    const chapterTitle =
+      input.chapterTitle ??
+      String(
+        (this.db.prepare('SELECT title FROM chapters WHERE id=?').get(input.chapter) as
+          | { title: string }
+          | undefined)?.title ?? '',
+      )
+    return {
+      id: lid,
+      chapter: input.chapter,
+      chapterTitle,
+      revision: input.revision ?? '',
+      assetKind: input.assetKind,
+      assetId: input.assetId,
+      action: input.action,
+      before: input.before ?? null,
+      after: input.after ?? null,
+      reverted: false,
+      created: now,
+    }
   }
   markAuditReverted(logId: string, result: NonNullable<AssetAuditLogRecord['revertResult']>) {
     this.db.prepare('UPDATE asset_audit_log SET reverted=1,revert_result=? WHERE id=?').run(JSON.stringify(result), uid.parse(logId))

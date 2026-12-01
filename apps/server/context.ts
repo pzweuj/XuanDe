@@ -969,6 +969,74 @@ export function splitReviewChunks(
   }))
 }
 
+export interface ArchivePart {
+  scene: string
+  text: string
+  day: number | null
+}
+
+/**
+ * Partition chapter scene parts into bounded extraction units for archivist calls.
+ * - Short chapters stay in a single call to minimize overhead.
+ * - Long chapters (>= thresholdChars) or single oversized scenes (> maxChunkChars) are
+ *   packed / sub-chunked on paragraph boundaries so each archivist call stays compact and
+ *   can run concurrently without hitting maxTokens truncation or repair loops.
+ */
+export function buildArchiveExtractionUnits(
+  parts: ArchivePart[],
+  options: {
+    thresholdChars?: number
+    targetChunkChars?: number
+    maxChunkChars?: number
+  } = {},
+): ArchivePart[][] {
+  if (!parts.length) return []
+  const threshold = options.thresholdChars ?? 3500
+  const target = options.targetChunkChars ?? 3200
+  const maxChars = options.maxChunkChars ?? 4000
+  const totalChars = parts.reduce((sum, p) => sum + p.text.length, 0)
+
+  if (totalChars < threshold && parts.every((p) => p.text.length <= maxChars)) {
+    return [parts]
+  }
+
+  const units: ArchivePart[][] = []
+  let bucket: ArchivePart[] = []
+  let bucketChars = 0
+
+  const flushBucket = () => {
+    if (bucket.length) {
+      units.push(bucket)
+      bucket = []
+      bucketChars = 0
+    }
+  }
+
+  for (const part of parts) {
+    if (part.text.length > maxChars) {
+      flushBucket()
+      const subChunks = splitReviewChunks(part.text, {
+        thresholdChars: maxChars,
+        targetChunkChars: target,
+        maxChunkChars: maxChars,
+        contextChars: 0,
+      })
+      for (const chunk of subChunks) {
+        units.push([{ scene: part.scene, text: chunk.text, day: part.day }])
+      }
+      continue
+    }
+    if (bucket.length > 0 && bucketChars + part.text.length > target) {
+      flushBucket()
+    }
+    bucket.push(part)
+    bucketChars += part.text.length
+  }
+  flushBucket()
+
+  return units.length ? units : [parts]
+}
+
 export function verifyFacts(
   facts: Fact[],
   parts: { scene: string; text: string; day: number | null }[],

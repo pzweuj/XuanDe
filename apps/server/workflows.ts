@@ -24,6 +24,7 @@ import {
 } from './settings.js'
 import {
   available,
+  buildArchiveExtractionUnits,
   buildArchiveSources,
   buildChiefPayload,
   buildContinuityAssets,
@@ -448,7 +449,8 @@ export class Jobs {
         fail(409, '依据的正文、分场或状态已变化，请重新运行')
     }
     const scenes: Scene[] = delegatedScenes ?? JSON.parse(ch.scenes)
-    const notes = book.notes()
+    let cachedNotes: ReturnType<Book['notes']> | null = null
+    const getNotes = () => (cachedNotes ??= book.notes())
     const notify = () => this.events.emit(rid)
     const streamState = this.liveStreams.get(rid)
     const flushBuffered = () => {
@@ -493,7 +495,7 @@ export class Jobs {
       const sys = systemText(
         role,
         cfg,
-        role === 'writer' || role === 'editor' ? notes.style : '',
+        role === 'writer' || role === 'editor' ? book.style() : '',
         this.settings.rolePrompt(role),
       )
       // Enforce hard-isolation anti-spoiler sanitization on every Writer payload
@@ -869,7 +871,7 @@ export class Jobs {
       }))
       stage('核对原文证据')
       const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
-      const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+      const validSourceIds = new Set<string>()
 
       const safeProposalList = z
         .array(z.unknown())
@@ -903,27 +905,31 @@ export class Jobs {
       }
       let records: RecordFact[]
 
-      if (parts.length >= 3 && text.length >= 3500) {
-        // Long multi-scene chapters: extract per scene with bounded concurrency to keep each reasoning chain short.
-        const concurrency = 2
+      const units = buildArchiveExtractionUnits(parts)
+
+      if (units.length > 1) {
+        // Long chapters or oversized scenes: extract per bounded unit with concurrency to keep reasoning & JSON short.
+        const concurrency = Math.min(3, units.length)
         const sceneResults: {
           extracted: typeof extracted
           records: RecordFact[]
-        }[] = new Array(parts.length)
+        }[] = new Array(units.length)
         let nextIdx = 0
         const worker = async () => {
           while (true) {
             const idx = nextIdx++
-            if (idx >= parts.length) break
-            const part = parts[idx]
-            const partSources = buildArchiveSources(predecessors, part.text, allCharacters, 32)
+            if (idx >= units.length) break
+            const unit = units[idx]
+            const unitText = unit.map((p) => p.text).join('\n')
+            const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, 32)
+            for (const s of unitSources) validSourceIds.add(s.id)
             const { data } = await call(
               'archivist',
               {
                 task: archiveTaskPrompt,
-                characterDirectory: filterDirectory(part.text),
-                parts: [part],
-                sources: partSources,
+                characterDirectory: filterDirectory(unitText),
+                parts: unit,
+                sources: unitSources,
               },
               {
                 maxTokens: 6144,
@@ -931,7 +937,7 @@ export class Jobs {
                   const parsed = archiveAnswerSchema.parse(jsonResult(t))
                   return {
                     extracted: parsed,
-                    records: verifyFacts(parsed.facts, [part], cid, revision),
+                    records: verifyFacts(parsed.facts, unit, cid, revision),
                   }
                 },
               },
@@ -939,7 +945,7 @@ export class Jobs {
             sceneResults[idx] = data
           }
         }
-        await Promise.all(Array.from({ length: Math.min(concurrency, parts.length) }, () => worker()))
+        await Promise.all(Array.from({ length: concurrency }, () => worker()))
         const mergedFacts: z.infer<typeof factList> = []
         const mergedUses: { source: string; quote: string }[] = []
         const seenUses = new Set<string>()
@@ -974,6 +980,8 @@ export class Jobs {
         extracted = { facts: mergedFacts, uses: mergedUses, proposals: mergedProposals }
         records = mergedRecords
       } else {
+        const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+        for (const s of sources) validSourceIds.add(s.id)
         const res = await call(
           'archivist',
           {
@@ -1017,7 +1025,7 @@ export class Jobs {
               .prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
               .run(cid, dep.source, dep.excerpt)
         for (const dep of extracted.uses)
-          if (text.includes(dep.quote) && sources.some((s) => s.id === dep.source))
+          if (text.includes(dep.quote) && validSourceIds.has(dep.source))
             book.db
               .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
               .run(cid, dep.source, dep.quote)
@@ -1142,7 +1150,8 @@ export class Jobs {
           )
           if (cards.length) payload.characterCards = cards
           if (loreEntries.length) payload.lore = loreEntries
-          if (notes.world.trim()) payload.world = notes.world.slice(0, 6000)
+          const worldNote = getNotes().world
+          if (worldNote.trim()) payload.world = worldNote.slice(0, 6000)
           if (compacted)
             payload.assetHint =
               '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
