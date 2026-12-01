@@ -25,6 +25,7 @@ const emit = defineEmits<{
   workflowFailed: [graph: WorkflowGraph]
   bookChanged: []
   openDebug: [graphId?: string]
+  openRevision: [graph: WorkflowGraph]
   failedCountChanged: [count: number]
 }>()
 
@@ -33,6 +34,7 @@ const messages = ref<ChiefMessage[]>([])
 const decisions = ref<EditorialDecision[]>([])
 const recentGraphs = ref<WorkflowGraph[]>([])
 const selectedGraphId = ref('')
+const wfRefreshTick = ref(0)
 const showDecisions = ref(false)
 const input = ref('')
 const inputEl = ref<HTMLTextAreaElement>()
@@ -280,6 +282,7 @@ function prefillPrompt(text: string, targetScope?: 'chapter' | 'book') {
 }
 
 function refresh() {
+  wfRefreshTick.value++
   void loadMessages()
   void loadDecisions()
   void loadRecentGraphs()
@@ -369,10 +372,12 @@ defineExpose({ prefillPrompt, refresh })
       :book-id="bookId"
       :graph-id="displayedGraphId"
       :compact="!activeGraphId"
+      :refresh-tick="wfRefreshTick"
       @done="handleWorkflowDone"
       @failed="handleWorkflowFailed"
       @retried="handleWorkflowRetried"
       @open-debug="(gid) => emit('openDebug', gid)"
+      @open-revision="(g) => emit('openRevision', g)"
     />
 
     <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
@@ -423,10 +428,12 @@ defineExpose({ prefillPrompt, refresh })
             :book-id="bookId"
             :graph-id="m.workflowId"
             compact
+            :refresh-tick="wfRefreshTick"
             @done="handleWorkflowDone"
             @failed="handleWorkflowFailed"
             @retried="handleWorkflowRetried"
             @open-debug="(gid) => emit('openDebug', gid)"
+            @open-revision="(g) => emit('openRevision', g)"
           />
         </div>
       </div>

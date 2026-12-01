@@ -1583,19 +1583,63 @@ export class Orchestrator {
   applyRevision(
     book: Book,
     cid: string,
-    input: { text: string; base: string; version: string; appliedAnnotationIds?: string[] },
+    input: {
+      text: string
+      base: string
+      version: string
+      appliedAnnotationIds?: string[]
+      graphId?: string
+      mode?: 'local' | 'chapter'
+    },
   ) {
     const saved = book.saveDraft(cid, input.text, input.base, input.version)
+    const nextHash = hash(input.text)
     const resolvedIds: string[] = []
     for (const aid of input.appliedAnnotationIds ?? []) {
       try {
-        book.updateAnnotation(aid, { status: 'resolved', draftHash: hash(input.text) })
+        book.updateAnnotation(aid, { status: 'resolved', draftHash: nextHash })
         resolvedIds.push(aid)
       } catch {
         // ignore if already deleted
       }
     }
-    return { draft: saved, resolvedCount: resolvedIds.length }
+    let effectiveMode = input.mode
+    if (input.graphId) {
+      try {
+        const g = this.scheduler.getGraph(book, input.graphId)
+        if (!effectiveMode) {
+          effectiveMode =
+            g.kind === 'revise_chapter' ? 'chapter' : g.kind === 'revise_local' ? 'local' : undefined
+        }
+        this.scheduler.updateGraphSummary(book, input.graphId, {
+          ...(g.summary ?? {}),
+          resolution: 'applied',
+          appliedAt: Date.now(),
+        })
+      } catch {
+        // ignore if graph no longer exists
+      }
+    }
+    // For full-chapter revisions, also clear leftover unaccepted open AI annotations from the pre-rewrite draft
+    // so stale AI highlights do not linger over the newly rewritten prose.
+    const clearedCount = effectiveMode === 'chapter' ? book.clearOpenAiAnnotations(cid) : 0
+    return { draft: saved, resolvedCount: resolvedIds.length, clearedCount }
+  }
+
+  /**
+   * Explicitly discard a pending revision candidate so it will not resurface on reload.
+   */
+  discardRevision(book: Book, cid: string, graphId: string) {
+    const g = this.scheduler.getGraph(book, graphId)
+    if (g.chapter !== cid || (g.kind !== 'revise_local' && g.kind !== 'revise_chapter')) {
+      fail(400, '无效的修订任务')
+    }
+    this.scheduler.updateGraphSummary(book, graphId, {
+      ...(g.summary ?? {}),
+      resolution: 'discarded',
+      discardedAt: Date.now(),
+    })
+    return { ok: true, graphId }
   }
 
   /**

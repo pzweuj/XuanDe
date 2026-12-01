@@ -78,6 +78,11 @@ const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
 const activeV2GraphId = ref('')
+const pendingRevisionGraph = ref<WorkflowGraph | null>(null)
+const revisionModalGraph = ref<WorkflowGraph | null>(null)
+const applyingRevision = ref(false)
+const discardingRevision = ref(false)
+const seenAutoOpenRevisionIds = new Set<string>()
 const draftGenerating = ref(false)
 const bgArchivingChapters = ref<string[]>([])
 const completingChapter = ref(false)
@@ -250,6 +255,9 @@ watch(workPage, async (page) => {
   if (page) {
     await nextTick()
     pageHeading.value?.focus()
+  } else if (!settingsPage.value && book.value && detail.value) {
+    void loadChapterAnnotations(book.value.id, detail.value.id)
+    void loadChapterPendingRevision(book.value.id, detail.value.id)
   }
 })
 function changeUrl(path: string, replace = false) {
@@ -656,6 +664,40 @@ async function loadChapterAnnotations(bookId: string, chapterId: string) {
   }
 }
 
+function isPendingRevisionGraph(g: WorkflowGraph, currentText: string): boolean {
+  if (g.status !== 'done') return false
+  if (g.kind !== 'revise_local' && g.kind !== 'revise_chapter') return false
+  const revText = typeof g.summary?.text === 'string' ? g.summary.text : ''
+  if (!revText.trim()) return false
+  if (g.summary?.resolution === 'applied' || g.summary?.resolution === 'discarded') return false
+  if (revText === currentText) return false
+  return true
+}
+
+async function loadChapterPendingRevision(bookId: string, chapterId: string) {
+  try {
+    const graphs = await api<WorkflowGraph[]>(
+      `/books/${bookId}/workflows?chapter=${encodeURIComponent(chapterId)}`,
+    )
+    if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
+    const latestRev = graphs.find(
+      (g) => g.kind === 'revise_local' || g.kind === 'revise_chapter',
+    )
+    if (!latestRev) {
+      pendingRevisionGraph.value = null
+      return
+    }
+    if (latestRev.status === 'queued' || latestRev.status === 'running') {
+      activeV2GraphId.value = latestRev.id
+      pendingRevisionGraph.value = null
+      return
+    }
+    pendingRevisionGraph.value = isPendingRevisionGraph(latestRev, text.value) ? latestRev : null
+  } catch {
+    // ignore background workflow fetch error
+  }
+}
+
 function setDetail(d: Detail) {
   const switchedChapter = detail.value?.id !== d.id
   if (switchedChapter) {
@@ -666,6 +708,8 @@ function setDetail(d: Detail) {
     showStoryboardDrawer.value = false
     annotationFilter.value = 'all'
     chapterAnnotations.value = []
+    pendingRevisionGraph.value = null
+    revisionModalGraph.value = null
     openAnnotationCount.value = d.openAnnotationCount ?? 0
     // Smart V2 default: blank chapter opens Director Storyboard; existing prose opens Manuscript & Annotations
     chapterMode.value = d.draft.text.trim() ? 'prose' : 'storyboard'
@@ -682,6 +726,7 @@ function setDetail(d: Detail) {
   }
   if (switchedChapter && book.value) {
     void loadChapterAnnotations(book.value.id, d.id)
+    void loadChapterPendingRevision(book.value.id, d.id)
   }
 }
 async function openChapter(id: string) {
@@ -985,13 +1030,96 @@ function locateAnnotationQuote(
   })
 }
 
-async function handleAnnotationRevisionApplied(draft: { text: string; base: string; version: string }) {
-  if (!detail.value) return
-  text.value = draft.text
-  detail.value.draft = draft
-  saveState.value = '工作稿已保存'
-  notice('已应用修订至工作稿')
-  await refreshBookOnly()
+function openRevisionModal(g: WorkflowGraph) {
+  if (typeof g.summary?.text !== 'string' || !g.summary.text.trim()) return
+  if (detail.value && g.chapter === detail.value.id && isPendingRevisionGraph(g, text.value)) {
+    pendingRevisionGraph.value = g
+  }
+  revisionModalGraph.value = g
+}
+
+function handleRevisionReady(g: WorkflowGraph) {
+  if (!detail.value || g.chapter !== detail.value.id) return
+  if (!isPendingRevisionGraph(g, text.value)) return
+  pendingRevisionGraph.value = g
+  if (!seenAutoOpenRevisionIds.has(g.id)) {
+    seenAutoOpenRevisionIds.add(g.id)
+    revisionModalGraph.value = g
+  }
+}
+
+async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
+  const g = targetGraph ?? revisionModalGraph.value ?? pendingRevisionGraph.value
+  if (!g || !book.value || !detail.value || applyingRevision.value) return
+  if (g.chapter !== detail.value.id) {
+    notice('请先切换到该修订对应的章节')
+    return
+  }
+  const nextText = typeof g.summary?.text === 'string' ? g.summary.text : ''
+  if (!nextText.trim()) return
+  applyingRevision.value = true
+  try {
+    clearTimeout(timer)
+    if (saving) await saving
+    const mode: 'local' | 'chapter' =
+      g.kind === 'revise_local' || g.summary?.mode === 'local' ? 'local' : 'chapter'
+    const appliedIds = Array.isArray(g.summary?.appliedAnnotationIds)
+      ? g.summary.appliedAnnotationIds.map((x: unknown) => String(x))
+      : []
+    const res = await api<{
+      draft: { text: string; base: string; version: string }
+      resolvedCount: number
+      clearedCount?: number
+    }>(`/books/${book.value.id}/chapters/${detail.value.id}/revise/apply`, 'POST', {
+      text: nextText,
+      base: detail.value.draft.base,
+      version: detail.value.draft.version,
+      appliedAnnotationIds: appliedIds,
+      graphId: g.id,
+      mode,
+    })
+    text.value = res.draft.text
+    detail.value.draft = res.draft
+    saveState.value = '工作稿已保存'
+    if (pendingRevisionGraph.value?.id === g.id) pendingRevisionGraph.value = null
+    if (revisionModalGraph.value?.id === g.id) revisionModalGraph.value = null
+    chapterMode.value = 'prose'
+    mobilePane.value = '正文'
+    const totalCleaned = (res.resolvedCount ?? 0) + (res.clearedCount ?? 0)
+    notice(
+      totalCleaned > 0
+        ? `已将${mode === 'local' ? '局部' : '整章'}修订落实到草稿，并清理 ${totalCleaned} 条批注`
+        : `已将${mode === 'local' ? '局部' : '整章'}修订落实到草稿`,
+    )
+    await loadChapterAnnotations(book.value.id, detail.value.id)
+    await annotationRailRef.value?.refresh?.()
+    panel.value?.refresh?.()
+    await refreshBookOnly()
+  } catch (e) {
+    caught(e)
+  } finally {
+    applyingRevision.value = false
+  }
+}
+
+async function discardPendingRevision(targetGraph?: WorkflowGraph | null) {
+  const g = targetGraph ?? revisionModalGraph.value ?? pendingRevisionGraph.value
+  if (!g || !book.value || !detail.value || discardingRevision.value) return
+  discardingRevision.value = true
+  try {
+    await api(`/books/${book.value.id}/chapters/${detail.value.id}/revise/discard`, 'POST', {
+      graphId: g.id,
+    })
+    if (pendingRevisionGraph.value?.id === g.id) pendingRevisionGraph.value = null
+    if (revisionModalGraph.value?.id === g.id) revisionModalGraph.value = null
+    panel.value?.refresh?.()
+    await annotationRailRef.value?.refresh?.()
+    notice('已放弃本次修订候选稿')
+  } catch (e) {
+    caught(e)
+  } finally {
+    discardingRevision.value = false
+  }
 }
 
 async function startV2DraftGenerate(instruction = '') {
@@ -1064,6 +1192,15 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     await nextTick()
     annotationRailRef.value?.refresh?.()
     if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
+  } else if (graph.kind === 'revise_local' || graph.kind === 'revise_chapter') {
+    if (detail.value && graph.chapter === detail.value.id && isPendingRevisionGraph(graph, text.value)) {
+      pendingRevisionGraph.value = graph
+      if (activeV2GraphId.value === graph.id && !seenAutoOpenRevisionIds.has(graph.id)) {
+        seenAutoOpenRevisionIds.add(graph.id)
+        revisionModalGraph.value = graph
+        notice('AI 修订已完成，请对照差异确认落实到草稿')
+      }
+    }
   }
 }
 async function onV2WorkflowFailed(graph: WorkflowGraph) {
@@ -1712,12 +1849,14 @@ function archiveRange() {
             <div class="mobile-focus-actions">
               <span class="mobile-focus-wc">{{ currentWordCount.toLocaleString() }} 字</span>
               <button
-                class="mobile-focus-chip"
+                class="mobile-focus-chip mobile-focus-save"
                 :class="{ dirty: saveState === '等待保存' }"
-                aria-label="保存工作稿"
+                :title="saveState === '等待保存' ? '有未保存改动，点击保存工作稿' : '工作稿已保存'"
+                :aria-label="saveState === '等待保存' ? '保存工作稿（等待保存）' : '保存工作稿（已保存）'"
                 @click="flush().then(() => notice('工作稿已保存'))"
               >
-                {{ saveState === '等待保存' ? '保存' : '已存' }}
+                <UiIcon name="save" />
+                <i v-if="saveState === '等待保存'" class="unsaved-dot" aria-hidden="true"></i>
               </button>
               <button
                 class="mobile-focus-chip"
@@ -1860,7 +1999,7 @@ function archiveRange() {
                 :aria-expanded="showMoreMenu"
                 @click="showMoreMenu = !showMoreMenu"
               >
-                更多 ⋯
+                <span class="v2-more-label">更多 </span><span aria-hidden="true">⋯</span>
               </button>
               <div v-if="showMoreMenu" class="v2-dropdown-menu v2-dropdown-right">
                 <button type="button" @click="showMoreMenu = false; openHistory()">
@@ -1969,6 +2108,38 @@ function archiveRange() {
                 <button class="link" @click="nameItem('重命名章节')">改名</button>
               </div>
 
+              <div v-if="pendingRevisionGraph" class="pending-revision-bar" role="status">
+                <span class="pending-revision-info">
+                  <UiIcon name="spark" />
+                  <strong>
+                    AI {{ pendingRevisionGraph.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，尚未落实到草稿
+                  </strong>
+                  <small>
+                    字数 {{ Number(pendingRevisionGraph.summary?.beforeWords ?? 0).toLocaleString() }} →
+                    {{ Number(pendingRevisionGraph.summary?.afterWords ?? 0).toLocaleString() }} 字
+                  </small>
+                </span>
+                <div class="pending-revision-actions">
+                  <button type="button" class="primary" @click="openRevisionModal(pendingRevisionGraph)">
+                    <UiIcon name="eye" />对照差异并应用
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="applyingRevision"
+                    @click="applyPendingRevision(pendingRevisionGraph)"
+                  >
+                    <UiIcon name="check" />{{ applyingRevision ? '应用中…' : '直接应用' }}
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="discardingRevision"
+                    @click="discardPendingRevision(pendingRevisionGraph)"
+                  >
+                    放弃
+                  </button>
+                </div>
+              </div>
+
               <div v-if="isFinalized && hasFinalizedEdits" class="finalized-revise-bar">
                 <span class="finalized-revise-info">
                   <UiIcon name="edit" />
@@ -2057,13 +2228,15 @@ function archiveRange() {
               :draft-base="detail.draft.base"
               :draft-version="detail.draft.version"
               :active-annotation-id="activeAnnotationId"
+              :pending-revision="pendingRevisionGraph"
               @locate="locateAnnotationQuote"
-              @applied="handleAnnotationRevisionApplied"
               @count-changed="(n) => (openAnnotationCount = n)"
               @annotations-changed="onAnnotationsChanged"
               @filter-changed="onAnnotationFilterChanged"
               @active-changed="(id) => (activeAnnotationId = id)"
               @graph-dispatched="(gid) => (activeV2GraphId = gid)"
+              @revision-ready="handleRevisionReady"
+              @open-revision="openRevisionModal"
             />
           </div>
 
@@ -2111,16 +2284,26 @@ function archiveRange() {
                 class="word-budget-pill"
                 :data-state="wordBudgetState"
                 :aria-expanded="showWordTarget"
-                title="点击设置或覆盖本章基准字数"
+                :title="
+                  currentWordBudget
+                    ? `目标 ${currentWordBudget.target.toLocaleString()} 字（${currentWordBudget.min.toLocaleString()}–${currentWordBudget.max.toLocaleString()}）${
+                        wordBudgetState === 'over'
+                          ? ` · 超出 ${(currentWordCount - currentWordBudget.max).toLocaleString()} 字`
+                          : wordBudgetState === 'under'
+                            ? ` · 不足 ${(currentWordBudget.min - currentWordCount).toLocaleString()} 字`
+                            : ' · 已达标'
+                      }，点击设置`
+                    : '点击设置或覆盖本章基准字数'
+                "
                 @click="toggleWordTarget"
               >
                 <template v-if="currentWordBudget">
                   <span>目标 {{ currentWordBudget.target.toLocaleString() }}<span class="budget-range">（{{
                     currentWordBudget.min.toLocaleString()
                   }}–{{ currentWordBudget.max.toLocaleString() }}）</span></span>
-                  <em v-if="wordBudgetState === 'ok'">已达标</em>
-                  <em v-else-if="wordBudgetState === 'over'">超出 {{ (currentWordCount - currentWordBudget.max).toLocaleString() }}</em>
-                  <em v-else-if="wordBudgetState === 'under'">不足 {{ (currentWordBudget.min - currentWordCount).toLocaleString() }}</em>
+                  <em v-if="wordBudgetState === 'ok'" class="budget-delta">已达标</em>
+                  <em v-else-if="wordBudgetState === 'over'" class="budget-delta">超出 {{ (currentWordCount - currentWordBudget.max).toLocaleString() }}</em>
+                  <em v-else-if="wordBudgetState === 'under'" class="budget-delta">不足 {{ (currentWordBudget.min - currentWordCount).toLocaleString() }}</em>
                 </template>
                 <template v-else>
                   <span class="budget-full-label">设置章字数基准</span>
@@ -2140,17 +2323,19 @@ function archiveRange() {
                 @click="triggerQuickLengthAdjust(wordBudgetState === 'under' ? 'expand' : 'condense')"
               >
                 <UiIcon :name="wordBudgetState === 'under' ? 'maximize' : 'minimize'" />
-                {{ wordBudgetState === 'under' ? '一键扩写' : '一键精简' }}
+                <span>{{ wordBudgetState === 'under' ? '一键扩写' : '一键精简' }}</span>
               </button>
             </div>
             <button
-              class="link save-draft-btn"
+              type="button"
+              class="save-draft-btn"
               :class="{ dirty: saveState === '等待保存' }"
+              :title="`${saveState === '等待保存' ? '有未保存改动，点击立即保存工作稿' : '工作稿已保存（点击立即保存）'} (Ctrl+S)`"
+              :aria-label="saveState === '等待保存' ? '保存工作稿（等待保存）' : '保存工作稿（已保存）'"
               @click="flush().then(() => notice('工作稿已保存'))"
             >
+              <UiIcon name="save" />
               <i v-if="saveState === '等待保存'" class="unsaved-dot" aria-hidden="true"></i>
-              <span class="save-state-prefix">{{ saveState }} · </span>保存工作稿
-              <kbd class="status-kbd" aria-hidden="true">Ctrl+S</kbd>
             </button>
           </footer>
         </section>
@@ -2166,6 +2351,7 @@ function archiveRange() {
           @graph-dispatched="(gid) => (activeV2GraphId = gid)"
           @workflow-done="onV2WorkflowDone"
           @workflow-failed="onV2WorkflowFailed"
+          @open-revision="openRevisionModal"
           @refresh="refresh"
           @open-settings="navigateSettings(true, $event)"
           @close="assistantVisible = false"
@@ -2439,5 +2625,78 @@ function archiveRange() {
         />
       </section>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="revisionModalGraph"
+        class="v2-diff-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="修订差异验收"
+        @click.self="revisionModalGraph = null"
+      >
+        <section class="v2-diff-modal">
+          <header class="v2-diff-modal-head">
+            <div>
+              <h3>
+                {{
+                  revisionModalGraph.kind === 'revise_local'
+                    ? '局部并行修订 · 字词级 Diff 验收'
+                    : '整章统筹修订 · 字词级 Diff 验收'
+                }}
+              </h3>
+              <p class="v2-muted">
+                {{
+                  revisionModalGraph.kind === 'revise_local'
+                    ? '仅改动批注所指选区，其余未批注段落一字未动'
+                    : '携带原始必达分镜与全部有效批注约束统筹修订'
+                }}
+                · 字数 {{ Number(revisionModalGraph.summary?.beforeWords ?? countWords(text)).toLocaleString() }} →
+                {{ Number(revisionModalGraph.summary?.afterWords ?? countWords(String(revisionModalGraph.summary?.text ?? ''))).toLocaleString() }} 字
+              </p>
+            </div>
+            <button type="button" class="v2-icon-btn" aria-label="关闭差异对照" @click="revisionModalGraph = null">
+              <UiIcon name="x" />
+            </button>
+          </header>
+          <div class="v2-diff-modal-body">
+            <DiffView
+              :old-text="text || String(revisionModalGraph.summary?.baseText ?? '')"
+              :new-text="String(revisionModalGraph.summary?.text ?? '')"
+              old-label="当前工作稿"
+              :new-label="revisionModalGraph.kind === 'revise_local' ? '局部修订稿' : '整章修订稿'"
+              default-mode="inline"
+            />
+          </div>
+          <footer class="v2-diff-modal-foot">
+            <span class="v2-muted">
+              {{
+                revisionModalGraph.kind === 'revise_local'
+                  ? '应用后将自动把已处理批注标记为「已解决」'
+                  : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
+              }}
+            </span>
+            <div class="v2-candidate-actions">
+              <button type="button" @click="revisionModalGraph = null">稍后决定</button>
+              <button
+                type="button"
+                :disabled="discardingRevision || applyingRevision"
+                @click="discardPendingRevision(revisionModalGraph)"
+              >
+                放弃修订
+              </button>
+              <button
+                type="button"
+                class="primary"
+                :disabled="applyingRevision"
+                @click="applyPendingRevision(revisionModalGraph)"
+              >
+                <UiIcon name="check" />{{ applyingRevision ? '应用中…' : '确认应用修改' }}
+              </button>
+            </div>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
   </main>
 </template>

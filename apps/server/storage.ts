@@ -1949,6 +1949,14 @@ export class Book {
       .prepare(`DELETE FROM annotations WHERE chapter=? AND source IN (${placeholders}) AND status IN ('open','accepted')`)
       .run(cid, ...sources)
   }
+  clearOpenAiAnnotations(cid: string, sources: AnnotationSource[] = ['continuity', 'editor', 'storyboard']): number {
+    if (!sources.length) return 0
+    const placeholders = sources.map(() => '?').join(',')
+    const res = this.db
+      .prepare(`DELETE FROM annotations WHERE chapter=? AND source IN (${placeholders}) AND status='open'`)
+      .run(cid, ...sources)
+    return Number(res.changes ?? 0)
+  }
   chiefMessages(scope: 'book' | 'chapter', scopeId = '', limit = 60): ChiefMessageRecord[] {
     const sid = scope === 'book' ? '' : scopeId
     const rows = this.db

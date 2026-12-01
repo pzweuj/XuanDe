@@ -855,9 +855,19 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         base: revision,
         version: revision,
         appliedAnnotationIds: z.array(uid).max(200).optional(),
+        graphId: uid.optional(),
+        mode: z.enum(['local', 'chapter']).optional(),
       })
       .parse(r.body)
     return orchestrator.applyRevision(book(r), cid(r), body)
+  })
+  app.post(cp + '/revise/discard', async (r) => {
+    const body = z
+      .object({
+        graphId: uid,
+      })
+      .parse(r.body)
+    return orchestrator.discardRevision(book(r), cid(r), body.graphId)
   })
 
   // 6. Chapter Complete & Approval-Free Silent Asset Archive + Audit Log (Stage 5)

@@ -6,7 +6,6 @@ import {
   type RevisionPlanResult,
   type WorkflowGraph,
 } from './client'
-import DiffView from './DiffView.vue'
 import UiIcon from './UiIcon.vue'
 import WorkflowTraceCard from './WorkflowTraceCard.vue'
 
@@ -17,16 +16,18 @@ const props = defineProps<{
   draftBase: string
   draftVersion: string
   activeAnnotationId?: string
+  pendingRevision?: WorkflowGraph | null
 }>()
 
 const emit = defineEmits<{
   locate: [quote: string, startOffset: number, endOffset: number, annotationId: string]
-  applied: [draft: { text: string; base: string; version: string }]
   countChanged: [openCount: number]
   annotationsChanged: [items: AnnotationItem[]]
   filterChanged: [filter: 'all' | 'clean' | 'continuity' | 'editor' | 'author']
   activeChanged: [id: string]
   graphDispatched: [graphId: string]
+  revisionReady: [graph: WorkflowGraph]
+  openRevision: [graph: WorkflowGraph]
 }>()
 
 type FilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
@@ -52,21 +53,11 @@ const newQuote = ref('')
 
 // Active review or revision graph
 const activeGraphId = ref('')
+const wfRefreshTick = ref(0)
 const planResult = ref<RevisionPlanResult | null>(null)
 const planning = ref(false)
 const executing = ref(false)
-const applying = ref(false)
 const extraInstruction = ref('')
-
-// Candidate revision result ready for Diff confirmation
-const candidate = ref<{
-  mode: string
-  baseText: string
-  text: string
-  appliedAnnotationIds: string[]
-  beforeWords: number
-  afterWords: number
-} | null>(null)
 
 function emitAnnotationsSnapshot() {
   const activeCount = annotations.value.filter(
@@ -76,9 +67,27 @@ function emitAnnotationsSnapshot() {
   emit('annotationsChanged', annotations.value)
 }
 
+async function syncActiveGraph() {
+  if (!props.bookId || !props.chapterId) return
+  try {
+    const list = await api<WorkflowGraph[]>(
+      `/books/${props.bookId}/workflows?chapter=${encodeURIComponent(props.chapterId)}`,
+    )
+    const active = list.find(
+      (g) =>
+        ['queued', 'running'].includes(g.status) &&
+        (g.kind === 'annotations_review' || g.kind === 'revise_local' || g.kind === 'revise_chapter'),
+    )
+    if (active) activeGraphId.value = active.id
+  } catch {
+    // ignore background workflow probe errors
+  }
+}
+
 async function refresh() {
   if (!props.bookId || !props.chapterId) return
   loading.value = true
+  wfRefreshTick.value++
   try {
     annotations.value = await api<AnnotationItem[]>(
       `/books/${props.bookId}/chapters/${props.chapterId}/annotations`,
@@ -110,12 +119,24 @@ watch(
 watch(
   () => [props.bookId, props.chapterId],
   () => {
-    candidate.value = null
     planResult.value = null
     activeGraphId.value = ''
+    statusMsg.value = ''
+    errorMsg.value = ''
     void refresh()
+    void syncActiveGraph()
   },
   { immediate: true },
+)
+
+watch(
+  () => props.pendingRevision?.id,
+  () => {
+    wfRefreshTick.value++
+    if (!props.pendingRevision) {
+      extraInstruction.value = ''
+    }
+  },
 )
 
 function setFilter(next: FilterMode) {
@@ -279,7 +300,6 @@ async function executeRevision(mode: 'local' | 'chapter' | 'auto_plan') {
   executing.value = true
   errorMsg.value = ''
   statusMsg.value = ''
-  candidate.value = null
   try {
     const res = await api<{ graphId: string }>(
       `/books/${props.bookId}/chapters/${props.chapterId}/revise/execute`,
@@ -305,49 +325,19 @@ function onGraphDone(g: WorkflowGraph) {
     statusMsg.value = `AI 复审完成：已挂载 ${g.summary?.mountedCount ?? 0} 条最新批注。`
     void refresh()
   } else if (g.kind === 'revise_local' || g.kind === 'revise_chapter') {
-    candidate.value = {
-      mode: String(g.summary?.mode || 'local'),
-      baseText: String(g.summary?.baseText ?? props.draftText),
-      text: String(g.summary?.text ?? ''),
-      appliedAnnotationIds: Array.isArray(g.summary?.appliedAnnotationIds)
-        ? g.summary.appliedAnnotationIds
-        : [],
-      beforeWords: Number(g.summary?.beforeWords ?? 0),
-      afterWords: Number(g.summary?.afterWords ?? 0),
+    if (g.summary?.resolution === 'applied') {
+      statusMsg.value = '本次修订已落实到工作稿。'
+    } else if (g.summary?.resolution === 'discarded') {
+      statusMsg.value = ''
+    } else if (typeof g.summary?.text === 'string' && g.summary.text.trim()) {
+      statusMsg.value = `修订候选稿已就绪（${g.kind === 'revise_local' ? '局部精准改写' : '整章统筹修订'}），请对照高亮差异确认应用。`
+      emit('revisionReady', g)
     }
-    statusMsg.value = `修订候选稿已就绪（${candidate.value.mode === 'local' ? '局部精准改写' : '整章统筹修订'}），请对照高亮差异确认应用。`
   }
 }
 
 function onGraphFailed(g: WorkflowGraph) {
   errorMsg.value = g.summary?.error || '任务执行失败'
-}
-
-async function confirmApplyCandidate() {
-  if (!candidate.value || applying.value) return
-  applying.value = true
-  errorMsg.value = ''
-  try {
-    const res = await api<{ draft: { text: string; base: string; version: string }; resolvedCount: number }>(
-      `/books/${props.bookId}/chapters/${props.chapterId}/revise/apply`,
-      'POST',
-      {
-        text: candidate.value.text,
-        base: props.draftBase,
-        version: props.draftVersion,
-        appliedAnnotationIds: candidate.value.appliedAnnotationIds,
-      },
-    )
-    candidate.value = null
-    extraInstruction.value = ''
-    statusMsg.value = `已应用修订并解决 ${res.resolvedCount} 条批注。`
-    emit('applied', res.draft)
-    await refresh()
-  } catch (e: any) {
-    errorMsg.value = e?.message || '应用修订失败'
-  } finally {
-    applying.value = false
-  }
 }
 </script>
 
@@ -394,61 +384,29 @@ async function confirmApplyCandidate() {
     <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
     <div v-if="statusMsg" class="v2-banner v2-banner-ok">{{ statusMsg }}</div>
 
+    <div v-if="pendingRevision" class="v2-ar-pending-rev">
+      <div>
+        <strong>{{ pendingRevision.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，待验收</strong>
+        <small class="v2-muted">
+          字数 {{ Number(pendingRevision.summary?.beforeWords ?? 0).toLocaleString() }} →
+          {{ Number(pendingRevision.summary?.afterWords ?? 0).toLocaleString() }} 字
+        </small>
+      </div>
+      <button type="button" class="primary v2-mini-btn" @click="emit('openRevision', pendingRevision)">
+        <UiIcon name="eye" />对照应用
+      </button>
+    </div>
+
     <WorkflowTraceCard
       v-if="activeGraphId"
       :book-id="bookId"
       :graph-id="activeGraphId"
+      :refresh-tick="wfRefreshTick"
       compact
       @done="onGraphDone"
       @failed="onGraphFailed"
+      @open-revision="(g) => emit('openRevision', g)"
     />
-
-    <!-- Wide Diff Confirmation Modal (Teleported to body for roomy inspection) -->
-    <Teleport to="body">
-      <div
-        v-if="candidate"
-        class="v2-diff-modal-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label="修订差异验收"
-        @click.self="candidate = null"
-      >
-        <section class="v2-diff-modal">
-          <header class="v2-diff-modal-head">
-            <div>
-              <h3>
-                {{ candidate.mode === 'local' ? '局部并行修订 · 字词级 Diff 验收' : '整章统筹修订 · 字词级 Diff 验收' }}
-              </h3>
-              <p class="v2-muted">
-                {{ candidate.mode === 'local' ? '仅改动批注所指选区，其余未批注段落一字未动' : '携带原始必达分镜与全部有效批注约束统筹修订' }}
-                · 字数 {{ candidate.beforeWords.toLocaleString() }} → {{ candidate.afterWords.toLocaleString() }} 字
-              </p>
-            </div>
-            <button type="button" class="v2-icon-btn" aria-label="关闭差异对照" @click="candidate = null">
-              <UiIcon name="x" />
-            </button>
-          </header>
-          <div class="v2-diff-modal-body">
-            <DiffView
-              :old-text="candidate.baseText"
-              :new-text="candidate.text"
-              old-label="修订前原稿"
-              :new-label="candidate.mode === 'local' ? '局部修订稿' : '整章修订稿'"
-              default-mode="inline"
-            />
-          </div>
-          <footer class="v2-diff-modal-foot">
-            <span class="v2-muted">应用后将自动把已处理批注标记为「已解决」，你可继续微调或点击「AI 复审」</span>
-            <div class="v2-candidate-actions">
-              <button type="button" @click="candidate = null">放弃</button>
-              <button type="button" class="primary" :disabled="applying" @click="confirmApplyCandidate">
-                <UiIcon name="check" />{{ applying ? '应用中…' : '确认应用修改' }}
-              </button>
-            </div>
-          </footer>
-        </section>
-      </div>
-    </Teleport>
 
     <!-- Quick manual annotation form -->
     <form v-if="showNewForm" class="v2-new-ann-form" @submit.prevent="addManualAnnotation">

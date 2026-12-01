@@ -136,7 +136,6 @@ const nextActions = computed<NextActionItem[]>(() => {
       })
     }
     const pendingProposals = props.book.stats?.pendingProposals ?? 0
-    const pendingFacts = props.book.stats?.pendingFacts ?? 0
     if (pendingProposals > 0) {
       items.push({
         id: 'proposals',
@@ -146,16 +145,6 @@ const nextActions = computed<NextActionItem[]>(() => {
         desc: '审核并一键采纳入库，下次写稿即可自动生效。',
         cta: '审核提案',
         run: () => emit('note', 'proposals'),
-      })
-    } else if (pendingFacts > 0) {
-      items.push({
-        id: 'facts',
-        tone: 'info',
-        icon: 'clock',
-        title: `${pendingFacts} 条正史变更待核对`,
-        desc: '确认或排除推断型状态记录，保持全书设定一致。',
-        cta: '去核对变更',
-        run: () => emit('note', 'canon'),
       })
     }
     if (!items.length && props.current) {
@@ -197,8 +186,7 @@ function resourceSummary(key: string) {
   }
   if (key === 'canon') {
     const a = props.book.stats?.acceptedFacts ?? 0
-    const p = props.book.stats?.pendingFacts ?? 0
-    return p ? `${a} 条已确认 · ${p} 条待核对` : `${a} 条已确认正史`
+    return `${a} 条已确认正史`
   }
   if (key === 'timeline') return `${props.book.stats?.readyCount ?? 0} 章已建立时间脉络`
   return props.book.notes[key as keyof Book['notes']]?.trim().slice(0, 80) || '尚未填写'
@@ -366,13 +354,6 @@ async function removeBook() {
           <span>待审资产提案</span>
         </div>
       </button>
-      <button class="kpi-card" :class="{ alert: (book.stats?.pendingFacts ?? 0) > 0 }" @click="emit('note', 'canon')">
-        <span class="kpi-icon"><UiIcon name="clock" /></span>
-        <div>
-          <strong>{{ book.stats?.pendingFacts ?? 0 }}</strong>
-          <span>待核对变更</span>
-        </div>
-      </button>
     </section>
 
     <div class="overview-columns">
@@ -410,7 +391,6 @@ async function removeBook() {
                   <template v-if="ch.targetWords"> · 目标 {{ ch.targetWords.toLocaleString() }} 字</template>
                   <template v-if="ch.sceneCount"> · {{ ch.sceneCount }} 场</template>
                   <template v-if="ch.hasOutline"> · 有小纲</template>
-                  <template v-if="ch.pendingFactCount"> · {{ ch.pendingFactCount }} 待核对</template>
                 </span>
               </div>
               <small class="state-chip" :data-state="ch.archive">{{ states[ch.archive] }}</small>

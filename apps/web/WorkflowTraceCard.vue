@@ -7,6 +7,7 @@ const props = defineProps<{
   bookId: string
   graphId: string
   compact?: boolean
+  refreshTick?: number
 }>()
 
 const emit = defineEmits<{
@@ -15,6 +16,7 @@ const emit = defineEmits<{
   updated: [graph: WorkflowGraph]
   retried: [graphId: string]
   openDebug: [graphId: string]
+  openRevision: [graph: WorkflowGraph]
 }>()
 
 const graph = ref<WorkflowGraph | null>(null)
@@ -93,6 +95,18 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => props.refreshTick,
+  () => {
+    if (!props.bookId || !props.graphId || isRunning.value) return
+    void api<WorkflowGraph>(`/books/${props.bookId}/workflows/${props.graphId}`)
+      .then((data) => {
+        graph.value = data
+      })
+      .catch(() => {})
+  },
+)
+
 onBeforeUnmount(closeStream)
 
 const isRunning = computed(() => graph.value && ['queued', 'running'].includes(graph.value.status))
@@ -106,6 +120,15 @@ const totalCount = computed(() => graph.value?.nodes.length ?? 0)
 const runningNodes = computed(
   () => graph.value?.nodes.filter((n) => n.status === 'running') ?? [],
 )
+const isCompletedRevision = computed(
+  () =>
+    Boolean(graph.value) &&
+    graph.value!.status === 'done' &&
+    (graph.value!.kind === 'revise_local' || graph.value!.kind === 'revise_chapter') &&
+    typeof graph.value!.summary?.text === 'string' &&
+    graph.value!.summary.text.trim().length > 0,
+)
+const revisionResolution = computed(() => String(graph.value?.summary?.resolution || ''))
 
 function statusIcon(st: WorkflowNode['status']) {
   if (st === 'done') return '✓'
@@ -210,6 +233,28 @@ async function retry() {
         <span class="wf-spin" />
         {{ rn.liveActivity || rn.label }}
       </span>
+    </div>
+
+    <div v-if="isCompletedRevision" class="wf-revision-strip">
+      <span v-if="revisionResolution === 'applied'" class="wf-rev-done">
+        <UiIcon name="check" />已落实到工作稿
+      </span>
+      <span v-else-if="revisionResolution === 'discarded'" class="wf-rev-muted">
+        已放弃此修订候选稿
+      </span>
+      <template v-else>
+        <span class="wf-rev-pending">
+          修订稿待验收（{{ Number(graph!.summary?.beforeWords ?? 0).toLocaleString() }} →
+          {{ Number(graph!.summary?.afterWords ?? 0).toLocaleString() }} 字）
+        </span>
+        <button
+          type="button"
+          class="primary wf-rev-apply-btn"
+          @click="emit('openRevision', graph!)"
+        >
+          <UiIcon name="eye" />查看差异并应用
+        </button>
+      </template>
     </div>
 
     <div v-if="expanded" class="wf-body">

@@ -27,6 +27,7 @@ const emit = defineEmits<{
   graphDispatched: [graphId: string]
   workflowDone: [graph: WorkflowGraph]
   workflowFailed: [graph: WorkflowGraph]
+  openRevision: [graph: WorkflowGraph]
 }>()
 
 const chatRef = ref<InstanceType<typeof ChiefChat>>()
@@ -164,6 +165,7 @@ defineExpose({ askChief, openDebug, refresh })
         @workflow-failed="emit('workflowFailed', $event)"
         @book-changed="emit('refresh')"
         @open-debug="openDebug"
+        @open-revision="(g) => emit('openRevision', g)"
         @failed-count-changed="(n) => (failedCount = n)"
       />
     </div>

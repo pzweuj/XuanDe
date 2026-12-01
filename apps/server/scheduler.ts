@@ -788,6 +788,16 @@ export class WorkflowScheduler {
     return rows.map((r) => this.getGraph(book, String(r.id)))
   }
 
+  updateGraphSummary(book: Book, graphId: string, summary: Record<string, unknown>): WorkflowGraphRecord {
+    const existing = this.getGraph(book, graphId)
+    const now = Date.now()
+    book.db
+      .prepare('UPDATE workflow_graphs SET summary_json=?,updated=? WHERE id=?')
+      .run(JSON.stringify(summary), now, existing.id)
+    this.events.emit('graph:' + existing.id)
+    return this.getGraph(book, existing.id)
+  }
+
   async waitGraph(graphId: string): Promise<void> {
     const h = this.activeGraphs.get(graphId)
     if (h) await h.promise

@@ -1008,11 +1008,106 @@ small,
   color: #fff !important;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
+}
+.quick-length-btn .ui-icon {
+  width: 12px;
+  height: 12px;
 }
 .quick-length-btn[data-mode='condense'] {
   border-color: #8a5a14;
   background: #8a5a14;
+}
+.statusbar .save-draft-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  flex: none;
+}
+.statusbar .save-draft-btn:hover {
+  background: var(--field);
+  color: var(--ink);
+}
+.statusbar .save-draft-btn.dirty {
+  color: #8a5a14;
+  border-color: #ebd3a3;
+  background: #fdf2dc;
+}
+.statusbar .save-draft-btn .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+.statusbar .save-draft-btn .unsaved-dot,
+.mobile-focus-save .unsaved-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: block;
+}
+.mobile-focus-save {
+  position: relative;
+  padding: 3px 6px;
+}
+.editor[data-paper-theme='night'] .statusbar .save-draft-btn:hover {
+  background: #2b3038;
+  color: #e6e3db;
+}
+.editor[data-paper-theme='night'] .statusbar .save-draft-btn.dirty {
+  color: #e4c17a;
+  border-color: #5c4a26;
+  background: rgba(212, 177, 106, 0.16);
+}
+.pending-revision-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid #96b8d0;
+  background: rgba(36, 75, 102, 0.08);
+  font-size: 12.5px;
+}
+.pending-revision-info {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #1e425b;
+}
+.pending-revision-info small {
+  color: var(--muted);
+}
+.pending-revision-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pending-revision-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.editor[data-paper-theme='night'] .pending-revision-bar {
+  background: rgba(109, 163, 199, 0.14);
+  border-color: #3b5a73;
+}
+.editor[data-paper-theme='night'] .pending-revision-info {
+  color: #a9d0ea;
 }
 .finalized-revise-bar {
   display: flex;
@@ -1639,6 +1734,7 @@ summary {
   .status-kbd,
   .nav-kbd,
   .budget-range,
+  .budget-delta,
   .budget-full-label,
   .save-state-prefix {
     display: none;
@@ -1847,33 +1943,44 @@ summary {
     font-size: 14px;
   }
   .statusbar {
-    padding: 0.34rem 0.8rem calc(0.34rem + env(safe-area-inset-bottom, 0px));
+    padding: 0.34rem 0.7rem calc(0.34rem + env(safe-area-inset-bottom, 0px));
     flex-wrap: nowrap;
     gap: 6px;
     font-size: 12px;
   }
   .status-words {
+    flex: 1;
     flex-wrap: nowrap;
     gap: 6px;
     min-width: 0;
-    overflow: hidden;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .status-words::-webkit-scrollbar {
+    display: none;
   }
   .status-words > span {
     white-space: nowrap;
     flex: none;
   }
   .word-budget-pill {
-    padding: 2px 7px;
+    flex: none;
+    padding: 2px 8px;
     font-size: 11px;
+    line-height: 1.35;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .quick-length-btn {
+    flex: none;
+    padding: 2px 8px;
+    font-size: 11px;
+    line-height: 1.35;
+    white-space: nowrap;
   }
   .statusbar .save-draft-btn {
     flex: none;
-    white-space: nowrap;
-    font-size: 12px;
-    gap: 5px;
   }
 
   /* Mobile Immersive / Focus Writing Mode */
@@ -3113,6 +3220,81 @@ summary {
   padding: 6px 10px;
   background: #f2f7fb;
   border-bottom: 1px solid var(--line);
+}
+.wf-revision-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  background: rgba(36, 75, 102, 0.08);
+  border-bottom: 1px solid var(--line);
+  font-size: 0.78rem;
+}
+.wf-rev-pending {
+  color: #1f4f6d;
+  font-weight: 500;
+}
+.wf-rev-done {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #1f5c41;
+  font-weight: 500;
+}
+.wf-rev-done .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.wf-rev-muted {
+  color: var(--muted);
+}
+.wf-rev-apply-btn {
+  padding: 3px 9px;
+  font-size: 0.76rem;
+  gap: 4px;
+  white-space: nowrap;
+}
+.wf-rev-apply-btn .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.v2-ar-pending-rev {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 10px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #96b8d0;
+  background: rgba(36, 75, 102, 0.08);
+  font-size: 0.8rem;
+}
+.v2-ar-pending-rev > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.v2-ar-pending-rev strong {
+  color: #1e425b;
+}
+.v2-ar-pending-rev button {
+  flex: none;
+  white-space: nowrap;
+}
+.layout[data-paper-theme='night'] .wf-revision-strip,
+.editor[data-paper-theme='night'] .v2-ar-pending-rev {
+  background: rgba(109, 163, 199, 0.14);
+  border-color: #3b5a73;
+}
+.layout[data-paper-theme='night'] .wf-rev-pending,
+.editor[data-paper-theme='night'] .v2-ar-pending-rev strong {
+  color: #a9d0ea;
+}
+.layout[data-paper-theme='night'] .wf-rev-done {
+  color: #82cfa9;
 }
 .wf-live-pill {
   display: inline-flex;
@@ -4412,25 +4594,30 @@ summary {
     flex: none;
   }
 
-  /* Issue 2: Mobile Editor Topbar — 2-row layout, Focus button 100% visible & More menu unclipped */
+  /* Issue 2: Mobile Editor Topbar — 2-row grid layout, Mode Switch + More strictly on Row 1 */
   .editor-tools.v2-clean-topbar {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
-    padding: 6px 8px;
-    gap: 6px 5px;
+    padding: 5px 8px;
+    gap: 5px;
+  }
+  .editor-tools.v2-clean-topbar .editor-tools-nav {
+    grid-column: 1;
+    grid-row: 1;
   }
   .v2-mode-switch-prominent {
-    flex: 1 1 auto;
+    grid-column: 2;
+    grid-row: 1;
     min-width: 0;
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     padding: 2px;
     border-radius: 8px;
   }
   .v2-mode-switch-prominent button {
     justify-content: center;
-    padding: 4px 6px !important;
+    padding: 4px 5px !important;
     font-size: 12px !important;
     gap: 3px;
     white-space: nowrap;
@@ -4440,8 +4627,15 @@ summary {
     width: 13px;
     height: 13px;
   }
+  .v2-tab-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
+  }
   .v2-clean-topbar .v2-more-wrap {
-    order: 2;
+    grid-column: 3;
+    grid-row: 1;
     flex: none;
     margin-left: 0;
   }
@@ -4449,13 +4643,14 @@ summary {
     padding: 4px 8px;
     font-size: 12px;
     white-space: nowrap;
+    justify-content: center;
   }
   .desktop-only {
     display: none !important;
   }
   .editor-tools.v2-clean-topbar .editor-tools-actions {
-    order: 3;
-    flex: 1 0 100%;
+    grid-column: 1 / -1;
+    grid-row: 2;
     width: 100%;
     min-width: 0;
     margin-left: 0;
@@ -4468,6 +4663,15 @@ summary {
     display: inline-flex;
     flex: none;
     white-space: nowrap;
+  }
+  .pending-revision-bar {
+    padding: 7px 9px;
+    gap: 6px 8px;
+    font-size: 12px;
+  }
+  .pending-revision-actions button {
+    padding: 3px 8px;
+    font-size: 11.5px;
   }
 
   /* Issue 3: Mobile Storyboard & Outline — clean spacing, zero wrapped giant buttons */
@@ -4587,5 +4791,16 @@ summary {
     max-height: 300px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 520px) {
+  .v2-mode-switch-prominent button .ui-icon,
+  .v2-more-label {
+    display: none;
+  }
+  .v2-more-btn {
+    min-width: 28px;
+    padding: 4px 7px;
   }
 }

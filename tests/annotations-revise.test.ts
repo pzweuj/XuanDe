@@ -179,7 +179,12 @@ test('V2 统一批注与确认式修订：AI批注挂载、作者划词、采纳
   assert.equal(drifted.stale, false)
   assert.equal(prependedText.slice(drifted.startOffset, drifted.endOffset), untouchedMiddle, '正文前插文字后批注偏移应自动漂移对齐')
 
-  // 7. Full-chapter revision mode
+  // 7. Full-chapter revision mode with mixed accepted + unaccepted open AI annotations
+  const rev2 = await req('POST', `${bp}/chapters/${ch.id}/annotations/review`, {})
+  await scheduler.waitGraph(rev2.graphId)
+  const beforeChapterAnns = await req('GET', `${bp}/chapters/${ch.id}/annotations`)
+  const openAiBefore = beforeChapterAnns.filter((a: any) => a.source !== 'author' && a.status === 'open')
+
   const execChapter = await req('POST', `${bp}/chapters/${ch.id}/revise/execute`, {
     mode: 'chapter',
     annotationIds: [driftAnn.id],
@@ -189,6 +194,36 @@ test('V2 统一批注与确认式修订：AI批注挂载、作者划词、采纳
   const gChapter = await req('GET', `${bp}/workflows/${execChapter.graphId}`)
   assert.equal(gChapter.status, 'done')
   assert.equal(gChapter.summary.mode, 'chapter')
+  assert.equal(gChapter.summary.resolution, undefined)
   assert.ok(writerChapterPayload, '整章调整应调用执笔整章重写')
   assert.match(gChapter.summary.text, /整章修订后的第一段/)
+
+  // 8. Apply full-chapter revision with graphId -> updates draft, marks graph applied, resolves applied & clears leftover open AI annotations
+  const latestCh = await req('GET', `${bp}/chapters/${ch.id}`)
+  const appliedChapter = await req('POST', `${bp}/chapters/${ch.id}/revise/apply`, {
+    text: String(gChapter.summary.text),
+    base: latestCh.draft.base,
+    version: latestCh.draft.version,
+    appliedAnnotationIds: gChapter.summary.appliedAnnotationIds,
+    graphId: execChapter.graphId,
+    mode: 'chapter',
+  })
+  assert.equal(appliedChapter.resolvedCount, 1)
+  assert.equal(appliedChapter.clearedCount, openAiBefore.length)
+
+  const gChapterAfter = await req('GET', `${bp}/workflows/${execChapter.graphId}`)
+  assert.equal(gChapterAfter.summary.resolution, 'applied')
+  const finalAnns = await req('GET', `${bp}/chapters/${ch.id}/annotations`)
+  const activeRemaining = finalAnns.filter((a: any) => a.status === 'open' || a.status === 'accepted')
+  assert.equal(activeRemaining.length, 0, '整章调整落盘后不应残留旧的未采纳 AI 批注高亮')
+
+  // 9. Discard endpoint marks a revision graph as discarded
+  const execDiscard = await req('POST', `${bp}/chapters/${ch.id}/revise/execute`, {
+    mode: 'chapter',
+    instruction: '再试一版节奏',
+  })
+  await scheduler.waitGraph(execDiscard.graphId)
+  await req('POST', `${bp}/chapters/${ch.id}/revise/discard`, { graphId: execDiscard.graphId })
+  const gDiscarded = await req('GET', `${bp}/workflows/${execDiscard.graphId}`)
+  assert.equal(gDiscarded.summary.resolution, 'discarded')
 })
