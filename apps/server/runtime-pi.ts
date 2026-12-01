@@ -1,0 +1,907 @@
+import http from 'node:http'
+import https from 'node:https'
+import { Readable } from 'node:stream'
+import { Agent, type AgentTool } from '@earendil-works/pi-agent-core'
+import type { CacheRetention, Model } from '@earendil-works/pi-ai'
+import { streamSimple as chat } from '@earendil-works/pi-ai/api/openai-completions'
+import { streamSimple as responses } from '@earendil-works/pi-ai/api/openai-responses'
+import {
+  DEFAULT_THINKING_LEVEL,
+  DEFAULT_TIMEOUT_SEC,
+  type ModelConfig,
+  type Role,
+  type ThinkingLevel,
+} from './settings.js'
+import { instructions } from './role-prompts.js'
+
+function shouldBypassProxy(hostname: string, noProxy: string): boolean {
+  if (!noProxy.trim()) return false
+  const host = hostname.toLowerCase()
+  for (const raw of noProxy.split(',')) {
+    const entry = raw.trim().toLowerCase()
+    if (!entry) continue
+    if (entry === '*') return true
+    const clean = entry.replace(/^\./, '').replace(/:\d+$/, '')
+    if (host === clean || host.endsWith('.' + clean)) return true
+  }
+  return false
+}
+
+function hasActiveProxyForUrl(target: URL): boolean {
+  const noProxy = process.env.NO_PROXY || process.env.no_proxy || ''
+  if (shouldBypassProxy(target.hostname, noProxy)) return false
+  const proxy =
+    (target.protocol === 'https:'
+      ? process.env.HTTPS_PROXY || process.env.https_proxy
+      : process.env.HTTP_PROXY || process.env.http_proxy) ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy
+  return Boolean(proxy && proxy.trim())
+}
+
+function normalizeHeaders(input?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!input) return out
+  if (input instanceof Headers) {
+    input.forEach((value, key) => {
+      out[key] = value
+    })
+  } else if (Array.isArray(input)) {
+    for (const [key, value] of input) out[key] = value
+  } else {
+    for (const [key, value] of Object.entries(input)) {
+      if (value !== undefined) out[key] = String(value)
+    }
+  }
+  return out
+}
+
+async function bodyToBuffer(body: BodyInit | null | undefined): Promise<Buffer | undefined> {
+  if (body === undefined || body === null) return undefined
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8')
+  if (body instanceof Blob) return Buffer.from(await body.arrayBuffer())
+  if (typeof (body as ReadableStream<Uint8Array>).getReader === 'function') {
+    const reader = (body as ReadableStream<Uint8Array>).getReader()
+    const chunks: Uint8Array[] = []
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) chunks.push(value)
+    }
+    return Buffer.concat(chunks)
+  }
+  return Buffer.from(String(body), 'utf8')
+}
+
+/**
+ * Custom fetch backed by node:http / node:https so long reasoning streams do not hit
+ * Node's built-in undici 300s default headersTimeout / bodyTimeout ceiling.
+ */
+export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
+  const idleTimeoutMs = Math.max(30_000, timeoutMs)
+
+  const doRequest = async (
+    url: URL,
+    method: string,
+    headers: Record<string, string>,
+    bodyBuf: Buffer | undefined,
+    signal: AbortSignal | null | undefined,
+    redirectsLeft: number,
+  ): Promise<Response> => {
+    if (hasActiveProxyForUrl(url) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+      return globalThis.fetch(url, {
+        method,
+        headers,
+        body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+        signal: signal ?? undefined,
+      })
+    }
+
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    }
+
+    const reqHeaders = { ...headers }
+    const hasContentLength = Object.keys(reqHeaders).some(
+      (k) => k.toLowerCase() === 'content-length',
+    )
+    if (bodyBuf && !hasContentLength) {
+      reqHeaders['content-length'] = String(bodyBuf.byteLength)
+    }
+
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false
+      let activeRes: http.IncomingMessage | null = null
+      const transport = url.protocol === 'https:' ? https : http
+      const req = transport.request(
+        url,
+        {
+          method,
+          headers: reqHeaders,
+          timeout: idleTimeoutMs,
+        },
+        (res) => {
+          activeRes = res
+          const status = res.statusCode ?? 200
+          const location = res.headers.location
+          if (
+            location &&
+            redirectsLeft > 0 &&
+            (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+          ) {
+            res.resume()
+            cleanup()
+            settled = true
+            const nextUrl = new URL(location, url)
+            const keepMethod = status === 307 || status === 308
+            const nextMethod = keepMethod ? method : status === 303 || method === 'POST' ? 'GET' : method
+            const nextBody = nextMethod === 'GET' || nextMethod === 'HEAD' ? undefined : bodyBuf
+            const nextHeaders = { ...headers }
+            if (nextUrl.origin !== url.origin) {
+              for (const k of Object.keys(nextHeaders)) {
+                if (k.toLowerCase() === 'authorization') delete nextHeaders[k]
+              }
+            }
+            if (!nextBody) {
+              for (const k of Object.keys(nextHeaders)) {
+                if (k.toLowerCase() === 'content-length' || k.toLowerCase() === 'content-type')
+                  delete nextHeaders[k]
+              }
+            }
+            resolve(doRequest(nextUrl, nextMethod, nextHeaders, nextBody, signal, redirectsLeft - 1))
+            return
+          }
+
+          const resHeaders = new Headers()
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, item)
+            } else {
+              resHeaders.set(k, v)
+            }
+          }
+
+          const cleanupOnFinish = () => {
+            if (signal) signal.removeEventListener('abort', onAbort)
+          }
+          res.once('end', cleanupOnFinish)
+          res.once('close', cleanupOnFinish)
+          res.once('error', cleanupOnFinish)
+
+          const noBodyStatus = status === 101 || status === 204 || status === 205 || status === 304
+          const responseBody = noBodyStatus
+            ? null
+            : (Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>)
+
+          settled = true
+          resolve(
+            new Response(responseBody, {
+              status,
+              statusText: res.statusMessage ?? '',
+              headers: resHeaders,
+            }),
+          )
+        },
+      )
+
+      const onAbort = () => {
+        const err = signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+        req.destroy(err instanceof Error ? err : new Error(String(err)))
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy(err instanceof Error ? err : new Error(String(err)))
+        }
+        if (!settled) {
+          settled = true
+          reject(err)
+        }
+      }
+
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      req.on('socket', (sock) => {
+        sock.setKeepAlive(true, 30_000)
+      })
+
+      req.on('timeout', () => {
+        const err = new Error(
+          `Socket idle timeout after ${Math.round(idleTimeoutMs / 1000)}s (UND_ERR_BODY_TIMEOUT)`,
+        )
+        req.destroy(err)
+      })
+
+      req.on('error', (err) => {
+        cleanup()
+        if (!settled) {
+          settled = true
+          reject(err)
+        }
+      })
+
+      if (bodyBuf && bodyBuf.byteLength > 0) {
+        req.end(bodyBuf)
+      } else {
+        req.end()
+      }
+    })
+  }
+
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const isReq = typeof Request !== 'undefined' && input instanceof Request
+    const url = new URL(isReq ? input.url : String(input))
+    const method = (init?.method ?? (isReq ? input.method : 'GET')).toUpperCase()
+    const mergedHeaders = {
+      ...(isReq ? normalizeHeaders(input.headers) : {}),
+      ...normalizeHeaders(init?.headers),
+    }
+    const signal = init?.signal ?? (isReq ? input.signal : undefined)
+    let bodyBuf: Buffer | undefined
+    if (init?.body !== undefined) {
+      bodyBuf = await bodyToBuffer(init.body)
+    } else if (isReq && method !== 'GET' && method !== 'HEAD') {
+      const ab = await input.arrayBuffer()
+      if (ab.byteLength > 0) bodyBuf = Buffer.from(ab)
+    }
+    return doRequest(url, method, mergedHeaders, bodyBuf, signal, 5)
+  }) as typeof fetch
+}
+
+export type { AgentTool }
+
+export interface TokenUsage {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  totalTokens: number
+}
+
+export function emptyUsage(): TokenUsage {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }
+}
+
+export function mergeUsage(a: TokenUsage, b?: Partial<TokenUsage> | null): TokenUsage {
+  if (!b) return a
+  return {
+    input: a.input + (b.input ?? 0),
+    output: a.output + (b.output ?? 0),
+    cacheRead: a.cacheRead + (b.cacheRead ?? 0),
+    cacheWrite: a.cacheWrite + (b.cacheWrite ?? 0),
+    totalTokens: a.totalTokens + (b.totalTokens ?? 0),
+  }
+}
+
+export interface ToolTraceItem {
+  toolName: string
+  args: unknown
+  summary: string
+  isError: boolean
+  durationMs?: number
+}
+
+export interface PiActivityLogItem {
+  at: number
+  kind: 'start' | 'thinking' | 'tool' | 'streaming' | 'repair' | 'retry' | 'done' | 'error'
+  text: string
+}
+
+export interface PiActivityState {
+  startedAt: number
+  finishedAt?: number
+  phase:
+    | 'queued'
+    | 'connecting'
+    | 'thinking'
+    | 'tool'
+    | 'streaming'
+    | 'repairing'
+    | 'done'
+    | 'failed'
+    | 'cancelled'
+  role: string
+  model: string
+  protocol: string
+  timeoutSec: number
+  thinkingLevel?: ThinkingLevel
+  thinkingChars: number
+  outputChars: number
+  thinkingPreview: string
+  events: PiActivityLogItem[]
+}
+
+export interface PiActivityUpdate {
+  phase: PiActivityState['phase']
+  thinkingLevel?: ThinkingLevel
+  thinkingChars?: number
+  outputChars?: number
+  thinkingPreview?: string
+  log?: PiActivityLogItem
+}
+
+export interface RunAgentOptions<T = string> {
+  delta?: (s: string) => void
+  maxTokens?: number
+  timeoutSec?: number
+  thinkingLevel?: ThinkingLevel
+  temperature?: number
+  cacheRetention?: CacheRetention
+  sessionId?: string
+  disableContinuation?: boolean
+  tools?: AgentTool<any>[]
+  maxTurns?: number
+  allowEmptyWithTools?: boolean
+  retryBackoffMs?: number[]
+  onToolEvent?: (evt: {
+    phase: 'start' | 'end'
+    toolName: string
+    args?: unknown
+    summary?: string
+    isError?: boolean
+  }) => void
+  onActivity?: (evt: PiActivityUpdate) => void
+  validate?: (text: string) => T
+}
+
+export const roleTemperatures: Record<Role, number> = {
+  chief: 0.2,
+  planner: 0.6,
+  writer: 0.85,
+  continuity: 0.2,
+  editor: 0.3,
+  archivist: 0.15,
+  organizer: 0.2,
+}
+
+export const roleMaxTokens: Record<Role, number> = {
+  chief: 16384,
+  planner: 32768,
+  writer: 32768,
+  continuity: 32768,
+  editor: 32768,
+  archivist: 12288,
+  organizer: 32768,
+}
+
+export interface PiPromptLayers {
+  appendSystem: string
+  agentsMd: string
+  bookStyle: string
+}
+
+export function resolvePromptLayers(
+  role: Role,
+  config: Pick<ModelConfig, 'prompt'>,
+  style = '',
+  rolePrompt = instructions[role],
+): PiPromptLayers {
+  return {
+    appendSystem: (config.prompt ?? '').trim(),
+    agentsMd: (rolePrompt ?? '').trim(),
+    bookStyle: (style ?? '').trim(),
+  }
+}
+
+export function systemText(
+  role: Role,
+  config: Pick<ModelConfig, 'prompt'>,
+  style = '',
+  rolePrompt = instructions[role],
+) {
+  const { appendSystem, agentsMd, bookStyle } = resolvePromptLayers(role, config, style, rolePrompt)
+  const sections: string[] = []
+  if (appendSystem) {
+    sections.push(`# System Instructions (APPEND_SYSTEM.md)\n\n${appendSystem}`)
+  }
+  const projectParts: string[] = []
+  if (agentsMd) {
+    projectParts.push(`## AGENTS.md (role: ${role})\n\n${agentsMd}`)
+  }
+  if (bookStyle) {
+    projectParts.push(`## style.md (本书文风)\n\n${bookStyle}`)
+  }
+  if (projectParts.length) {
+    sections.push(`# Project Context\n\n${projectParts.join('\n\n')}`)
+  }
+  return sections.join('\n\n')
+}
+
+function summarizeToolResult(result: any): string {
+  const first = result?.content?.find((c: any) => c?.type === 'text')?.text
+  if (!first) return ''
+  return String(first).replace(/\s+/g, ' ').slice(0, 140)
+}
+
+export async function runAgent<T = string>(
+  config: ModelConfig,
+  system: string,
+  input: string,
+  signal: AbortSignal,
+  options: RunAgentOptions<T> = {},
+): Promise<{ text: string; data: T; toolTrace: ToolTraceItem[]; usage: TokenUsage }> {
+  signal.throwIfAborted()
+  let activeMaxTokens = options.maxTokens ?? config.maxTokens ?? 4096
+  const tools = options.tools ?? []
+  const maxTurns = options.maxTurns ?? (tools.length ? 6 : 1)
+  const cacheRetention: CacheRetention = options.cacheRetention ?? 'short'
+  let activeThinking: ThinkingLevel = options.thinkingLevel ?? DEFAULT_THINKING_LEVEL
+  const makeModels = (enableReasoning: boolean) => {
+    const base = {
+      id: config.model,
+      name: config.name,
+      provider: 'xuande',
+      baseUrl: config.url,
+      reasoning: enableReasoning,
+      input: ['text'] as ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: config.maxTokens ? 0 : 128000,
+      maxTokens: activeMaxTokens,
+    }
+    const cm: Model<'openai-completions'> = {
+      ...base,
+      api: 'openai-completions',
+      compat: { supportsDeveloperRole: false, supportsStore: false },
+    }
+    const rm: Model<'openai-responses'> = { ...base, api: 'openai-responses' }
+    return { cm, rm }
+  }
+  let { cm, rm } = makeModels(activeThinking !== 'off')
+
+  let turns = 0
+  let turnText = ''
+  let lastStopReason = ''
+  let hadThinking = false
+  let thinkingChars = 0
+  let outputChars = 0
+  let thinkingBuf = ''
+  let lastEmitAt = 0
+  let loggedThinking = false
+  let loggedStreaming = false
+  const toolTrace: ToolTraceItem[] = []
+  const pendingArgs = new Map<string, unknown>()
+  let repairing = false
+  let usage = emptyUsage()
+  const timeoutSec = Math.max(
+    30,
+    Math.min(3600, Math.round(options.timeoutSec ?? config.timeoutSec ?? DEFAULT_TIMEOUT_SEC)),
+  )
+  const timeoutMs = timeoutSec * 1000
+  const longTimeoutFetch = createLongTimeoutFetch(timeoutMs)
+
+  const emitProgress = (phase: PiActivityState['phase'], force = false, log?: PiActivityLogItem) => {
+    const now = Date.now()
+    if (!force && !log && now - lastEmitAt < 350) return
+    lastEmitAt = now
+    options.onActivity?.({
+      phase,
+      thinkingLevel: activeThinking,
+      thinkingChars,
+      outputChars,
+      thinkingPreview: thinkingBuf.slice(-260),
+      log,
+    })
+  }
+
+  const agent = new Agent({
+    initialState: {
+      systemPrompt: system,
+      model: config.protocol === 'chat' ? cm : rm,
+      tools,
+      messages: [],
+    },
+    sessionId: options.sessionId,
+    streamFn: (_model, context, reqOptions) => {
+      const request = {
+        ...reqOptions,
+        apiKey: config.key || 'local',
+        cacheRetention,
+        sessionId: options.sessionId,
+        ...(options.disableContinuation ? { disableContinuation: true } : {}),
+        maxRetries: 0,
+        maxTokens: activeMaxTokens,
+        timeoutMs,
+        fetch: longTimeoutFetch,
+        ...(activeThinking !== 'off' ? { reasoning: activeThinking } : {}),
+        ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+      }
+      return config.protocol === 'chat'
+        ? chat(cm, context, request)
+        : responses(rm, context, request)
+    },
+    finishTurn: (turn) => {
+      turns++
+      if (!repairing && turn.toolResults.length > 0 && turns < maxTurns) return undefined
+      return { action: 'end' }
+    },
+  })
+
+  agent.subscribe((event) => {
+    if (event.type === 'turn_start') {
+      turnText = ''
+      lastStopReason = ''
+      hadThinking = false
+      loggedThinking = false
+      loggedStreaming = false
+      emitProgress('connecting', true)
+    } else if (
+      event.type === 'message_update' &&
+      event.assistantMessageEvent.type === 'text_delta'
+    ) {
+      const delta = event.assistantMessageEvent.delta
+      turnText += delta
+      outputChars += delta.length
+      if (!repairing) options.delta?.(delta)
+      if (!loggedStreaming) {
+        loggedStreaming = true
+        emitProgress('streaming', true, {
+          at: Date.now(),
+          kind: 'streaming',
+          text: repairing ? '开始输出自修复后的结构化结果' : '开始流式输出内容',
+        })
+      } else {
+        emitProgress('streaming')
+      }
+    } else if (
+      event.type === 'message_update' &&
+      event.assistantMessageEvent.type === 'thinking_delta'
+    ) {
+      hadThinking = true
+      const td = event.assistantMessageEvent.delta ?? ''
+      thinkingChars += td.length
+      thinkingBuf = (thinkingBuf + td).slice(-400)
+      if (!loggedThinking) {
+        loggedThinking = true
+        emitProgress('thinking', true, {
+          at: Date.now(),
+          kind: 'thinking',
+          text: '模型进入深度思考推理阶段',
+        })
+      } else {
+        emitProgress('thinking')
+      }
+    } else if (event.type === 'message_end') {
+      const msg = event.message as any
+      if (msg?.role === 'assistant') {
+        if (msg.stopReason) lastStopReason = String(msg.stopReason)
+        if (Array.isArray(msg.content)) {
+          if (msg.content.some((c: any) => c?.type === 'thinking')) hadThinking = true
+          if (!turnText.trim()) {
+            const fallbackText = msg.content
+              .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+              .map((c: any) => c.text)
+              .join('')
+            if (fallbackText.trim()) {
+              turnText = fallbackText
+              outputChars += fallbackText.length
+              if (!repairing) options.delta?.(fallbackText)
+              emitProgress('streaming', true)
+            }
+          }
+        }
+      }
+      if (msg?.role === 'assistant' && msg?.usage) {
+        usage = mergeUsage(usage, {
+          input: Number(msg.usage.input || 0),
+          output: Number(msg.usage.output || 0),
+          cacheRead: Number(msg.usage.cacheRead || 0),
+          cacheWrite: Number(msg.usage.cacheWrite || 0),
+          totalTokens:
+            Number(msg.usage.totalTokens || 0) ||
+            Number(msg.usage.input || 0) +
+              Number(msg.usage.output || 0) +
+              Number(msg.usage.cacheRead || 0) +
+              Number(msg.usage.cacheWrite || 0),
+        })
+      }
+    } else if (event.type === 'tool_execution_start') {
+      pendingArgs.set(event.toolCallId, event.args)
+      options.onToolEvent?.({
+        phase: 'start',
+        toolName: event.toolName,
+        args: event.args,
+      })
+      emitProgress('tool', true)
+    } else if (event.type === 'tool_execution_end') {
+      const args = pendingArgs.get(event.toolCallId)
+      pendingArgs.delete(event.toolCallId)
+      const summary = summarizeToolResult(event.result)
+      toolTrace.push({
+        toolName: event.toolName,
+        args,
+        summary,
+        isError: event.isError,
+        durationMs: event.durationMs,
+      })
+      options.onToolEvent?.({
+        phase: 'end',
+        toolName: event.toolName,
+        args,
+        summary,
+        isError: event.isError,
+      })
+      emitProgress('connecting', true)
+    }
+  })
+
+  const internalTimeout = AbortSignal.timeout(timeoutSec * 1000)
+  const bounded = AbortSignal.any([signal, internalTimeout])
+  const stop = () => agent.abort()
+  bounded.addEventListener('abort', stop, { once: true })
+
+  const isTransientNetErr = (msg: string) =>
+    /UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|Body Timeout Error|Headers Timeout Error|Connect Timeout Error|Socket idle timeout|Premature close|stream ended without a stop reason|Connection error|AggregateError|other side closed|terminated|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket hang up/i.test(
+      msg,
+    )
+  const isUnsupportedReasoningErr = (msg: string) =>
+    /reasoning|thinking|unsupported.*param|unknown.*param|invalid.*effort|unsupported.*value.*(minimal|low|medium|high|none)|not supported.*(minimal|low|medium|high)|supported values.*(low|medium|high)/i.test(
+      msg,
+    )
+  const isMaxTokensLimitErr = (msg: string) =>
+    /max_tokens|max_output_tokens|max_completion_tokens/i.test(msg) &&
+    /exceed|limit|too large|maximum|invalid|must be|range|less than|<=|at most/i.test(msg)
+
+  const syncAgentModel = () => {
+    ;({ cm, rm } = makeModels(activeThinking !== 'off'))
+    agent.state.model = config.protocol === 'chat' ? cm : rm
+  }
+
+  const nextLowerThinking = (level: ThinkingLevel): ThinkingLevel => {
+    if (level === 'high' || level === 'medium') return 'low'
+    return 'off'
+  }
+  const nextLowerMaxTokens = (cur: number): number => {
+    if (cur > 65536) return 65536
+    if (cur > 32768) return 32768
+    if (cur > 16384) return 16384
+    return 8192
+  }
+
+  const formatToolEvidenceNote = () => {
+    if (!toolTrace.length) return ''
+    const lines = toolTrace
+      .filter((t) => !t.isError && t.summary)
+      .slice(-12)
+      .map((t) => `- ${t.toolName}: ${t.summary}`)
+    if (!lines.length) return ''
+    return `\n\n【前序只读查证摘要（已核实，无需重复调用工具）】\n${lines.join('\n').slice(0, 3000)}`
+  }
+
+  const checkError = () => {
+    if (signal.aborted) signal.throwIfAborted()
+    if (internalTimeout.aborted) {
+      throw new Error(
+        `模型响应超时（已超过 ${timeoutSec} 秒，timeout），可在「模型设置」中调高该模型的单次超时上限`,
+      )
+    }
+    if (agent.state.errorMessage)
+      throw new Error(
+        config.key
+          ? agent.state.errorMessage.replaceAll(config.key, '***')
+          : agent.state.errorMessage,
+      )
+  }
+
+  const retryBackoff = options.retryBackoffMs ?? [1500, 3000, 5000]
+
+  const runPromptWithRetry = async (
+    initialPrompt: string,
+    retryOpts: { resetFallbackPrompt?: string; allowRetryWithTools?: boolean } = {},
+  ) => {
+    let currentPrompt = initialPrompt
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await agent.prompt(currentPrompt)
+      const canRetry =
+        attempt < 3 &&
+        !bounded.aborted &&
+        Boolean(agent.state.errorMessage) &&
+        !turnText.trim() &&
+        (retryOpts.allowRetryWithTools || toolTrace.length === 0)
+      if (!canRetry) break
+
+      const errMsg = agent.state.errorMessage!
+      if (activeThinking !== 'off' && isUnsupportedReasoningErr(errMsg)) {
+        const prevThinking = activeThinking
+        activeThinking = prevThinking === 'minimal' ? 'low' : 'off'
+        syncAgentModel()
+        emitProgress('repairing', true, {
+          at: Date.now(),
+          kind: 'retry',
+          text:
+            activeThinking === 'low'
+              ? '当前模型不支持 minimal 思考强度，自动切换为 low 强度重试'
+              : `当前网关或模型不支持 ${prevThinking} 思考参数，自动降级为默认模式重试`,
+        })
+        agent.reset()
+        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        continue
+      }
+      if (activeMaxTokens > 8192 && isMaxTokensLimitErr(errMsg)) {
+        activeMaxTokens = nextLowerMaxTokens(activeMaxTokens)
+        syncAgentModel()
+        emitProgress('repairing', true, {
+          at: Date.now(),
+          kind: 'retry',
+          text: `上游网关限制输出上限，自动将 maxTokens 降至 ${activeMaxTokens} 后重试`,
+        })
+        agent.reset()
+        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        continue
+      }
+      if (isTransientNetErr(errMsg)) {
+        const backoffMs = retryBackoff[attempt] ?? retryBackoff.at(-1) ?? 3000
+        emitProgress('repairing', true, {
+          at: Date.now(),
+          kind: 'retry',
+          text: `检测到网络连接异常（${errMsg.slice(0, 80)}），${Math.max(1, Math.round(backoffMs / 1000))} 秒后进行第 ${attempt + 1}/3 次自动重试`,
+        })
+        agent.reset()
+        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        await new Promise((r) => setTimeout(r, backoffMs))
+        continue
+      }
+      break
+    }
+    checkError()
+  }
+
+  try {
+    emitProgress('connecting', true, {
+      at: Date.now(),
+      kind: 'start',
+      text: `发起 Pi 会话 · ${config.model}（思考强度 ${activeThinking} · 上限 ${activeMaxTokens} tok · 超时 ${timeoutSec}s）`,
+    })
+    await runPromptWithRetry(input)
+
+    // Reasoning consumed the entire output budget before emitting text.
+    // Reset the session to discard the truncated huge reasoning block, step down thinking
+    // (high/medium -> low -> off), and re-run with full transient-network retry protection.
+    for (
+      let downgradePass = 0;
+      downgradePass < 2 && !turnText.trim() && lastStopReason === 'length' && hadThinking;
+      downgradePass++
+    ) {
+      const prevThinking = activeThinking
+      if (prevThinking === 'off' && downgradePass > 0) break
+      const nextThinking =
+        downgradePass === 0 ? nextLowerThinking(activeThinking) : 'off'
+      activeThinking = nextThinking
+      syncAgentModel()
+      emitProgress('repairing', true, {
+        at: Date.now(),
+        kind: 'repair',
+        text:
+          prevThinking === activeThinking
+            ? '思考耗尽输出预算，已重置上下文并精简思考指令后重试'
+            : `思考耗尽输出预算，已重置上下文并降级思考强度（${prevThinking} → ${activeThinking}）后重试`,
+      })
+      agent.reset()
+      agent.state.tools = []
+      const retryPrompt =
+        input +
+        formatToolEvidenceNote() +
+        '\n\n【重要重试指令】你上一轮内部思考过程耗尽了输出上限，未能输出正文结果。请大幅精简内部思考（严禁逐段复述原文），直接输出最终要求的正文或合法紧凑 JSON。'
+      await runPromptWithRetry(retryPrompt, {
+        resetFallbackPrompt: retryPrompt,
+        allowRetryWithTools: true,
+      })
+    }
+
+    if (!turnText.trim() && !(options.allowEmptyWithTools && toolTrace.length > 0)) {
+      if (lastStopReason === 'length') {
+        throw new Error(
+          hadThinking
+            ? `模型思考消耗完输出上限（maxTokens=${activeMaxTokens}），未能输出有效文本`
+            : `模型达到输出上限（maxTokens=${activeMaxTokens}），未返回有效文本`,
+        )
+      }
+      throw new Error(
+        '模型未返回有效文本，请检查协议和模型 ID' +
+          (lastStopReason && lastStopReason !== 'stop' ? `（${lastStopReason}）` : ''),
+      )
+    }
+
+    if (!options.validate) {
+      return { text: turnText, data: turnText as unknown as T, toolTrace, usage }
+    }
+
+    try {
+      const data = options.validate(turnText)
+      return { text: turnText, data, toolTrace, usage }
+    } catch (firstErr) {
+      repairing = true
+      agent.state.tools = []
+      let lastErr: unknown = firstErr
+
+      for (let repairPass = 1; repairPass <= 2; repairPass++) {
+        const reason = lastErr instanceof Error ? lastErr.message : String(lastErr)
+        const wasTruncated = lastStopReason === 'length' || /未闭合|截断/.test(reason)
+        const prevLen = turnText.length
+        const cleanRetryPrompt =
+          input +
+          formatToolEvidenceNote() +
+          `\n\n【重要重试指令】你上一轮输出未通过结构化校验（${reason}）。` +
+          (wasTruncated
+            ? '上一轮因输出超长被截断而未能闭合，请务必大幅精简冗长复述（若任务支持 noteSources 或 sourceFile 引用原文件名，请仅填写文件名而不要抄录大段原文；每章小纲精炼为 1~3 句）。'
+            : '') +
+          '请严格仅输出一个完整闭合的合法纯 JSON，禁止使用 ```json 代码块，禁止附带任何解释文字，确保字符串内换行已转义为 \\n 且无尾逗号。'
+
+        if (wasTruncated || repairPass === 2) {
+          activeThinking = 'off'
+          syncAgentModel()
+          agent.reset()
+          emitProgress('repairing', true, {
+            at: Date.now(),
+            kind: 'repair',
+            text: wasTruncated
+              ? `输出已达长度上限被截断（${prevLen} 字 / stop=${lastStopReason || 'unknown'}），已关闭思考并精简重试（第 ${repairPass}/2 次）`
+              : `首次自修复仍未通过，已切换纯净模式重新生成合法 JSON（第 ${repairPass}/2 次）`,
+          })
+          await runPromptWithRetry(cleanRetryPrompt, {
+            resetFallbackPrompt: cleanRetryPrompt,
+            allowRetryWithTools: true,
+          })
+        } else {
+          if (activeThinking === 'high' || activeThinking === 'medium') {
+            activeThinking = 'low'
+            syncAgentModel()
+          }
+          emitProgress('repairing', true, {
+            at: Date.now(),
+            kind: 'repair',
+            text: `结构化校验未通过（${prevLen} 字 · stop=${lastStopReason || 'stop'}），Pi 正在同会话内自修复（${reason.slice(0, 60)}）`,
+          })
+          const inSessionPrompt = `你的上一条回复未通过结构化校验（${reason}）。请严格仅输出符合任务要求的完整合法纯 JSON，不要包裹 \`\`\`json 代码块，不要附带任何解释或多余文字，并确保字符串内的换行已转义为 \\n 且无尾逗号。`
+          await runPromptWithRetry(inSessionPrompt, {
+            resetFallbackPrompt: cleanRetryPrompt,
+            allowRetryWithTools: true,
+          })
+        }
+        try {
+          const data = options.validate(turnText)
+          return { text: turnText, data, toolTrace, usage }
+        } catch (nextErr) {
+          lastErr = nextErr
+        }
+      }
+
+      const finalReason = lastErr instanceof Error ? lastErr.message : String(lastErr)
+      if (lastStopReason === 'length') {
+        throw new Error(
+          `模型输出达到单次长度上限（maxTokens=${activeMaxTokens}，已输出 ${turnText.length} 字）被截断导致 JSON 未闭合。建议在「模型设置」中调高最大输出 tokens、在「Agent 设置」中降低思考强度，或将超大文件拆分为多份后提交。`,
+        )
+      }
+      const snippet = turnText.trim().replace(/\s+/g, ' ').slice(0, 120)
+      throw new Error(
+        `${finalReason}` +
+          (lastStopReason && lastStopReason !== 'stop' ? `（stopReason=${lastStopReason}）` : '') +
+          (snippet ? `；返回开头片段：「${snippet}…」` : ''),
+      )
+    }
+  } finally {
+    bounded.removeEventListener('abort', stop)
+  }
+}
+
+export async function generate(
+  config: ModelConfig,
+  system: string,
+  input: string,
+  signal: AbortSignal,
+  delta: (s: string) => void = () => {},
+  maxTokens = 8192,
+) {
+  const { text } = await runAgent(config, system, input, signal, {
+    delta,
+    maxTokens,
+    thinkingLevel: 'off',
+  })
+  return text
+}

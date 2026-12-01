@@ -1,0 +1,1848 @@
+import { z } from 'zod'
+import {
+  applyLocalReplacements,
+  listReconciledAnnotations,
+  mergeAnnotationSpans,
+  mountReviewAnnotations,
+  type ReviewReportLike,
+} from './annotations.js'
+import { autoMergeChapterAssets, type AutoMergeReport } from './asset-merger.js'
+import type { BlueprintService } from './blueprint.js'
+import {
+  buildArchiveSources,
+  buildContinuityAssets,
+  buildPlannerPayload,
+  buildRevisionPayload,
+  compactFacts,
+  findVerbatimEvidence,
+  material,
+  resolveArchiveSegments,
+  resolveChapterWordBudget,
+  splitReviewChunks,
+  stripEmpty,
+  verifyFacts,
+} from './context.js'
+import { buildChiefTools, buildResearchTools, describeToolCall } from './pi-tools.js'
+import { promptVersion, storyboardCheckSystemPrompt } from './role-prompts.js'
+import {
+  emptyUsage,
+  mergeUsage,
+  roleMaxTokens,
+  roleTemperatures,
+  runAgent,
+  systemText,
+  type AgentTool,
+  type TokenUsage,
+} from './runtime-pi.js'
+import {
+  collectBookSecrets,
+  sanitizeRevisionDirective,
+  sanitizeSceneForWriter,
+  sanitizeWriterPayload,
+} from './sanitizer.js'
+import type { NodeContext, WorkflowGraphSpec, WorkflowNodeSpec, WorkflowScheduler } from './scheduler.js'
+import { capThinkingLevel, DEFAULT_TIMEOUT_SEC, type Role, type Settings, type ThinkingLevel } from './settings.js'
+import { wordCount, type Book } from './storage.js'
+import {
+  factFormat,
+  factSchema,
+  proposalItemSchema,
+  scenesSchema,
+  type AnnotationRecord,
+  type ChapterStoryboard,
+  type ChiefMessageRecord,
+  type RecordFact,
+  type Scene,
+  type StoryboardBeat,
+} from './story.js'
+import { fail, hash, id, jsonResult, label, transaction, uid } from './util.js'
+
+export const MAX_AUTO_REPAIR_ROUNDS = 1
+
+const editActions = [
+  '压缩已经交代的内容',
+  '修正与本场状态矛盾的动作',
+  '限制到本场人物视角',
+  '去掉预告或多余解释',
+  '调整句式与叙事节奏',
+] as const
+
+const reviewReportSchema = z
+  .array(
+    z.object({
+      quote: label,
+      issue: label,
+      severity: z.enum(['critical', 'major', 'minor']).optional().default('minor'),
+      type: label.optional().default(''),
+      evidence: z.string().trim().max(1000).optional().default(''),
+      suggestion: label,
+      edit: z.enum(editActions).optional().default('调整句式与叙事节奏'),
+    }),
+  )
+  .max(80)
+
+export interface StoryboardCheckItem {
+  beatId: string
+  title: string
+  priority: 'must_hit' | 'optional'
+  status: 'hit' | 'partial' | 'missed'
+  quote: string
+  issue: string
+  suggestion: string
+}
+
+const storyboardCheckSchema = z
+  .array(
+    z.object({
+      beatId: z.string().max(64),
+      title: z.string().max(240).optional().default(''),
+      priority: z.enum(['must_hit', 'optional']).optional().default('must_hit'),
+      status: z.enum(['hit', 'partial', 'missed']).default('hit'),
+      quote: z.string().max(400).optional().default(''),
+      issue: z.string().max(600).optional().default(''),
+      suggestion: z.string().max(600).optional().default(''),
+    }),
+  )
+  .max(60)
+
+const factListSchema = z.array(factSchema).max(500)
+const safeProposalList = z
+  .array(z.unknown())
+  .max(40)
+  .transform((items) =>
+    items.flatMap((item) => {
+      const parsed = proposalItemSchema.safeParse(item)
+      return parsed.success ? [parsed.data] : []
+    }),
+  )
+const archiveAnswerSchema = z.union([
+  factListSchema.transform((facts) => ({
+    facts,
+    uses: [] as { source: string; quote: string }[],
+    proposals: [] as z.infer<typeof proposalItemSchema>[],
+  })),
+  z.object({
+    facts: factListSchema,
+    uses: z.array(z.object({ source: label, quote: label })).max(500).default([]),
+    proposals: safeProposalList.optional().default([]),
+  }),
+])
+
+const repairPlanSchema = z.object({
+  directives: z.array(z.string().min(1).max(600)).min(1).max(30),
+  preserveBeats: z.array(z.string().max(240)).max(30).optional().default([]),
+})
+
+export interface RevisionPlanResult {
+  recommendedMode: 'local' | 'chapter'
+  reason: string
+  totalAnnotations: number
+  localBlockCount: number
+  unanchoredCount: number
+  blocks: Array<{
+    blockId: string
+    startOffset: number
+    endOffset: number
+    preview: string
+    annotationCount: number
+    hasAuthorPriority: boolean
+    annotationIds: string[]
+  }>
+  crossSceneImpact: boolean
+}
+
+export class Orchestrator {
+  constructor(
+    readonly settings: Settings,
+    readonly scheduler: WorkflowScheduler,
+    readonly blueprint: BlueprintService,
+  ) {}
+
+  private async invokeRole<T = string>(
+    book: Book,
+    cid: string | undefined,
+    role: Role,
+    payload: unknown,
+    signal: AbortSignal,
+    opts: {
+      ctx?: NodeContext
+      systemOverride?: string
+      tools?: AgentTool<any>[]
+      validate?: (text: string) => T
+      maxTurns?: number
+      maxTokens?: number
+      maxThinkingLevel?: ThinkingLevel
+      allowEmptyWithTools?: boolean
+      delta?: (chunk: string) => void
+      onToolDesc?: (desc: string) => void
+    } = {},
+  ): Promise<{ text: string; data: T; usage: TokenUsage }> {
+    signal.throwIfAborted()
+    const cfg = this.settings.profile(role)
+    const notes = book.notes()
+    const isEphemeralWriter = role === 'writer'
+    const sys =
+      opts.systemOverride ??
+      systemText(
+        role,
+        cfg,
+        role === 'writer' || role === 'editor' ? notes.style : '',
+        this.settings.rolePrompt(role),
+      )
+
+    // Hard-isolation sanitizer firewall on EVERY writer invocation
+    const effectivePayload =
+      isEphemeralWriter && payload && typeof payload === 'object'
+        ? sanitizeWriterPayload(
+            payload as Record<string, unknown>,
+            collectBookSecrets(book, cid),
+          ).value
+        : payload
+    const msg = JSON.stringify(effectivePayload)
+
+    const rawThinking = this.settings.roleThinking(role)
+    const thinkingLevel = opts.maxThinkingLevel
+      ? capThinkingLevel(rawThinking, opts.maxThinkingLevel)
+      : rawThinking
+    const sessionId = isEphemeralWriter ? undefined : `xuande:${book.bookId}:${role}:${cfg.id}`
+
+    const run = () =>
+      runAgent<T>(cfg, sys, msg, signal, {
+        delta: opts.delta,
+        temperature: roleTemperatures[role],
+        maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
+        timeoutSec: cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
+        thinkingLevel,
+        cacheRetention: isEphemeralWriter ? 'none' : 'short',
+        sessionId,
+        disableContinuation: isEphemeralWriter,
+        tools: isEphemeralWriter ? [] : opts.tools,
+        maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
+        allowEmptyWithTools: opts.allowEmptyWithTools,
+        validate: opts.validate,
+        onToolEvent: (evt) => {
+          if (evt.phase === 'start') {
+            const desc = describeToolCall(evt.toolName, evt.args)
+            opts.ctx?.setActivity(desc)
+            opts.onToolDesc?.(desc)
+          }
+        },
+      })
+
+    const res = opts.ctx
+      ? await opts.ctx.withGatewaySlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run)
+      : await this.scheduler.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run, signal)
+
+    // Record call audit in `calls` table linked to graphId if available
+    if (opts.ctx) {
+      try {
+        const profileMeta = {
+          id: cfg.id,
+          model: cfg.model,
+          name: cfg.name,
+          protocol: cfg.protocol,
+          version: promptVersion,
+          usage: res.usage,
+        }
+        const inserted = book.db
+          .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
+          .run(opts.ctx.graphId, role, JSON.stringify(profileMeta), sys, msg, JSON.stringify(res.toolTrace))
+        opts.ctx.recordCallId(Number(inserted.lastInsertRowid))
+      } catch {
+        // best-effort call logging
+      }
+    }
+
+    return { text: res.text, data: res.data, usage: res.usage }
+  }
+
+  private async runReviewPass(
+    book: Book,
+    cid: string,
+    role: 'continuity' | 'editor',
+    text: string,
+    scenes: Scene[],
+    signal: AbortSignal,
+    ctx?: NodeContext,
+  ): Promise<z.infer<typeof reviewReportSchema>> {
+    const chunks = splitReviewChunks(text)
+    const isChunked = chunks.length > 1
+    const allFacts = book.facts(cid)
+    const continuityFacts = compactFacts(
+      allFacts.filter((f) => f.status === 'accepted'),
+      60,
+    )
+    const editorFacts = compactFacts(
+      allFacts.filter((f) => f.status === 'accepted' && f.kind === 'disclosure'),
+      60,
+    )
+    const activeDecisions = book.activeDecisionsForChapter(cid).map((d) => ({
+      scope: d.scope,
+      category: d.category,
+      content: d.content,
+    }))
+    const priorDependencies = book.deps(cid)
+    const chapterWordBudget = resolveChapterWordBudget(book, cid)
+    const actualWords = wordCount(text)
+    const notes = book.notes()
+
+    const runChunk = async (chunk: (typeof chunks)[number]) => {
+      const payload: Record<string, unknown> = {
+        reviewRole: role,
+        task: isChunked
+          ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 输出 JSON 数组，每项含 quote、severity(critical|major|minor)、type、issue、evidence、suggestion、edit(allowedEdits)。没有问题输出 []。`
+          : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type、issue、evidence、suggestion、edit（allowedEdits 中的一项）。聚焦真正影响逻辑成立或阅读体验的明确问题，没有问题输出 []。',
+        allowedEdits: editActions,
+        text: chunk.text,
+        scenes,
+        facts: role === 'continuity' ? continuityFacts : editorFacts,
+        priorDependencies,
+        ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
+      }
+      if (isChunked) {
+        payload.chunk = { index: chunk.index + 1, total: chunk.total }
+        if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
+      }
+      if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
+        payload.chapterWordBudget = chapterWordBudget
+        payload.actualWords = actualWords
+      }
+      if (role === 'continuity') {
+        const { characterCards, lore } = buildContinuityAssets(book, cid, chunk.text, scenes)
+        payload.characterCards = characterCards
+        if (lore.length) payload.lore = lore
+        if (notes.world.trim()) payload.world = notes.world.slice(0, 6000)
+      }
+      const { data } = await this.invokeRole(book, cid, role, payload, signal, {
+        ctx,
+        tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+        maxTokens: isChunked ? 16384 : undefined,
+        validate: (t) => reviewReportSchema.parse(jsonResult(t)),
+      })
+      const aligned: z.infer<typeof reviewReportSchema> = []
+      for (const item of data) {
+        const hit =
+          findVerbatimEvidence(chunk.text, item.quote) ?? findVerbatimEvidence(text, item.quote)
+        if (!hit) continue
+        aligned.push(hit === item.quote ? item : { ...item, quote: hit })
+      }
+      return aligned
+    }
+
+    const slices = await Promise.all(chunks.map((c) => runChunk(c)))
+    const seen = new Set<string>()
+    const merged: z.infer<typeof reviewReportSchema> = []
+    for (const list of slices) {
+      for (const item of list) {
+        const key = `${item.quote}\0${item.issue.trim()}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        merged.push(item)
+      }
+    }
+    const rank: Record<string, number> = { critical: 0, major: 1, minor: 2 }
+    merged.sort((a, b) => (rank[a.severity] ?? 2) - (rank[b.severity] ?? 2))
+    return merged.slice(0, 80)
+  }
+
+  private async runStoryboardCheck(
+    book: Book,
+    cid: string,
+    text: string,
+    storyboard: ChapterStoryboard,
+    signal: AbortSignal,
+    ctx?: NodeContext,
+  ): Promise<StoryboardCheckItem[]> {
+    if (!storyboard.storyboards.length) return []
+    const { data } = await this.invokeRole(
+      book,
+      cid,
+      'chief',
+      {
+        task: '逐条核对作者的细节分镜是否已真实落入本章初稿正文中，输出严格 JSON 数组。',
+        chapterIntent: storyboard.chapterIntent,
+        storyboards: storyboard.storyboards.map((b) => ({
+          beatId: b.id,
+          title: b.title,
+          detail: b.detail,
+          priority: b.priority,
+          povHint: b.povHint || undefined,
+        })),
+        draft: text,
+      },
+      signal,
+      {
+        ctx,
+        systemOverride: storyboardCheckSystemPrompt,
+        maxThinkingLevel: 'low',
+        maxTokens: 4096,
+        validate: (t) => storyboardCheckSchema.parse(jsonResult(t)),
+      },
+    )
+    const byId = new Map(storyboard.storyboards.map((b) => [b.id, b]))
+    return data.map((item) => {
+      const orig = byId.get(item.beatId)
+      const matchedQuote = item.quote ? (findVerbatimEvidence(text, item.quote) ?? '') : ''
+      return {
+        beatId: item.beatId,
+        title: item.title || orig?.title || item.beatId,
+        priority: orig?.priority ?? item.priority,
+        status: item.status,
+        quote: matchedQuote,
+        issue: item.issue,
+        suggestion: item.suggestion,
+      }
+    })
+  }
+
+  /**
+   * Stage 3: Author-triggered Single-Chapter Draft Generation (Mode B Full Closed Loop).
+   * DAG:
+   *   wait_archive
+   *     -> (intel_canon || intel_assets)
+   *     -> plan_scenes (Planner compiles sanitized SceneSpec[] from outline + storyboard + decisions)
+   *     -> draft_scenes (Ephemeral Writer group: sequential for causal scenes, parallel for independent tracks)
+   *     -> (review_continuity || review_editor || review_storyboard)
+   *     -> adjudicate_repair (Chief gate: triggers at most 1 round of auto-repair on hard defects)
+   *     -> auto_repair (Writer: skipped if clean)
+   *     -> (review_final_continuity || review_final_editor || review_final_storyboard) [Mode B: skipped if no repair]
+   *     -> deliver_draft (saves working draft / candidate + mounts 100%-anchored AI annotations)
+   */
+  startDraftPipeline(
+    book: Book,
+    cid: string,
+    opts: { instruction?: string; reuseExistingScenes?: boolean; applyToDraft?: boolean } = {},
+  ): { graphId: string; done: Promise<void> } {
+    book.sync()
+    const ch = book.chapter(cid)
+    const storyboard = book.storyboard(cid)
+    const outline = book.chapterOutline(cid)
+    const existingScenes: Scene[] = JSON.parse(ch.scenes)
+    const secrets = collectBookSecrets(book, cid)
+    const applyToDraft = opts.applyToDraft ?? true
+
+    let compiledScenes: Scene[] = existingScenes
+    let currentDraft = ''
+    let usedSources: { source: string; excerpt: string }[] = []
+    let writerMaterialsPreview: Record<string, unknown>[] = []
+    let repairTriggered = false
+    let repairRounds = 0
+    let repairSummary = ''
+
+    let initialContinuity: z.infer<typeof reviewReportSchema> = []
+    let initialEditor: z.infer<typeof reviewReportSchema> = []
+    let initialStoryboard: StoryboardCheckItem[] = []
+
+    let finalContinuity: z.infer<typeof reviewReportSchema> = []
+    let finalEditor: z.infer<typeof reviewReportSchema> = []
+    let finalStoryboard: StoryboardCheckItem[] = []
+
+    const nodes: WorkflowNodeSpec[] = [
+      {
+        nodeKey: 'wait_archive',
+        role: 'chief',
+        label: '检查并等待前章正史归档',
+        run: async (ctx) => {
+          const waited = await this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
+            ctx.setActivity(`等待前章正史归档完成（${titles.join('、')}）…`)
+          })
+          return { waited }
+        },
+      },
+      {
+        nodeKey: 'intel_canon',
+        role: 'chief',
+        label: '考据 · 查证前文正史、未回收伏笔与生效决议',
+        dependsOn: ['wait_archive'],
+        run: async () => {
+          const allFacts = book.facts(cid)
+          const accepted = allFacts.filter((f) => f.status === 'accepted')
+          const openThreads = accepted.filter(
+            (f) => f.action !== 'end' && (f.kind === 'disclosure' || f.kind === 'open_action'),
+          )
+          const decisions = book.activeDecisionsForChapter(cid)
+          return {
+            factCount: accepted.length,
+            openThreadCount: openThreads.length,
+            decisionCount: decisions.length,
+            decisions: decisions.map((d) => ({
+              id: d.id,
+              scope: d.scope,
+              category: d.category,
+              content: d.content,
+            })),
+          }
+        },
+      },
+      {
+        nodeKey: 'intel_assets',
+        role: 'chief',
+        label: '状态 · 盘点出场人物动态与关联词条',
+        dependsOn: ['wait_archive'],
+        run: async () => {
+          const focus = [
+            outline,
+            storyboard.chapterIntent,
+            ...storyboard.storyboards.map((b) => `${b.title} ${b.detail} ${b.povHint ?? ''}`),
+          ].join(' ')
+          const matchedChars = book
+            .characters()
+            .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && focus.includes(n.trim())))
+          const matchedLore = book
+            .lore()
+            .filter((l) => [l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && focus.includes(k.trim())))
+          const earlier = book.earlier(cid)
+          const prevExcerpt = earlier.at(-1) ? book.revision(earlier.at(-1)!.revision).slice(-1200) : ''
+          return {
+            matchedCharacters: matchedChars.map((c) => c.name),
+            matchedLore: matchedLore.map((l) => l.title),
+            hasPrevExcerpt: Boolean(prevExcerpt),
+            prevExcerpt,
+          }
+        },
+      },
+      {
+        nodeKey: 'plan_scenes',
+        role: 'planner',
+        label: '策划 · 编译防剧透执行分场单（SceneSpec）',
+        dependsOn: ['intel_canon', 'intel_assets'],
+        run: async (ctx) => {
+          if (opts.reuseExistingScenes && existingScenes.length > 0) {
+            compiledScenes = existingScenes.map((s) => sanitizeSceneForWriter(s, secrets).value)
+            return { reused: true, sceneCount: compiledScenes.length, scenes: compiledScenes }
+          }
+          ctx.setActivity('策划正在结合本章小纲、分镜卡片与生效决议编译脱敏分场单…')
+          const intelCanon = ctx.results.get('intel_canon') ?? {}
+          const intelAssets = ctx.results.get('intel_assets') ?? {}
+          const intentParts = [
+            opts.instruction?.trim() ? `作者补充指示：${opts.instruction.trim()}` : '',
+            storyboard.chapterIntent.trim() ? `本章核心想法与禁区：${storyboard.chapterIntent.trim()}` : '',
+            storyboard.storyboards.length
+              ? '作者细节分镜卡片：\n' +
+                storyboard.storyboards
+                  .map(
+                    (b, idx) =>
+                      `${idx + 1}. [id=${b.id}][${b.priority === 'must_hit' ? '必达' : '可选'}] ${b.title}：${b.detail}${b.povHint ? `（视角提示：${b.povHint}）` : ''}${b.secretNote ? `（仅策划可见幕后说明，严禁写入分场字段：${b.secretNote}）` : ''}`,
+                  )
+                  .join('\n')
+              : '',
+          ].filter(Boolean)
+
+          const payload: Record<string, unknown> = buildPlannerPayload(book, cid, {
+            task:
+              '按顺序返回 JSON 数组，每场 {id:可选UUID,pov:人物名,time:故事时间,goal:本场目标,characters:[人物],topics:[动作关键词或公开词条名],visible:[当场可见线索],callbacks:[可选前文事实ID],targetWords:可选目标字数,tone:可选氛围节奏,beatIds:[本场覆盖的作者分镜ID数组],dependsOn:[可选：依赖的前场id数组；平行双线无先后因果时填[]]}。严禁将 secretNote、私密背景或剧透原因写入任何字段。',
+            intent: intentParts.join('\n\n') || outline || `撰写章节「${ch.title}」`,
+            scenes: existingScenes,
+            history: [],
+            previous: String(intelAssets.prevExcerpt ?? ''),
+          })
+          if (Array.isArray(intelCanon.decisions) && intelCanon.decisions.length) {
+            payload.decisions = intelCanon.decisions
+          }
+
+          const { data: rawPlan } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
+            ctx,
+            tools: buildResearchTools(book, cid, 'all'),
+            validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
+          })
+
+          let strippedTotal = 0
+          compiledScenes = rawPlan.map((s) => {
+            const res = sanitizeSceneForWriter(s, secrets)
+            strippedTotal += res.strippedCount
+            return res.value
+          })
+
+          // Persist compiled machine scenes to chapter
+          book.db
+            .prepare('UPDATE chapters SET scenes=? WHERE id=?')
+            .run(JSON.stringify(compiledScenes), cid)
+
+          return {
+            sceneCount: compiledScenes.length,
+            sanitizedStripped: strippedTotal,
+            scenes: compiledScenes,
+          }
+        },
+      },
+      {
+        nodeKey: 'draft_scenes',
+        role: 'writer',
+        label: '执笔群 · 按拓扑执行起草（无状态隔离）',
+        dependsOn: ['plan_scenes'],
+        run: async (ctx) => {
+          const days = book.sceneDays(cid, compiledScenes)
+          const tempFacts: RecordFact[] = []
+          const outputs: string[] = new Array(compiledScenes.length).fill('')
+          const localUsed: { source: string; excerpt: string }[] = []
+          const materialsLog: Record<string, unknown>[] = []
+
+          // Check whether planner explicitly declared independent parallel tracks (dependsOn: [])
+          // Group scenes into waves respecting explicit dependsOn, or default sequential chain
+          const sceneIds = new Set(compiledScenes.map((s) => s.id))
+          const hasExplicitParallel = compiledScenes.some(
+            (s, idx) => idx > 0 && Array.isArray(s.dependsOn) && s.dependsOn.length === 0,
+          )
+
+          if (hasExplicitParallel && compiledScenes.length > 1) {
+            // Execute topological waves so independent parallel tracks draft concurrently!
+            const completed = new Set<string>()
+            const pendingIndices = new Set(compiledScenes.map((_, i) => i))
+            let waveNum = 0
+            while (pendingIndices.size > 0) {
+              ctx.signal.throwIfAborted()
+              const ready: number[] = []
+              for (const idx of pendingIndices) {
+                const sc = compiledScenes[idx]
+                const deps =
+                  sc.dependsOn !== undefined
+                    ? sc.dependsOn.filter((d) => sceneIds.has(d))
+                    : idx > 0
+                      ? [compiledScenes[idx - 1].id]
+                      : []
+                if (deps.every((d) => completed.has(d))) ready.push(idx)
+              }
+              // Fallback deadlock guard: run earliest remaining scene
+              if (!ready.length) ready.push(Math.min(...pendingIndices))
+              waveNum++
+              ctx.setActivity(
+                `执笔群第 ${waveNum} 批${ready.length > 1 ? `并行起草 ${ready.length} 场` : `起草第 ${ready[0] + 1}/${compiledScenes.length} 场`}…`,
+              )
+
+              await Promise.all(
+                ready.map(async (idx) => {
+                  const sc = compiledScenes[idx]
+                  const prevIdx = idx - 1
+                  const sameDayPrev =
+                    prevIdx >= 0 &&
+                    completed.has(compiledScenes[prevIdx].id) &&
+                    days[idx] !== null &&
+                    days[prevIdx] !== null &&
+                    days[idx] === days[prevIdx]
+                      ? outputs[prevIdx].slice(-360)
+                      : ''
+                  const pack = material(book, cid, sc, days[idx], [...tempFacts], sameDayPrev, compiledScenes.length)
+                  const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
+                  materialsLog[idx] = sanitizedPack
+                  const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
+                    ctx,
+                    maxTokens: roleMaxTokens.writer,
+                  })
+                  outputs[idx] = text
+                  for (const f of pack.facts) {
+                    localUsed.push({ source: f.source, excerpt: text.slice(0, 120) })
+                  }
+                }),
+              )
+
+              for (const idx of ready) {
+                pendingIndices.delete(idx)
+                completed.add(compiledScenes[idx].id)
+              }
+
+              // Extract lightweight inter-scene temp state if more waves remain
+              if (pendingIndices.size > 0) {
+                for (const idx of ready) {
+                  const part = { scene: compiledScenes[idx].id, day: days[idx], text: outputs[idx] }
+                  try {
+                    const { data: proposed } = await this.invokeRole(
+                      book,
+                      cid,
+                      'archivist',
+                      { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
+                      ctx.signal,
+                      {
+                        ctx,
+                        maxThinkingLevel: 'low',
+                        maxTokens: 4096,
+                        validate: (t) =>
+                          verifyFacts(factListSchema.parse(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                      },
+                    )
+                    tempFacts.push(...proposed)
+                  } catch {
+                    // Inter-scene temp extraction is best-effort
+                  }
+                }
+              }
+            }
+          } else {
+            // Sequential causal scenes
+            for (let i = 0; i < compiledScenes.length; i++) {
+              ctx.signal.throwIfAborted()
+              ctx.setActivity(`执笔起草第 ${i + 1} / ${compiledScenes.length} 场…`)
+              const sc = compiledScenes[i]
+              const sameDayPrev =
+                i > 0 && days[i] !== null && days[i - 1] !== null && days[i] === days[i - 1]
+                  ? outputs[i - 1].slice(-360)
+                  : ''
+              const pack = material(book, cid, sc, days[i], tempFacts, sameDayPrev, compiledScenes.length)
+              const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
+              materialsLog.push(sanitizedPack)
+              const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
+                ctx,
+                maxTokens: roleMaxTokens.writer,
+              })
+              outputs[i] = text
+              for (const f of pack.facts) {
+                localUsed.push({ source: f.source, excerpt: text.slice(0, 120) })
+              }
+              if (i < compiledScenes.length - 1) {
+                ctx.setActivity(`提取第 ${i + 1} 场临时状态衔接…`)
+                const part = { scene: sc.id, day: days[i], text }
+                try {
+                  const { data: proposed } = await this.invokeRole(
+                    book,
+                    cid,
+                    'archivist',
+                    { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
+                    ctx.signal,
+                    {
+                      ctx,
+                      maxThinkingLevel: 'low',
+                      maxTokens: 4096,
+                      validate: (t) =>
+                        verifyFacts(factListSchema.parse(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                    },
+                  )
+                  tempFacts.push(...proposed)
+                } catch {
+                  // Best-effort temporary state extraction
+                }
+              }
+            }
+          }
+
+          currentDraft = outputs.filter(Boolean).join('\n\n')
+          usedSources = localUsed
+          writerMaterialsPreview = materialsLog
+          return {
+            sceneCount: compiledScenes.length,
+            wordCount: wordCount(currentDraft),
+            parallelTracksUsed: hasExplicitParallel,
+            writerMaterials: writerMaterialsPreview,
+          }
+        },
+      },
+      {
+        nodeKey: 'review_continuity',
+        role: 'continuity',
+        label: '初审 · 连续性审稿（并行）',
+        dependsOn: ['draft_scenes'],
+        run: async (ctx) => {
+          ctx.setActivity('连续性审稿正在核查前文正史与设定…')
+          initialContinuity = await this.runReviewPass(
+            book,
+            cid,
+            'continuity',
+            currentDraft,
+            compiledScenes,
+            ctx.signal,
+            ctx,
+          )
+          return {
+            count: initialContinuity.length,
+            criticalCount: initialContinuity.filter((i) => i.severity === 'critical').length,
+            issues: initialContinuity,
+          }
+        },
+      },
+      {
+        nodeKey: 'review_editor',
+        role: 'editor',
+        label: '初审 · 文学与去 AI 腔审稿（并行）',
+        dependsOn: ['draft_scenes'],
+        run: async (ctx) => {
+          ctx.setActivity('文学审稿正在核查视角、重复与 AI 腔…')
+          initialEditor = await this.runReviewPass(
+            book,
+            cid,
+            'editor',
+            currentDraft,
+            compiledScenes,
+            ctx.signal,
+            ctx,
+          )
+          return {
+            count: initialEditor.length,
+            criticalCount: initialEditor.filter((i) => i.severity === 'critical').length,
+            issues: initialEditor,
+          }
+        },
+      },
+      {
+        nodeKey: 'review_storyboard',
+        role: 'chief',
+        label: '初审 · 分镜落地核对（并行）',
+        dependsOn: ['draft_scenes'],
+        run: async (ctx) => {
+          if (!storyboard.storyboards.length) {
+            initialStoryboard = []
+            return { count: 0, missedMustHit: 0, checks: [] }
+          }
+          ctx.setActivity('正在逐条核对作者细节分镜落地情况…')
+          initialStoryboard = await this.runStoryboardCheck(
+            book,
+            cid,
+            currentDraft,
+            storyboard,
+            ctx.signal,
+            ctx,
+          )
+          const missedMustHit = initialStoryboard.filter(
+            (b) => b.priority === 'must_hit' && b.status === 'missed',
+          )
+          return {
+            count: initialStoryboard.length,
+            missedMustHit: missedMustHit.length,
+            checks: initialStoryboard,
+          }
+        },
+      },
+      {
+        nodeKey: 'adjudicate_repair',
+        role: 'chief',
+        label: '主编裁决门 · 硬伤判定与脱敏修订单（最多自修 1 轮）',
+        dependsOn: ['review_continuity', 'review_editor', 'review_storyboard'],
+        run: async (ctx) => {
+          const criticalContinuity = initialContinuity.filter((i) => i.severity === 'critical')
+          const criticalEditor = initialEditor.filter((i) => i.severity === 'critical')
+          const missedMustHit = initialStoryboard.filter(
+            (b) => b.priority === 'must_hit' && b.status === 'missed',
+          )
+          const budget = resolveChapterWordBudget(book, cid)
+          const actual = wordCount(currentDraft)
+          const severeWordMismatch =
+            budget !== null &&
+            (actual < Math.round(budget.min * 0.7) || actual > Math.round(budget.max * 1.35))
+
+          const reasons: string[] = []
+          if (criticalContinuity.length) reasons.push(`${criticalContinuity.length} 处连续性严重硬伤`)
+          if (missedMustHit.length) reasons.push(`遗漏 ${missedMustHit.length} 条必达分镜`)
+          if (criticalEditor.length) reasons.push(`${criticalEditor.length} 处严重文学/AI腔问题`)
+          if (severeWordMismatch && budget)
+            reasons.push(`字数（${actual}）严重偏离目标区间（${budget.min}–${budget.max}）`)
+
+          if (!reasons.length) {
+            repairTriggered = false
+            repairSummary = '第一轮内审未发现硬伤，直接跳过自修与终审进入交付'
+            ctx.skipNode('auto_repair', '初审无硬伤，跳过自动自修')
+            ctx.skipNode('review_final_continuity', '未触发自修，直接复用初审连续性批注')
+            ctx.skipNode('review_final_editor', '未触发自修，直接复用初审文学批注')
+            ctx.skipNode('review_final_storyboard', '未触发自修，直接复用初审分镜核对')
+            return {
+              needsRepair: false,
+              reason: repairSummary,
+              directives: [],
+              preserveBeats: [],
+            }
+          }
+
+          repairTriggered = true
+          repairSummary = `触发第 1 轮（上限 ${MAX_AUTO_REPAIR_ROUNDS} 轮）脱敏自修：${reasons.join('、')}`
+          const passedMustHit = initialStoryboard
+            .filter((b) => b.priority === 'must_hit' && b.status === 'hit')
+            .map((b) => b.title)
+
+          // Build sanitized surface-level directives (never pass secretNote or future twist reasons!)
+          const rawDirectives: string[] = [
+            ...criticalContinuity.map((c) => `针对「${c.quote}」：${c.issue} → ${c.suggestion}`),
+            ...criticalEditor.map((e) => `针对「${e.quote}」：${e.issue} → ${e.suggestion}`),
+            ...missedMustHit.map(
+              (m) => `补落必达细节「${m.title}」：${m.suggestion || m.issue || '请在合适场景自然写出该细节动作'}`,
+            ),
+          ]
+          if (severeWordMismatch && budget) {
+            rawDirectives.push(
+              actual < budget.min
+                ? `当前约 ${actual} 字偏短，请通过具体动作、环境感官与对白交锋自然充实至 ${budget.min}–${budget.max} 字区间。`
+                : `当前约 ${actual} 字偏长，请删减重复解释与拖沓过渡收紧至 ${budget.min}–${budget.max} 字区间。`,
+            )
+          }
+
+          // Sanitize every directive through sanitizer.ts
+          const sanitizedDirectives = rawDirectives
+            .map((d) => sanitizeRevisionDirective(d, secrets).value)
+            .filter(Boolean)
+
+          return {
+            needsRepair: true,
+            reason: repairSummary,
+            directives: sanitizedDirectives,
+            preserveBeats: passedMustHit,
+            criticalIssues: [...criticalContinuity, ...criticalEditor],
+          }
+        },
+      },
+      {
+        nodeKey: 'auto_repair',
+        role: 'writer',
+        label: '执笔 · 脱敏自修（第 1/1 轮）',
+        dependsOn: ['adjudicate_repair'],
+        shouldRun: ({ results }) =>
+          results.get('adjudicate_repair')?.needsRepair === true ? true : '无需自修',
+        run: async (ctx) => {
+          if (repairRounds >= MAX_AUTO_REPAIR_ROUNDS) {
+            return { skipped: true, reason: `已达自动自修上限（${MAX_AUTO_REPAIR_ROUNDS} 轮）` }
+          }
+          repairRounds++
+          ctx.setActivity('执笔正在按脱敏修订单执行唯一一轮自修…')
+          const adj = ctx.results.get('adjudicate_repair') ?? {}
+          const directives = (adj.directives as string[]) ?? []
+          const preserveBeats = (adj.preserveBeats as string[]) ?? []
+          const criticalIssues = (adj.criticalIssues as z.infer<typeof reviewReportSchema>) ?? []
+          const days = book.sceneDays(cid, compiledScenes)
+
+          const instructionLines = [
+            ...directives.map((d, i) => `${i + 1}. ${d}`),
+            ...(preserveBeats.length
+              ? [`【严禁删丢的已通过关键细节】${preserveBeats.join('、')}`]
+              : []),
+          ]
+          const cleanInstruction = sanitizeRevisionDirective(instructionLines.join('\n'), secrets).value
+
+          const { payload } = buildRevisionPayload(
+            book,
+            cid,
+            compiledScenes,
+            days,
+            currentDraft,
+            criticalIssues.map((i) => ({
+              source: initialContinuity.includes(i) ? 'continuity' : 'editor',
+              quote: i.quote,
+              severity: i.severity,
+              type: i.type,
+              issue: i.issue,
+              evidence: i.evidence,
+              suggestion: i.suggestion,
+              edit: i.edit,
+            })),
+            cleanInstruction,
+          )
+          const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
+            ctx,
+            maxTokens: roleMaxTokens.writer,
+          })
+          currentDraft = text
+          return {
+            round: repairRounds,
+            wordCount: wordCount(currentDraft),
+          }
+        },
+      },
+      {
+        nodeKey: 'review_final_continuity',
+        role: 'continuity',
+        label: '方式 B 终审 · 连续性审稿（并行）',
+        dependsOn: ['auto_repair'],
+        shouldRun: ({ results }) =>
+          results.get('adjudicate_repair')?.needsRepair === true ? true : '未触发自修，复用初审结果',
+        run: async (ctx) => {
+          ctx.setActivity('方式 B 终审：连续性审稿正在复核自修后初稿…')
+          finalContinuity = await this.runReviewPass(
+            book,
+            cid,
+            'continuity',
+            currentDraft,
+            compiledScenes,
+            ctx.signal,
+            ctx,
+          )
+          return { count: finalContinuity.length, issues: finalContinuity }
+        },
+      },
+      {
+        nodeKey: 'review_final_editor',
+        role: 'editor',
+        label: '方式 B 终审 · 文学审稿（并行）',
+        dependsOn: ['auto_repair'],
+        shouldRun: ({ results }) =>
+          results.get('adjudicate_repair')?.needsRepair === true ? true : '未触发自修，复用初审结果',
+        run: async (ctx) => {
+          ctx.setActivity('方式 B 终审：文学审稿正在复核自修后初稿…')
+          finalEditor = await this.runReviewPass(
+            book,
+            cid,
+            'editor',
+            currentDraft,
+            compiledScenes,
+            ctx.signal,
+            ctx,
+          )
+          return { count: finalEditor.length, issues: finalEditor }
+        },
+      },
+      {
+        nodeKey: 'review_final_storyboard',
+        role: 'chief',
+        label: '方式 B 终审 · 分镜落地复核（并行）',
+        dependsOn: ['auto_repair'],
+        shouldRun: ({ results }) =>
+          results.get('adjudicate_repair')?.needsRepair === true && storyboard.storyboards.length > 0
+            ? true
+            : '无需复核分镜',
+        run: async (ctx) => {
+          ctx.setActivity('方式 B 终审：复核分镜落地状态…')
+          finalStoryboard = await this.runStoryboardCheck(
+            book,
+            cid,
+            currentDraft,
+            storyboard,
+            ctx.signal,
+            ctx,
+          )
+          return { count: finalStoryboard.length, checks: finalStoryboard }
+        },
+      },
+      {
+        nodeKey: 'deliver_draft',
+        role: 'chief',
+        label: '交付初稿并挂载正文批注',
+        dependsOn: ['review_final_continuity', 'review_final_editor', 'review_final_storyboard'],
+        run: async (ctx) => {
+          const latestCh = book.chapter(cid)
+          const existingDraft = book.draft(latestCh)
+          const baseText = existingDraft.text
+
+          let savedDraftVersion = existingDraft.version
+          if (applyToDraft || !baseText.trim()) {
+            const saved = book.saveDraft(cid, currentDraft, latestCh.revision, existingDraft.version)
+            savedDraftVersion = saved.version
+            for (const d of usedSources) {
+              book.db
+                .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+                .run(cid, d.source, d.excerpt)
+            }
+          }
+
+          const activeContinuity = repairTriggered ? finalContinuity : initialContinuity
+          const activeEditor = repairTriggered ? finalEditor : initialEditor
+          const activeStoryboard =
+            repairTriggered && finalStoryboard.length ? finalStoryboard : initialStoryboard
+
+          const reportsToMount: ReviewReportLike[] = [
+            ...activeContinuity.map((c) => ({
+              source: 'continuity' as const,
+              quote: c.quote,
+              severity: c.severity,
+              type: c.type || '连续性',
+              issue: c.issue,
+              evidence: c.evidence,
+              suggestion: c.suggestion,
+            })),
+            ...activeEditor.map((e) => ({
+              source: 'editor' as const,
+              quote: e.quote,
+              severity: e.severity,
+              type: e.type || '文学审稿',
+              issue: e.issue,
+              evidence: e.evidence,
+              suggestion: e.suggestion,
+            })),
+            ...activeStoryboard
+              .filter((b) => b.status !== 'hit')
+              .map((b) => ({
+                source: 'storyboard' as const,
+                quote: b.quote,
+                severity: (b.priority === 'must_hit' ? 'major' : 'minor') as 'major' | 'minor',
+                type: b.status === 'missed' ? '分镜遗漏' : '分镜未充分展开',
+                issue: `分镜「${b.title}」${b.status === 'missed' ? '尚未落入正文' : '展开不足'}${b.issue ? `：${b.issue}` : ''}`,
+                evidence: '',
+                suggestion: b.suggestion,
+              })),
+          ]
+
+          const mounted = mountReviewAnnotations(book, cid, ctx.graphId, reportsToMount)
+
+          return {
+            appliedToDraft: applyToDraft || !baseText.trim(),
+            draftVersion: savedDraftVersion,
+            wordCount: wordCount(currentDraft),
+            repairTriggered,
+            repairRounds,
+            repairSummary,
+            finalReviewRan: repairTriggered,
+            storyboardChecks: activeStoryboard,
+            mountedAnnotationCount: mounted.length,
+            baseText,
+            text: currentDraft,
+          }
+        },
+      },
+    ]
+
+    const spec: WorkflowGraphSpec = {
+      kind: 'draft_generate',
+      chapter: cid,
+      chapterWriteLock: cid,
+      input: { instruction: opts.instruction ?? '', applyToDraft },
+      nodes,
+      onComplete: (results) => {
+        const delivery = results.get('deliver_draft') ?? {}
+        return {
+          wordCount: delivery.wordCount ?? wordCount(currentDraft),
+          repairTriggered,
+          repairRounds,
+          repairSummary,
+          finalReviewRan: repairTriggered,
+          mountedAnnotationCount: delivery.mountedAnnotationCount ?? 0,
+          storyboardChecks: delivery.storyboardChecks ?? [],
+          appliedToDraft: delivery.appliedToDraft ?? false,
+          sceneCount: compiledScenes.length,
+          text: currentDraft,
+          baseText: delivery.baseText ?? '',
+        }
+      },
+    }
+
+    return this.scheduler.startGraph(book, spec)
+  }
+
+  /**
+   * Stage 4: Manual AI Re-Review (Continuity || Editor || StoryboardCheck)
+   * Refreshes AI annotations anchored on the latest working draft.
+   */
+  startReviewAnnotations(book: Book, cid: string): { graphId: string; done: Promise<void> } {
+    book.sync()
+    const ch = book.chapter(cid)
+    const text = book.draft(ch).text
+    if (!text.trim()) fail(400, '本章正文为空，无法执行 AI 复审')
+    const scenes: Scene[] = JSON.parse(ch.scenes)
+    const storyboard = book.storyboard(cid)
+
+    let continuityRes: z.infer<typeof reviewReportSchema> = []
+    let editorRes: z.infer<typeof reviewReportSchema> = []
+    let sbRes: StoryboardCheckItem[] = []
+
+    const nodes: WorkflowNodeSpec[] = [
+      {
+        nodeKey: 'review_continuity',
+        role: 'continuity',
+        label: '连续性复审（并行）',
+        run: async (ctx) => {
+          continuityRes = await this.runReviewPass(book, cid, 'continuity', text, scenes, ctx.signal, ctx)
+          return { count: continuityRes.length }
+        },
+      },
+      {
+        nodeKey: 'review_editor',
+        role: 'editor',
+        label: '文学复审（并行）',
+        run: async (ctx) => {
+          editorRes = await this.runReviewPass(book, cid, 'editor', text, scenes, ctx.signal, ctx)
+          return { count: editorRes.length }
+        },
+      },
+      {
+        nodeKey: 'review_storyboard',
+        role: 'chief',
+        label: '分镜核对（并行）',
+        shouldRun: () => (storyboard.storyboards.length > 0 ? true : '无分镜卡片'),
+        run: async (ctx) => {
+          sbRes = await this.runStoryboardCheck(book, cid, text, storyboard, ctx.signal, ctx)
+          return { count: sbRes.length }
+        },
+      },
+      {
+        nodeKey: 'mount_annotations',
+        role: 'chief',
+        label: '挂载最新正文批注',
+        dependsOn: ['review_continuity', 'review_editor', 'review_storyboard'],
+        run: async (ctx) => {
+          const items: ReviewReportLike[] = [
+            ...continuityRes.map((c) => ({
+              source: 'continuity' as const,
+              quote: c.quote,
+              severity: c.severity,
+              type: c.type || '连续性',
+              issue: c.issue,
+              evidence: c.evidence,
+              suggestion: c.suggestion,
+            })),
+            ...editorRes.map((e) => ({
+              source: 'editor' as const,
+              quote: e.quote,
+              severity: e.severity,
+              type: e.type || '文学审稿',
+              issue: e.issue,
+              evidence: e.evidence,
+              suggestion: e.suggestion,
+            })),
+            ...sbRes
+              .filter((b) => b.status !== 'hit')
+              .map((b) => ({
+                source: 'storyboard' as const,
+                quote: b.quote,
+                severity: (b.priority === 'must_hit' ? 'major' : 'minor') as 'major' | 'minor',
+                type: b.status === 'missed' ? '分镜遗漏' : '分镜未充分展开',
+                issue: `分镜「${b.title}」${b.status === 'missed' ? '尚未落入正文' : '展开不足'}${b.issue ? `：${b.issue}` : ''}`,
+                evidence: '',
+                suggestion: b.suggestion,
+              })),
+          ]
+          const mounted = mountReviewAnnotations(book, cid, ctx.graphId, items)
+          return { mountedCount: mounted.length, continuityCount: continuityRes.length, editorCount: editorRes.length }
+        },
+      },
+    ]
+
+    return this.scheduler.startGraph(book, {
+      kind: 'annotations_review',
+      chapter: cid,
+      nodes,
+      onComplete: (results) => results.get('mount_annotations') ?? {},
+    })
+  }
+
+  /**
+   * Stage 4 Optional Pre-flight Plan: Chief quickly scans active/selected annotations
+   * and returns a structured local-vs-chapter recommendation for author confirmation.
+   */
+  planRevision(
+    book: Book,
+    cid: string,
+    annotationIds?: string[],
+    instruction = '',
+  ): RevisionPlanResult {
+    const ch = book.chapter(cid)
+    const text = book.draft(ch).text
+    if (!text.trim()) fail(400, '本章正文为空')
+    const all = listReconciledAnnotations(book, cid)
+    const selected = this.selectAnnotationsForRevision(all, annotationIds)
+    const { blocks, unanchored } = mergeAnnotationSpans(text, selected)
+
+    const structuralKeywords = /重构|重排|整章|重写|调整结构|换视角|大幅|整体节奏|扩写全章|精简全章/
+    const hasStructuralDirective =
+      structuralKeywords.test(instruction) ||
+      selected.some((a) => structuralKeywords.test(a.issue + ' ' + a.authorNote))
+    const coverageRatio =
+      text.length > 0
+        ? blocks.reduce((acc, b) => acc + (b.endOffset - b.startOffset), 0) / text.length
+        : 0
+    const crossSceneImpact =
+      hasStructuralDirective || unanchored.length > 0 || coverageRatio > 0.55 || selected.length >= 12
+
+    const recommendedMode: 'local' | 'chapter' = crossSceneImpact ? 'chapter' : 'local'
+    const reason = crossSceneImpact
+      ? hasStructuralDirective
+        ? '包含结构重排或整章级修改要求，建议整章统筹调整。'
+        : unanchored.length > 0
+          ? `存在 ${unanchored.length} 条整章/未锚定批注，建议整章统筹调整。`
+          : '批注覆盖范围较大，建议整章调整以保持段落衔接。'
+      : blocks.length > 1
+        ? `共归并为 ${blocks.length} 处互不重叠的局部选区，适合并行外科手术式局部调整，未批注段落一字不动。`
+        : '批注集中于单处局部片段，适合局部精准调整，未批注段落一字不动。'
+
+    return {
+      recommendedMode,
+      reason,
+      totalAnnotations: selected.length,
+      localBlockCount: blocks.length,
+      unanchoredCount: unanchored.length,
+      crossSceneImpact,
+      blocks: blocks.map((b) => ({
+        blockId: b.blockId,
+        startOffset: b.startOffset,
+        endOffset: b.endOffset,
+        preview: b.originalText.slice(0, 60) + (b.originalText.length > 60 ? '…' : ''),
+        annotationCount: b.annotations.length,
+        hasAuthorPriority: b.hasAuthorPriority,
+        annotationIds: b.annotations.map((a) => a.id),
+      })),
+    }
+  }
+
+  private selectAnnotationsForRevision(
+    all: AnnotationRecord[],
+    annotationIds?: string[],
+  ): AnnotationRecord[] {
+    if (annotationIds && annotationIds.length > 0) {
+      const idSet = new Set(annotationIds)
+      return all.filter((a) => idSet.has(a.id))
+    }
+    return all.filter(
+      (a) =>
+        (a.source === 'author' && (a.status === 'open' || a.status === 'accepted')) ||
+        (a.source !== 'author' && a.status === 'accepted'),
+    )
+  }
+
+  /**
+   * Stage 4 Confirmed Revision Execution:
+   * Strictly author-confirmed. Supports:
+   * - `local`: merges overlapping spans, dispatches non-overlapping blocks to PARALLEL ephemeral Writers,
+   *   splices in reverse offset order leaving unannotated paragraphs byte-for-byte untouched!
+   * - `chapter`: full-chapter rewrite with sanitized consolidated annotations + storyboard beats.
+   * - `auto_plan`: picks local or chapter based on `planRevision`.
+   * Returns candidate text in graph summary for DiffView acceptance (never silently overwrites draft).
+   */
+  startRevision(
+    book: Book,
+    cid: string,
+    opts: {
+      mode: 'local' | 'chapter' | 'auto_plan'
+      annotationIds?: string[]
+      instruction?: string
+    },
+  ): { graphId: string; done: Promise<void> } {
+    book.sync()
+    const ch = book.chapter(cid)
+    const baseText = book.draft(ch).text
+    if (!baseText.trim()) fail(400, '本章正文为空，无法执行修订')
+
+    const all = listReconciledAnnotations(book, cid)
+    const selected = this.selectAnnotationsForRevision(all, opts.annotationIds)
+    const instruction = (opts.instruction ?? '').trim()
+    if (!selected.length && !instruction) {
+      fail(400, '请先勾选批注或填写修订要求后再确认执行')
+    }
+
+    const plan = this.planRevision(book, cid, selected.map((s) => s.id), instruction)
+    const effectiveMode: 'local' | 'chapter' =
+      opts.mode === 'auto_plan' ? plan.recommendedMode : opts.mode
+    const secrets = collectBookSecrets(book, cid)
+    const scenes: Scene[] = JSON.parse(ch.scenes)
+    const days = book.sceneDays(cid, scenes)
+    const appliedIds = selected.map((a) => a.id)
+
+    if (effectiveMode === 'local') {
+      const { blocks, unanchored } = mergeAnnotationSpans(baseText, selected)
+      if (!blocks.length) {
+        fail(400, '所选批注均无有效正文选区锚点，请改用「整章调整」模式')
+      }
+
+      const replacements = new Map<string, { block: (typeof blocks)[number]; text: string }>()
+      const blockNodes: WorkflowNodeSpec[] = blocks.map((blk, idx) => ({
+        nodeKey: `local_rewrite_${idx + 1}`,
+        role: 'writer',
+        label: `执笔 · 局部改写块 #${idx + 1}（${blk.annotations.length} 条批注）`,
+        inputSummary: blk.originalText.slice(0, 40),
+        run: async (ctx) => {
+          ctx.setActivity(`正在并行改写局部块 #${idx + 1}…`)
+          const cleanDirective = sanitizeRevisionDirective(
+            [blk.consolidatedDirective, instruction ? `【补充说明】${instruction}` : '']
+              .filter(Boolean)
+              .join('\n'),
+            secrets,
+          ).value
+
+          const payload: Record<string, unknown> = {
+            task:
+              '仅改写 selection 中的文字，严格落实 revisionDirective 中的所有修改要求（若多条意见冲突，无条件以作者批注与作者追注为准）。' +
+              '保持与 contextBefore 和 contextAfter 的自然衔接，严禁改写或重复 contextBefore/contextAfter，只输出替换 selection 的纯正文文本，不附任何解释。',
+            selection: blk.originalText,
+            contextBefore: blk.contextBefore,
+            contextAfter: blk.contextAfter,
+            revisionDirective: cleanDirective,
+          }
+          const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
+            ctx,
+            maxTokens: Math.min(roleMaxTokens.writer, Math.max(1024, blk.originalText.length * 4)),
+          })
+          const trimmed = text.trim()
+          replacements.set(blk.blockId, { block: blk, text: trimmed })
+          return {
+            blockId: blk.blockId,
+            beforeLen: blk.originalText.length,
+            afterLen: trimmed.length,
+          }
+        },
+      }))
+
+      const stitchNode: WorkflowNodeSpec = {
+        nodeKey: 'stitch_local',
+        role: 'chief',
+        label: '精准缝合局部修改（未批注段落零改动）',
+        dependsOn: blockNodes.map((n) => n.nodeKey),
+        run: async () => {
+          const reps = blocks.map((b) => {
+            const hit = replacements.get(b.blockId)
+            if (!hit) fail(500, `局部块 ${b.blockId} 改写结果缺失`)
+            return {
+              startOffset: b.startOffset,
+              endOffset: b.endOffset,
+              expectedOriginal: b.originalText,
+              replacementText: hit.text,
+            }
+          })
+          const finalText = applyLocalReplacements(baseText, reps)
+          return {
+            mode: 'local',
+            text: finalText,
+            baseText,
+            blockCount: blocks.length,
+            unanchoredSkipped: unanchored.length,
+            appliedAnnotationIds: appliedIds,
+            beforeWords: wordCount(baseText),
+            afterWords: wordCount(finalText),
+          }
+        },
+      }
+
+      return this.scheduler.startGraph(book, {
+        kind: 'revise_local',
+        chapter: cid,
+        chapterWriteLock: cid,
+        input: { mode: 'local', annotationIds: appliedIds, instruction },
+        nodes: [...blockNodes, stitchNode],
+        onComplete: (results) => results.get('stitch_local') ?? {},
+      })
+    }
+
+    // Full-chapter revision mode
+    const storyboard = book.storyboard(cid)
+    const nodes: WorkflowNodeSpec[] = [
+      {
+        nodeKey: 'chapter_rewrite',
+        role: 'writer',
+        label: `执笔 · 整章统筹调整（${selected.length} 条批注）`,
+        run: async (ctx) => {
+          ctx.setActivity('执笔正在统筹落实全部有效批注并保持未质疑情节完整…')
+          // Author annotations first, then accepted AI annotations with authorNote
+          const sorted = [...selected].sort((a, b) => {
+            const aAuth = a.source === 'author' ? 0 : 1
+            const bAuth = b.source === 'author' ? 0 : 1
+            if (aAuth !== bAuth) return aAuth - bAuth
+            return a.startOffset - b.startOffset
+          })
+          const issues = sorted.map((a) => ({
+            source: (a.source === 'continuity' ? 'continuity' : 'editor') as 'continuity' | 'editor',
+            quote: a.quote || baseText.slice(0, 40),
+            severity: a.severity,
+            type: a.source === 'author' ? '作者批注（最高优先）' : a.type || a.source,
+            issue: a.issue,
+            evidence: a.evidence || undefined,
+            suggestion: a.authorNote.trim()
+              ? `【作者追注优先】${a.authorNote.trim()}${a.suggestion ? `（参考：${a.suggestion}）` : ''}`
+              : a.suggestion || a.issue,
+          }))
+          const mustHitLines = storyboard.storyboards
+            .filter((b) => b.priority === 'must_hit')
+            .map((b) => `- ${b.title}：${b.detail}`)
+          const combinedInstruction = sanitizeRevisionDirective(
+            [
+              instruction,
+              sorted.some((a) => a.source === 'author')
+                ? '重要：多条批注方向冲突时，无条件以「作者批注（最高优先）」及「作者追注优先」为准。'
+                : '',
+              mustHitLines.length ? '【须完整保留的本章必达分镜】\n' + mustHitLines.join('\n') : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            secrets,
+          ).value
+
+          const { payload } = buildRevisionPayload(
+            book,
+            cid,
+            scenes,
+            days,
+            baseText,
+            issues,
+            combinedInstruction,
+          )
+          const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
+            ctx,
+            maxTokens: roleMaxTokens.writer,
+          })
+          return {
+            mode: 'chapter',
+            text,
+            baseText,
+            appliedAnnotationIds: appliedIds,
+            beforeWords: wordCount(baseText),
+            afterWords: wordCount(text),
+          }
+        },
+      },
+    ]
+
+    return this.scheduler.startGraph(book, {
+      kind: 'revise_chapter',
+      chapter: cid,
+      chapterWriteLock: cid,
+      input: { mode: 'chapter', annotationIds: appliedIds, instruction },
+      nodes,
+      onComplete: (results) => results.get('chapter_rewrite') ?? {},
+    })
+  }
+
+  /**
+   * Apply a confirmed revision candidate (after author DiffView acceptance) and resolve annotations.
+   */
+  applyRevision(
+    book: Book,
+    cid: string,
+    input: { text: string; base: string; version: string; appliedAnnotationIds?: string[] },
+  ) {
+    const saved = book.saveDraft(cid, input.text, input.base, input.version)
+    const resolvedIds: string[] = []
+    for (const aid of input.appliedAnnotationIds ?? []) {
+      try {
+        book.updateAnnotation(aid, { status: 'resolved', draftHash: hash(input.text) })
+        resolvedIds.push(aid)
+      } catch {
+        // ignore if already deleted
+      }
+    }
+    return { draft: saved, resolvedCount: resolvedIds.length }
+  }
+
+  /**
+   * Stage 5: Author confirms chapter complete → immediate finalize + zero-wait background archive
+   * + approval-free automatic asset merge with manual-field lock & audit log!
+   */
+  completeChapter(
+    book: Book,
+    cid: string,
+    input: { text: string; base: string; version: string },
+  ): { revision: string; graphId: string | null; done: Promise<void> | null } {
+    book.sync()
+    const ch = book.chapter(cid)
+    if (book.draft(ch).version !== input.version && !(ch.revision && book.revision(ch.revision) === input.text)) {
+      fail(409, '工作稿已更新，请先比较')
+    }
+    const revision = book.finalize(cid, input.text, input.base)
+
+    // If archivist model isn't bound yet, return cleanly after finalizing
+    if (!this.settings.list().bindings.archivist) {
+      return { revision, graphId: null, done: null }
+    }
+
+    const { graphId, done } = this.startSilentArchive(book, cid, revision)
+    return { revision, graphId, done }
+  }
+
+  startSilentArchive(
+    book: Book,
+    cid: string,
+    revision: string,
+  ): { graphId: string; done: Promise<void> } {
+    let extractedFacts: RecordFact[] = []
+    let extractedProposals: z.infer<typeof proposalItemSchema>[] = []
+    let mergeReport: AutoMergeReport | null = null
+
+    const nodes: WorkflowNodeSpec[] = [
+      {
+        nodeKey: 'wait_prev_archive',
+        role: 'chief',
+        label: '检查前章归档顺序依赖',
+        run: async (ctx) => {
+          const waited = await this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
+            ctx.setActivity(`等待前章归档完成（${titles.join('、')}）…`)
+          })
+          return { waited }
+        },
+      },
+      {
+        nodeKey: 'archivist_extract',
+        role: 'archivist',
+        label: '归档专员 · 提取正史变化、场景切片与人物/词条资产',
+        dependsOn: ['wait_prev_archive'],
+        run: async (ctx) => {
+          const ch = book.chapter(cid)
+          if (ch.revision !== revision) {
+            return { skipped: true, reason: '章节已有更新版本，跳过旧版本归档' }
+          }
+          const text = book.revision(revision)
+          const scenes: Scene[] = JSON.parse(ch.scenes)
+          const allCharacters = book.characters()
+          const characterDirectory = allCharacters
+            .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && text.includes(n.trim())))
+            .map((c) => ({ name: c.name, aliases: c.aliases }))
+
+          ctx.setActivity('归档专员正在识别章节场景切片…')
+          const segmentSchema = z
+            .array(z.object({ start: label, time: z.string().max(120), pov: label }))
+            .min(1)
+            .max(100)
+
+          const {
+            data: { segments, starts },
+          } = await this.invokeRole(
+            book,
+            cid,
+            'archivist',
+            {
+              task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（前10~25字）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。',
+              characterDirectory,
+              text,
+            },
+            ctx.signal,
+            {
+              ctx,
+              maxThinkingLevel: 'low',
+              maxTokens: 4096,
+              validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
+            },
+          )
+
+          const markers = segments.map((s, i) => ({
+            ...s,
+            id: scenes[i]?.id ?? id(),
+            goal: '归档',
+            characters: [],
+            topics: [],
+            visible: [],
+          }))
+          const times = book.sceneDays(cid, markers)
+          const parts = markers.map((s, i) => ({
+            scene: s.id,
+            text: text.slice(starts[i], starts[i + 1]),
+            day: times[i],
+          }))
+
+          ctx.setActivity('归档专员正在提取正史变化与资产增量…')
+          const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
+          const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+          const archiveTaskPrompt =
+            factFormat +
+            ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章依赖该状态的逐字原句}],proposals:[可选，提取本章新出现或有新信息的重要人物与关键词条，过滤一次性路人，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文依据,data:{...}}]}。'
+
+          const { data } = await this.invokeRole(
+            book,
+            cid,
+            'archivist',
+            {
+              task: archiveTaskPrompt,
+              characterDirectory,
+              parts,
+              sources,
+            },
+            ctx.signal,
+            {
+              ctx,
+              maxThinkingLevel: 'low',
+              validate: (t) => {
+                const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                return {
+                  extracted: parsed,
+                  records: verifyFacts(parsed.facts, parts, cid, revision),
+                }
+              },
+            },
+          )
+
+          extractedFacts = data.records
+          extractedProposals = data.extracted.proposals ?? []
+
+          transaction(book.db, () => {
+            for (const dep of book.deps(cid)) {
+              if (!text.includes(String(dep.excerpt))) {
+                book.db
+                  .prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
+                  .run(cid, dep.source, dep.excerpt)
+              }
+            }
+            for (const dep of data.extracted.uses) {
+              if (text.includes(dep.quote) && sources.some((s) => s.id === dep.source)) {
+                book.db
+                  .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+                  .run(cid, dep.source, dep.quote)
+              }
+            }
+            book.db.prepare('DELETE FROM scene_spans WHERE revision=?').run(revision)
+            markers.forEach((s, i) =>
+              book.db
+                .prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
+                .run(cid, revision, s.id, starts[i], starts[i + 1] ?? text.length, s.pov, s.time, times[i]),
+            )
+            book.db.prepare('DELETE FROM facts WHERE chapter=? AND revision=?').run(cid, revision)
+            for (const f of extractedFacts) {
+              book.db
+                .prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
+                .run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
+            }
+            book.db
+              .prepare(
+                "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=?",
+              )
+              .run(times.at(-1) ?? null, JSON.stringify(markers), cid)
+          })
+
+          return {
+            factCount: extractedFacts.length,
+            proposalCount: extractedProposals.length,
+            sceneCount: markers.length,
+          }
+        },
+      },
+      {
+        nodeKey: 'asset_auto_merge',
+        role: 'chief',
+        label: '自动资产合并入库（手工字段保护 + 审计留痕）',
+        dependsOn: ['archivist_extract'],
+        run: async () => {
+          mergeReport = autoMergeChapterAssets(book, cid, revision, extractedProposals, extractedFacts, {
+            autoAcceptInferredFacts: true,
+          })
+          return mergeReport as unknown as Record<string, unknown>
+        },
+      },
+    ]
+
+    const { graphId, done } = this.scheduler.startGraph(book, {
+      kind: 'complete_archive',
+      chapter: cid,
+      input: { revision },
+      nodes,
+      onComplete: () => ({
+        revision,
+        ...(mergeReport ?? {}),
+      }),
+    })
+
+    // Register archive promise so Chapter N+1 waits smoothly when entering draft/archive
+    this.scheduler.registerArchive(book.bookId, cid, done)
+    return { graphId, done }
+  }
+
+  /**
+   * Full-book / chapter-level Chief Multi-Turn Copilot Chat.
+   * Persists conversation history in `chief_messages`, reads `editorial_decisions`,
+   * and gives Chief full research + editorial dispatch tools.
+   */
+  async chatWithChief(
+    book: Book,
+    input: {
+      scope: 'book' | 'chapter'
+      scopeId?: string
+      message: string
+    },
+    signal: AbortSignal,
+    callbacks: {
+      onDelta?: (chunk: string) => void
+      onTool?: (desc: string) => void
+      onAction?: (action: Record<string, unknown>) => void
+    } = {},
+  ): Promise<{
+    authorMessage: ChiefMessageRecord
+    chiefMessage: ChiefMessageRecord
+    actions: Record<string, unknown>[]
+    workflowId: string
+  }> {
+    const scope = input.scope
+    const cid = scope === 'chapter' && input.scopeId ? uid.parse(input.scopeId) : undefined
+    const scopeId = cid ?? ''
+
+    const authorMessage = book.addChiefMessage({
+      scope,
+      scopeId,
+      role: 'author',
+      content: input.message.trim(),
+    })
+
+    const recentMessages = book.chiefMessages(scope, scopeId, 24).slice(0, -1)
+    const activeDecisions = cid
+      ? book.activeDecisionsForChapter(cid)
+      : book.decisions({ status: 'active' })
+    const meta = book.bookMeta()
+    const rawNotes = book.notes()
+    const chapterIndex = book.chapterSummaries().map((c) => ({
+      id: c.id,
+      title: c.title,
+      volume: c.volume,
+      archive: c.archive,
+      words: c.wordCount,
+      hasOutline: c.hasOutline,
+      hasStoryboard: c.hasStoryboard,
+    }))
+
+    const payload: Record<string, unknown> = {
+      book: stripEmpty({
+        title: book.title,
+        genre: meta.genre,
+        synopsis: meta.synopsis,
+        outline: rawNotes.outline.slice(0, 4000),
+        world: rawNotes.world.slice(0, 2000),
+      }),
+      chapterIndex,
+      activeDecisions: activeDecisions.map((d) => ({
+        id: d.id,
+        scope: d.scope,
+        scopeId: d.scopeId,
+        category: d.category,
+        content: d.content,
+      })),
+      conversationHistory: recentMessages.map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 1200),
+      })),
+      authorMessage: input.message.trim(),
+      task: '作为本书全书级主编，请自然、准确地回应作者需求；如需查证前文、写入长期决议、调整小纲或分镜、或按作者明确指示派发复审/重排/起草工作流，请直接调用对应工具，并用简洁清晰的中文向作者汇报结果。',
+    }
+    if (cid) {
+      const ch = book.chapter(cid)
+      payload.currentChapter = {
+        id: ch.id,
+        title: ch.title,
+        volume: ch.volume,
+        outline: book.chapterOutline(cid),
+        storyboard: book.storyboard(cid),
+        draftWords: wordCount(book.draft(ch).text),
+      }
+    }
+
+    const actions: Record<string, unknown>[] = []
+    let linkedWorkflowId = ''
+
+    const chiefTools = [
+      ...buildResearchTools(book, cid, 'all'),
+      ...buildChiefTools(book, cid, {
+        onAction: (act) => {
+          actions.push(act)
+          if (typeof act.graphId === 'string' && act.graphId) {
+            linkedWorkflowId = act.graphId
+          }
+          callbacks.onAction?.(act)
+        },
+        dispatchReview: async (targetCid) => {
+          const { graphId } = this.startReviewAnnotations(book, targetCid)
+          return { graphId }
+        },
+        dispatchBlueprintOutlines: async (opts) => {
+          const { graphId } = this.blueprint.startBatchOutlines(book, {
+            volumeName: opts.volumeName,
+            chapterIds: opts.chapterIds,
+            instruction: opts.instruction ?? '',
+            batchSize: 12,
+            overwriteExisting: Boolean(opts.overwriteExisting),
+          })
+          return { graphId }
+        },
+        dispatchDraft: async (targetCid) => {
+          const { graphId } = this.startDraftPipeline(book, targetCid)
+          return { graphId }
+        },
+      }),
+    ]
+
+    const { text } = await this.invokeRole(book, cid, 'chief', payload, signal, {
+      tools: chiefTools,
+      maxTurns: 8,
+      allowEmptyWithTools: true,
+      delta: callbacks.onDelta,
+      onToolDesc: callbacks.onTool,
+    })
+
+    const replyText =
+      text.trim() ||
+      (actions.length ? `已完成 ${actions.length} 项编辑部调度操作。` : '已收到，请告知下一步安排。')
+
+    const chiefMessage = book.addChiefMessage({
+      scope,
+      scopeId,
+      role: 'chief',
+      content: replyText,
+      workflowId: linkedWorkflowId,
+      actions,
+    })
+
+    return {
+      authorMessage,
+      chiefMessage,
+      actions,
+      workflowId: linkedWorkflowId,
+    }
+  }
+}

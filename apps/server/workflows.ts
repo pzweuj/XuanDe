@@ -1,0 +1,1398 @@
+import { z } from 'zod'
+import { EventEmitter } from 'node:events'
+import { wordCount, type Book } from './storage.js'
+import {
+  emptyUsage,
+  mergeUsage,
+  roleMaxTokens,
+  roleTemperatures,
+  runAgent,
+  systemText,
+  type AgentTool,
+  type PiActivityLogItem,
+  type PiActivityState,
+  type TokenUsage,
+  type ToolTraceItem,
+} from './runtime-pi.js'
+import { promptVersion } from './role-prompts.js'
+import {
+  capThinkingLevel,
+  DEFAULT_TIMEOUT_SEC,
+  type Role,
+  type Settings,
+  type ThinkingLevel,
+} from './settings.js'
+import {
+  available,
+  buildArchiveSources,
+  buildChiefPayload,
+  buildContinuityAssets,
+  buildLengthAdjustPayload,
+  buildPlannerPayload,
+  buildRevisionPayload,
+  compactFacts,
+  findVerbatimEvidence,
+  material,
+  resolveArchiveSegments,
+  resolveChapterWordBudget,
+  sourceStamp,
+  splitReviewChunks,
+  verifyFacts,
+} from './context.js'
+import { buildProposalTools, buildResearchTools, describeToolCall } from './pi-tools.js'
+import {
+  factFormat,
+  factSchema,
+  proposalItemSchema,
+  scenesSchema,
+  type RecordFact,
+  type Scene,
+} from './story.js'
+import { fail, id, jsonResult, label, prose, transaction, uid } from './util.js'
+import { WorkflowScheduler } from './scheduler.js'
+import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
+
+const reviseIssueSchema = z.object({
+  source: z.enum(['continuity', 'editor']).default('editor'),
+  quote: label,
+  severity: z.enum(['critical', 'major', 'minor']).optional(),
+  type: label.optional(),
+  issue: label,
+  evidence: z.string().trim().max(1000).optional(),
+  suggestion: label,
+  edit: z.string().trim().max(200).optional(),
+})
+
+export const taskSchema = z.object({
+  kind: z.enum([
+    'coordinate',
+    'discuss',
+    'plan',
+    'write',
+    'rewrite',
+    'revise',
+    'adjust_length',
+    'review',
+    'archive',
+    'curate',
+  ]),
+  instruction: z.string().max(12000).default(''),
+  scene: uid.optional(),
+  selection: prose.optional(),
+  start: z.number().int().nonnegative().optional(),
+  baseText: prose.optional(),
+  issues: z.array(reviseIssueSchema).min(1).max(120).optional(),
+  lengthMode: z.enum(['auto', 'expand', 'condense']).optional(),
+})
+type Input = z.infer<typeof taskSchema>
+
+const roleTitles: Record<Role, string> = {
+  chief: '主编',
+  planner: '策划',
+  writer: '执笔',
+  continuity: '连续性审稿',
+  editor: '文学审稿',
+  archivist: '归档',
+  organizer: '收件箱整理',
+}
+
+const planFormat =
+  '按顺序返回 JSON 数组，每场 {pov:人物名,time:故事时间（开篇、当天、次日、一个月后或日期）,goal:本场目标,characters:[人物],topics:[动作关键词或公开词条名],visible:[当场可见线索],callbacks:[可选：允许呼应的前文事实ID],targetWords:可选目标字数,tone:可选本场氛围节奏}。不要在字段中说明未来含义。'
+
+const editActions = [
+  '压缩已经交代的内容',
+  '修正与本场状态矛盾的动作',
+  '限制到本场人物视角',
+  '去掉预告或多余解释',
+  '调整句式与叙事节奏',
+] as const
+
+const reports = z
+  .array(
+    z.object({
+      quote: label,
+      issue: label,
+      severity: z.enum(['critical', 'major', 'minor']).optional(),
+      type: label.optional(),
+      evidence: z.string().trim().min(1).max(1000).optional(),
+      suggestion: label,
+      edit: z.enum(editActions).default('调整句式与叙事节奏'),
+    }),
+  )
+  .max(80)
+
+const factList = z.array(factSchema).max(500)
+const proposalList = z.array(proposalItemSchema).max(40)
+
+export interface LiveStreamState {
+  bookId: string
+  status: string
+  stage: string
+  error: string
+  output: string
+  flushedLen: number
+  lastFlushAt: number
+  activity: PiActivityState
+}
+
+export class Jobs {
+  controller = new Map<string, AbortController>()
+  liveStreams = new Map<string, LiveStreamState>()
+  private activeBooks = new Map<string, number>()
+  private runUsage = new Map<string, TokenUsage>()
+  private activePromises = new Set<Promise<void>>()
+  events = new EventEmitter()
+  readonly scheduler: WorkflowScheduler
+  constructor(
+    readonly settings: Settings,
+    scheduler?: WorkflowScheduler,
+  ) {
+    this.scheduler = scheduler ?? new WorkflowScheduler()
+    this.events.setMaxListeners(50)
+  }
+  get tail(): Promise<void> {
+    return Promise.allSettled([...this.activePromises]).then(() => undefined)
+  }
+  isBookBusy(bid: string) {
+    return (this.activeBooks.get(bid) ?? 0) > 0 || this.scheduler.isBookBusy(bid)
+  }
+  liveState(rid: string) {
+    return this.liveStreams.get(rid)
+  }
+  list(book: Book, cid: string) {
+    return book.db
+      .prepare(
+        `SELECT
+           id,
+           kind,
+           status,
+           stage,
+           error,
+           created,
+           CASE WHEN json_valid(input) THEN json_extract(input, '$.instruction') END AS instruction,
+           CASE WHEN json_valid(input) AND json_type(input, '$.issues') = 'array' THEN json_array_length(input, '$.issues') END AS issueCount,
+           CASE WHEN json_valid(result) THEN json_extract(result, '$.delegatedKind') END AS delegatedKind,
+           CASE WHEN json_valid(result) AND json_type(result, '$.continuity') = 'array' THEN json_array_length(result, '$.continuity') END AS continuityCount,
+           CASE WHEN json_valid(result) AND json_type(result, '$.editor') = 'array' THEN json_array_length(result, '$.editor') END AS editorCount,
+           CASE WHEN json_valid(result) THEN json_extract(result, '$.lengthAdjust.mode') END AS lengthMode,
+           CASE WHEN json_valid(result) THEN json_extract(result, '$.lengthAdjust.beforeWords') END AS beforeWords,
+           CASE WHEN json_valid(result) THEN json_extract(result, '$.lengthAdjust.afterWords') END AS afterWords
+         FROM runs
+         WHERE chapter=?
+         ORDER BY rowid DESC
+         LIMIT 100`,
+      )
+      .all(cid)
+      .map((r) => {
+        const live = this.liveStreams.get(String(r.id))
+        const instruction = typeof r.instruction === 'string' ? r.instruction.trim() : ''
+        return {
+          id: String(r.id),
+          kind: String(r.kind),
+          status: live ? live.status : String(r.status),
+          stage: live ? live.stage : String(r.stage),
+          error: live ? live.error : String(r.error),
+          created: Number(r.created),
+          ...(instruction ? { instruction: instruction.slice(0, 100) } : {}),
+          ...(typeof r.issueCount === 'number' ? { issueCount: r.issueCount } : {}),
+          ...(typeof r.delegatedKind === 'string' ? { delegatedKind: r.delegatedKind } : {}),
+          ...(typeof r.continuityCount === 'number' ? { continuityCount: r.continuityCount } : {}),
+          ...(typeof r.editorCount === 'number' ? { editorCount: r.editorCount } : {}),
+          ...(typeof r.lengthMode === 'string' ? { lengthMode: r.lengthMode } : {}),
+          ...(typeof r.beforeWords === 'number' ? { beforeWords: r.beforeWords } : {}),
+          ...(typeof r.afterWords === 'number' ? { afterWords: r.afterWords } : {}),
+        }
+      })
+  }
+  discussions(book: Book, cid: string) {
+    return book.db
+      .prepare(
+        "SELECT id,status,input,output,error,created FROM runs WHERE chapter=? AND kind='discuss' ORDER BY rowid ASC LIMIT 40",
+      )
+      .all(cid)
+      .map((r) => ({
+        id: String(r.id),
+        status: String(r.status),
+        instruction: String(JSON.parse(String(r.input)).instruction ?? ''),
+        reply: String(r.output ?? ''),
+        error: String(r.error ?? ''),
+        created: Number(r.created),
+      }))
+  }
+  listByIds(book: Book, ids: string[]) {
+    if (!ids.length) return []
+    const valid = ids.map((x) => uid.parse(x))
+    const chapters = new Map(book.chapters().map((c) => [c.id, c.title]))
+    return valid
+      .map((rid) =>
+        book.db
+          .prepare('SELECT id,chapter,kind,status,stage,error,result,created FROM runs WHERE id=?')
+          .get(rid),
+      )
+      .filter(Boolean)
+      .map((r) => ({
+        id: String(r!.id),
+        chapter: String(r!.chapter),
+        chapterTitle: chapters.get(String(r!.chapter)) ?? '',
+        kind: String(r!.kind),
+        status: String(r!.status),
+        stage: String(r!.stage),
+        error: String(r!.error),
+        result: r!.result ? JSON.parse(String(r!.result)) : null,
+        created: Number(r!.created),
+      }))
+  }
+  get(book: Book, rid: string, compact = false) {
+    const row =
+      book.db.prepare('SELECT * FROM runs WHERE id=?').get(uid.parse(rid)) ||
+      fail(404, '任务不存在')
+    const live = this.liveStreams.get(rid)
+    const parsedResult = row.result ? JSON.parse(String(row.result)) : null
+    const callRows = compact
+      ? book.db.prepare('SELECT role,tools FROM calls WHERE run=? ORDER BY id').all(rid)
+      : book.db
+          .prepare('SELECT role,profile,instructions,material,tools FROM calls WHERE run=? ORDER BY id')
+          .all(rid)
+    return {
+      ...row,
+      chapter: String(row.chapter),
+      status: live ? live.status : String(row.status),
+      stage: live ? live.stage : String(row.stage),
+      output: live ? live.output : String(row.output),
+      error: live ? live.error : String(row.error),
+      kind: String(row.kind),
+      input: JSON.parse(String(row.input)),
+      result: parsedResult,
+      activity: live ? live.activity : (parsedResult?.activity ?? null),
+      calls: callRows.map((c) => ({
+        ...c,
+        tools: c.tools ? (JSON.parse(String(c.tools)) as ToolTraceItem[]) : [],
+      })),
+    }
+  }
+  start(book: Book, cid: string, input: Input, orderedArchive = false) {
+    book.sync()
+    const chapter = book.chapter(cid)
+    if (input.kind === 'archive') {
+      if (!chapter.revision) fail(409, '请先定稿')
+      const pending = book.db
+        .prepare(
+          "SELECT id FROM runs WHERE chapter=? AND kind='archive' AND status IN ('queued','running') AND json_extract(input,'$.revision')=?",
+        )
+        .get(cid, chapter.revision)
+      if (pending) return String(pending.id)
+    }
+    if (['write', 'rewrite', 'archive'].includes(input.kind) && !orderedArchive)
+      available(book, cid)
+    const rid = id()
+    const controller = new AbortController()
+    this.controller.set(rid, controller)
+    this.activeBooks.set(book.bookId, (this.activeBooks.get(book.bookId) ?? 0) + 1)
+    const now = Date.now()
+    const streamState: LiveStreamState = {
+      bookId: book.bookId,
+      status: 'queued',
+      stage: '排队等待执行',
+      error: '',
+      output: '',
+      flushedLen: 0,
+      lastFlushAt: now,
+      activity: {
+        startedAt: now,
+        phase: 'queued',
+        role: '',
+        model: '',
+        protocol: '',
+        timeoutSec: DEFAULT_TIMEOUT_SEC,
+        thinkingChars: 0,
+        outputChars: 0,
+        thinkingPreview: '',
+        events: [{ at: now, kind: 'start', text: '任务已入队，等待 Pi 执行' }],
+      },
+    }
+    const pushEvent = (item: PiActivityLogItem) => {
+      streamState.activity.events.push(item)
+      if (streamState.activity.events.length > 40) {
+        streamState.activity.events.splice(0, streamState.activity.events.length - 40)
+      }
+    }
+    this.liveStreams.set(rid, streamState)
+    this.runUsage.set(rid, emptyUsage())
+    book.db
+      .prepare("INSERT INTO runs(id,chapter,kind,status,input,created) VALUES(?,?,?,'queued',?,?)")
+      .run(
+        rid,
+        cid,
+        input.kind,
+        JSON.stringify({ ...input, revision: chapter.revision }),
+        now,
+      )
+    const flushStreamToDb = () => {
+      if (streamState.output.length > streamState.flushedLen) {
+        const delta = streamState.output.slice(streamState.flushedLen)
+        book.db.prepare('UPDATE runs SET output=output || ? WHERE id=?').run(delta, rid)
+        streamState.flushedLen = streamState.output.length
+        streamState.lastFlushAt = Date.now()
+      }
+    }
+    // Fine-grained lock replaces global `this.tail`:
+    // - orderedArchive chains book-level archive sequence
+    // - chapter write/plan/coordinate locks only that chapter, allowing cross-chapter concurrency
+    // - review/curate/discuss can run concurrently with other chapters
+    const lockKey =
+      input.kind === 'archive'
+        ? `book:archive:${book.bookId}`
+        : `chapter:job:${book.bookId}:${cid}`
+
+    const jobPromise = this.scheduler.locks.withLock(lockKey, async () => {
+      const notify = () => this.events.emit(rid)
+      try {
+        controller.signal.throwIfAborted()
+        streamState.status = 'running'
+        streamState.activity.startedAt = Date.now()
+        streamState.activity.phase = 'connecting'
+        pushEvent({ at: Date.now(), kind: 'start', text: '开始执行工作流' })
+        book.db.prepare("UPDATE runs SET status='running' WHERE id=?").run(rid)
+        notify()
+        if (['write', 'rewrite', 'archive'].includes(input.kind)) {
+          await this.scheduler.waitForEarlierArchives(book, cid, controller.signal, (titles) => {
+            streamState.stage = `等待前章正史归档完成（${titles.join('、')}）…`
+            notify()
+          })
+        }
+        const result = await this.execute(
+          book,
+          cid,
+          rid,
+          input,
+          chapter.revision,
+          controller.signal,
+        )
+        controller.signal.throwIfAborted()
+        flushStreamToDb()
+        const totalUsage = this.runUsage.get(rid)
+        streamState.activity.phase = 'done'
+        streamState.activity.finishedAt = Date.now()
+        pushEvent({ at: Date.now(), kind: 'done', text: '工作流执行完成' })
+        const finalResult = {
+          ...(result ?? {}),
+          ...(totalUsage && (totalUsage.totalTokens > 0 || totalUsage.input > 0)
+            ? { usage: totalUsage }
+            : {}),
+          activity: streamState.activity,
+        }
+        streamState.status = 'done'
+        book.db
+          .prepare("UPDATE runs SET status='done',result=? WHERE id=?")
+          .run(JSON.stringify(finalResult), rid)
+      } catch (e) {
+        flushStreamToDb()
+        const status = controller.signal.aborted ? 'cancelled' : 'failed'
+        const errMsg = e instanceof Error ? e.message : '任务失败'
+        streamState.status = status
+        streamState.error = errMsg
+        streamState.activity.phase = status
+        streamState.activity.finishedAt = Date.now()
+        pushEvent({ at: Date.now(), kind: 'error', text: errMsg.slice(0, 120) })
+        book.db
+          .prepare('UPDATE runs SET status=?,error=?,result=? WHERE id=?')
+          .run(status, errMsg, JSON.stringify({ activity: streamState.activity }), rid)
+      } finally {
+        this.controller.delete(rid)
+        this.runUsage.delete(rid)
+        notify()
+        this.liveStreams.delete(rid)
+        const count = (this.activeBooks.get(book.bookId) ?? 1) - 1
+        if (count <= 0) this.activeBooks.delete(book.bookId)
+        else this.activeBooks.set(book.bookId, count)
+        try {
+          book.pruneRuns(cid)
+        } catch {
+          // best-effort retention cleanup
+        }
+      }
+    }).finally(() => {
+      this.activePromises.delete(jobPromise)
+    })
+    this.activePromises.add(jobPromise)
+    if (input.kind === 'archive') {
+      this.scheduler.registerArchive(book.bookId, cid, jobPromise)
+    }
+    return rid
+  }
+  cancel(rid: string) {
+    this.controller.get(rid)?.abort(new Error('作者已取消任务'))
+  }
+  async execute(
+    book: Book,
+    cid: string,
+    rid: string,
+    input: Input,
+    revision: string,
+    signal: AbortSignal,
+    delegatedScenes?: Scene[],
+  ): Promise<any> {
+    book.sync()
+    const ch = book.chapter(cid)
+    if (ch.revision !== revision) fail(409, '任务对应的正文已变化')
+    const stamp = sourceStamp(book, cid)
+    const check = () => {
+      signal.throwIfAborted()
+      if (
+        sourceStamp(book, cid) !== stamp ||
+        book.chapter(cid).revision !== revision ||
+        book.chapter(cid).scenes !== ch.scenes
+      )
+        fail(409, '依据的正文、分场或状态已变化，请重新运行')
+    }
+    const scenes: Scene[] = delegatedScenes ?? JSON.parse(ch.scenes)
+    const notes = book.notes()
+    const notify = () => this.events.emit(rid)
+    const streamState = this.liveStreams.get(rid)
+    const flushBuffered = () => {
+      if (!streamState || streamState.output.length <= streamState.flushedLen) return
+      const delta = streamState.output.slice(streamState.flushedLen)
+      book.db.prepare('UPDATE runs SET output=output || ? WHERE id=?').run(delta, rid)
+      streamState.flushedLen = streamState.output.length
+      streamState.lastFlushAt = Date.now()
+    }
+    const stage = (s: string) => {
+      flushBuffered()
+      if (streamState) streamState.stage = s
+      book.db.prepare('UPDATE runs SET stage=? WHERE id=?').run(s, rid)
+      notify()
+    }
+    const append = (s: string) => {
+      if (streamState) {
+        streamState.output += s
+        notify()
+        const buffered = streamState.output.length - streamState.flushedLen
+        if (buffered >= 256 || Date.now() - streamState.lastFlushAt >= 150) flushBuffered()
+      } else {
+        book.db.prepare('UPDATE runs SET output=output || ? WHERE id=?').run(s, rid)
+        notify()
+      }
+    }
+    const call = async <T = string>(
+      role: Role,
+      payload: unknown,
+      opts: {
+        stream?: boolean
+        tools?: AgentTool<any>[]
+        validate?: (text: string) => T
+        allowEmptyWithTools?: boolean
+        maxTurns?: number
+        maxTokens?: number
+        maxThinkingLevel?: ThinkingLevel
+      } = {},
+    ): Promise<{ text: string; data: T; toolTrace: ToolTraceItem[]; usage: TokenUsage }> => {
+      signal.throwIfAborted()
+      const cfg = this.settings.profile(role)
+      const sys = systemText(
+        role,
+        cfg,
+        role === 'writer' || role === 'editor' ? notes.style : '',
+        this.settings.rolePrompt(role),
+      )
+      // Enforce hard-isolation anti-spoiler sanitization on every Writer payload
+      const effectivePayload =
+        role === 'writer' && payload && typeof payload === 'object'
+          ? sanitizeWriterPayload(
+              payload as Record<string, unknown>,
+              collectBookSecrets(book, cid),
+            ).value
+          : payload
+      const msg = JSON.stringify(effectivePayload)
+      const profileMeta = {
+        id: cfg.id,
+        model: cfg.model,
+        name: cfg.name,
+        protocol: cfg.protocol,
+        version: promptVersion,
+      }
+      const inserted = book.db
+        .prepare(
+          'INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)',
+        )
+        .run(rid, role, JSON.stringify(profileMeta), sys, msg, '[]')
+      const callId = Number(inserted.lastInsertRowid)
+      const traceSnapshot: ToolTraceItem[] = []
+      // Every writer invocation is strictly a fresh, stateless, ephemeral Agent with zero
+      // shared session affinity and zero server-side continuation state.
+      // Chief / planner / reviewers keep stable book-level sessionIds for prompt-cache affinity.
+      const isEphemeralWriter = role === 'writer'
+      const sessionId = isEphemeralWriter ? undefined : `xuande:${book.bookId}:${role}:${cfg.id}`
+      const recordActivity = (item: PiActivityLogItem) => {
+        if (!streamState) return
+        streamState.activity.events.push(item)
+        if (streamState.activity.events.length > 40) {
+          streamState.activity.events.splice(0, streamState.activity.events.length - 40)
+        }
+      }
+      const rawThinking = this.settings.roleThinking(role)
+      const thinkingLevel = opts.maxThinkingLevel
+        ? capThinkingLevel(rawThinking, opts.maxThinkingLevel)
+        : rawThinking
+      const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
+      if (streamState) {
+        streamState.activity.role = roleTitles[role]
+        streamState.activity.model = cfg.model
+        streamState.activity.protocol = cfg.protocol
+        streamState.activity.timeoutSec = timeoutSec
+        streamState.activity.thinkingLevel = thinkingLevel
+        streamState.activity.phase = 'connecting'
+        streamState.activity.thinkingChars = 0
+        streamState.activity.outputChars = 0
+        streamState.activity.thinkingPreview = ''
+        notify()
+      }
+      try {
+        const res = await this.scheduler.gatewayPool.run(
+          cfg.gatewayId ?? cfg.url,
+          cfg.maxConcurrency,
+          () =>
+            runAgent<T>(cfg, sys, msg, signal, {
+              delta: opts.stream ? append : undefined,
+              temperature: roleTemperatures[role],
+              maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
+              timeoutSec,
+              thinkingLevel,
+              cacheRetention: isEphemeralWriter ? 'none' : 'short',
+              sessionId,
+              disableContinuation: isEphemeralWriter,
+              tools: isEphemeralWriter ? [] : opts.tools,
+              maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
+              allowEmptyWithTools: opts.allowEmptyWithTools,
+              validate: opts.validate,
+              onActivity: (evt) => {
+                if (!streamState) return
+                streamState.activity.phase = evt.phase
+                if (evt.thinkingLevel !== undefined)
+                  streamState.activity.thinkingLevel = evt.thinkingLevel
+                if (evt.thinkingChars !== undefined)
+                  streamState.activity.thinkingChars = evt.thinkingChars
+                if (evt.outputChars !== undefined) streamState.activity.outputChars = evt.outputChars
+                if (evt.thinkingPreview !== undefined)
+                  streamState.activity.thinkingPreview = evt.thinkingPreview
+                if (evt.log) recordActivity({ ...evt.log, text: `[${roleTitles[role]}] ${evt.log.text}` })
+                notify()
+              },
+              onToolEvent: (evt) => {
+                if (evt.phase === 'start') {
+                  const desc = describeToolCall(evt.toolName, evt.args)
+                  stage(`${roleTitles[role]} · ${desc}`)
+                  recordActivity({ at: Date.now(), kind: 'tool', text: `[${roleTitles[role]}] ${desc}` })
+                  notify()
+                } else {
+                  traceSnapshot.push({
+                    toolName: evt.toolName,
+                    args: evt.args,
+                    summary: evt.summary ?? '',
+                    isError: Boolean(evt.isError),
+                  })
+                  book.db
+                    .prepare('UPDATE calls SET tools=? WHERE id=?')
+                    .run(JSON.stringify(traceSnapshot), callId)
+                }
+              },
+            }),
+          signal,
+        )
+        if (res.toolTrace.length) {
+          book.db
+            .prepare('UPDATE calls SET tools=? WHERE id=?')
+            .run(JSON.stringify(res.toolTrace), callId)
+        }
+        if (res.usage.totalTokens > 0 || res.usage.input > 0) {
+          this.runUsage.set(rid, mergeUsage(this.runUsage.get(rid) ?? emptyUsage(), res.usage))
+          book.db
+            .prepare('UPDATE calls SET profile=? WHERE id=?')
+            .run(JSON.stringify({ ...profileMeta, usage: res.usage }), callId)
+        }
+        return res
+      } catch (err) {
+        if (traceSnapshot.length) {
+          book.db
+            .prepare('UPDATE calls SET tools=? WHERE id=?')
+            .run(JSON.stringify(traceSnapshot), callId)
+        }
+        throw err
+      }
+    }
+
+    if (input.kind === 'coordinate') {
+      stage('主编 · 分派任务')
+      const decisionSchema = z.object({
+        action: z.enum(['discuss', 'plan', 'write', 'review']),
+        planFirst: z.boolean(),
+        reviewAfter: z.boolean(),
+        brief: z.string().max(1000).optional(),
+        reason: z.string().max(600).optional(),
+      })
+      const { data: decision } = await call(
+        'chief',
+        buildChiefPayload(book, cid, {
+          task: '选择委派步骤，返回 JSON 对象 {action:"discuss"|"plan"|"write"|"review", planFirst:boolean, reviewAfter:boolean, brief:可选执行要点, reason:可选简短调度说明}。按作者要求选择讨论、分场、创作或审稿。',
+          author: input.instruction,
+          scenes,
+          hasDraft: !!book.draft(ch).text.trim(),
+        }),
+        {
+          tools: buildResearchTools(book, cid, 'all'),
+          validate: (t) => decisionSchema.parse(jsonResult(t)),
+        },
+      )
+      const effectiveInstruction = decision.brief?.trim()
+        ? input.instruction.trim()
+          ? `${input.instruction.trim()}\n（主编简报：${decision.brief.trim()}）`
+          : decision.brief.trim()
+        : input.instruction
+      const delegate = (kind: Input['kind'], plan?: Scene[], baseText?: string) =>
+        this.execute(
+          book,
+          cid,
+          rid,
+          { ...input, kind, instruction: effectiveInstruction, baseText },
+          revision,
+          signal,
+          plan,
+        )
+      check()
+      if (decision.action !== 'write')
+        return {
+          ...(await delegate(decision.action)),
+          delegatedKind: decision.action,
+          brief: decision.brief,
+          reason: decision.reason,
+        }
+      available(book, cid)
+      const generatedScenes: Scene[] | undefined =
+        decision.planFirst || !scenes.length ? (await delegate('plan')).scenes : undefined
+      check()
+      const result = await delegate('write', generatedScenes)
+      check()
+      let review: Record<string, unknown> | undefined
+      let reviewError: string | undefined
+      if (decision.reviewAfter) {
+        try {
+          review = await delegate('review', generatedScenes, result.text)
+        } catch (err) {
+          if (signal.aborted) throw err
+          reviewError = err instanceof Error ? err.message : String(err)
+        }
+      }
+      check()
+      return {
+        ...result,
+        ...review,
+        ...(reviewError ? { reviewError } : {}),
+        generatedScenes,
+        delegatedKind: 'write',
+        brief: decision.brief,
+        reason: decision.reason,
+      }
+    }
+
+    const earlier = book.earlier(cid)
+    if (input.kind === 'plan' || input.kind === 'discuss') {
+      stage('策划')
+      const history = book.db
+        .prepare(
+          "SELECT input,output FROM runs WHERE chapter=? AND kind='discuss' AND status='done' ORDER BY rowid DESC LIMIT 12",
+        )
+        .all(cid)
+        .reverse()
+        .map((r) => ({
+          author: String(JSON.parse(String(r.input)).instruction ?? ''),
+          reply: String(r.output ?? ''),
+        }))
+      const createdProposals: string[] = []
+      const plannerTools = [
+        ...buildResearchTools(book, cid, 'all'),
+        ...buildProposalTools(book, cid, createdProposals),
+      ]
+      const payload = buildPlannerPayload(book, cid, {
+        task: input.kind === 'plan' ? planFormat : '讨论作者的问题',
+        intent: input.instruction,
+        scenes,
+        history,
+        previous: earlier.at(-1) ? book.revision(earlier.at(-1)!.revision).slice(-1800) : '',
+      })
+      if (input.kind === 'discuss') {
+        const { text: reply } = await call('planner', payload, {
+          stream: true,
+          tools: plannerTools,
+        })
+        return { text: reply, createdProposals: createdProposals.length }
+      }
+      const { data: plan } = await call('planner', payload, {
+        tools: plannerTools,
+        validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
+      })
+      return { scenes: plan, createdProposals: createdProposals.length }
+    }
+
+    const days = book.sceneDays(cid, scenes)
+    const draft = book.draft(ch)
+
+    if (input.kind === 'curate') {
+      const proseText = input.baseText?.trim() || draft.text.trim()
+      if (!proseText) fail(400, '本章正文为空，无法提炼资产草案')
+      stage('提炼人物与词条草案')
+      const createdProposals: string[] = []
+      const proposalTools = buildProposalTools(book, cid, createdProposals)
+      const { text: raw } = await call(
+        'archivist',
+        {
+          task: '仔细阅读本章正文，仅基于正文明确写到的内容，提炼需要新建或补充更新的重要人物卡与词条百科（地点/势力/道具/规则/术语/伏笔）。优先调用 propose_character 与 propose_lore 工具提交提案；若无法调用工具，请返回 JSON 对象 {proposals:[{kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{...}}]}。没有值得建档的新内容返回 {"proposals":[]}。',
+          chapter: ch.title,
+          text: proseText,
+          existingCharacters: book.characters().map((c) => ({
+            name: c.name,
+            aliases: c.aliases,
+            identity: c.identity,
+            faction: c.faction,
+          })),
+          existingLore: book.lore().map((l) => ({
+            title: l.title,
+            category: l.category,
+            aliases: l.aliases,
+            summary: l.summary,
+          })),
+        },
+        {
+          tools: proposalTools,
+          allowEmptyWithTools: true,
+        },
+      )
+      // Fallback: if model returned JSON proposals instead of calling tools, ingest them too!
+      if (raw.trim()) {
+        try {
+          const parsed = jsonResult(raw)
+          const list = Array.isArray(parsed)
+            ? proposalList.parse(parsed)
+            : proposalList.parse((parsed as any)?.proposals ?? [])
+          for (const item of list) {
+            const saved = book.addProposal({
+              kind: item.kind,
+              mode: item.mode,
+              chapter: cid,
+              reason: item.reason,
+              evidence: item.evidence,
+              data: item.data,
+            })
+            if (!createdProposals.includes(saved.id)) createdProposals.push(saved.id)
+          }
+        } catch {
+          // If tools already created proposals and final text is just a human summary, that's expected.
+          if (!createdProposals.length) {
+            const parsed = jsonResult(raw)
+            const list = Array.isArray(parsed)
+              ? proposalList.parse(parsed)
+              : proposalList.parse((parsed as any)?.proposals ?? [])
+            for (const item of list) {
+              const saved = book.addProposal({
+                kind: item.kind,
+                mode: item.mode,
+                chapter: cid,
+                reason: item.reason,
+                evidence: item.evidence,
+                data: item.data,
+              })
+              if (!createdProposals.includes(saved.id)) createdProposals.push(saved.id)
+            }
+          }
+        }
+      }
+      return { createdProposals: createdProposals.length, proposalIds: createdProposals }
+    }
+
+    if (input.kind === 'archive') {
+      available(book, cid)
+      if (ch.archive === 'ready') return { revision, unchanged: true }
+      const text = book.revision(revision)
+      const allCharacters = book.characters()
+      const filterDirectory = (scopeText: string) =>
+        allCharacters
+          .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && scopeText.includes(n.trim())))
+          .map((c) => ({
+            name: c.name,
+            aliases: c.aliases,
+          }))
+      const characterDirectory = filterDirectory(text)
+      stage('从定稿识别场景')
+      const segmentSchema = z
+        .array(z.object({ start: label, time: z.string().max(120), pov: label }))
+        .min(1)
+        .max(100)
+      const {
+        data: { segments, starts },
+      } = await call(
+        'archivist',
+        {
+          task: '按实际正文分场，返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接输出紧凑 JSON，无需冗长推演。',
+          characterDirectory,
+          text,
+        },
+        {
+          maxThinkingLevel: 'low',
+          maxTokens: 4096,
+          validate: (t) => resolveArchiveSegments(text, segmentSchema.parse(jsonResult(t))),
+        },
+      )
+      const markers = segments.map((s, i) => ({
+        ...s,
+        id: scenes[i]?.id ?? id(),
+        goal: '归档',
+        characters: [],
+        topics: [],
+        visible: [],
+      }))
+      for (let i = 0; i < markers.length; i++) {
+        const marker = markers[i]
+        const previous = book.db
+          .prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
+          .get(revision, starts[i])
+        if (previous) marker.id = String(previous.id)
+        const override = book.db
+          .prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
+          .get(revision, marker.id)
+        if (override) marker.time = String(override.time)
+      }
+      const times = book.sceneDays(cid, markers)
+      const parts = markers.map((s, i) => ({
+        scene: s.id,
+        text: text.slice(starts[i], starts[i + 1]),
+        day: times[i],
+      }))
+      stage('核对原文证据')
+      const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
+      const sources = buildArchiveSources(predecessors, text, allCharacters, 48)
+
+      const safeProposalList = z
+        .array(z.unknown())
+        .max(40)
+        .transform((items) =>
+          items.flatMap((item) => {
+            const parsed = proposalItemSchema.safeParse(item)
+            return parsed.success ? [parsed.data] : []
+          }),
+        )
+      const archiveAnswerSchema = z.union([
+        factList.transform((facts) => ({
+          facts,
+          uses: [] as { source: string; quote: string }[],
+          proposals: [] as z.infer<typeof proposalItemSchema>[],
+        })),
+        z.object({
+          facts: factList,
+          uses: z.array(z.object({ source: label, quote: label })).max(500).default([]),
+          proposals: safeProposalList.optional().default([]),
+        }),
+      ])
+      const archiveTaskPrompt =
+        factFormat +
+        ' 返回对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接输出紧凑 JSON，无需逐句复述或过度推演。'
+
+      let extracted: {
+        facts: z.infer<typeof factList>
+        uses: { source: string; quote: string }[]
+        proposals: z.infer<typeof proposalItemSchema>[]
+      }
+      let records: RecordFact[]
+
+      if (parts.length >= 3 && text.length >= 3500) {
+        // Long multi-scene chapters: extract per scene with bounded concurrency to keep each reasoning chain short.
+        const concurrency = 2
+        const sceneResults: {
+          extracted: typeof extracted
+          records: RecordFact[]
+        }[] = new Array(parts.length)
+        let nextIdx = 0
+        const worker = async () => {
+          while (true) {
+            const idx = nextIdx++
+            if (idx >= parts.length) break
+            const part = parts[idx]
+            const partSources = buildArchiveSources(predecessors, part.text, allCharacters, 32)
+            const { data } = await call(
+              'archivist',
+              {
+                task: archiveTaskPrompt,
+                characterDirectory: filterDirectory(part.text),
+                parts: [part],
+                sources: partSources,
+              },
+              {
+                maxTokens: 6144,
+                validate: (t) => {
+                  const parsed = archiveAnswerSchema.parse(jsonResult(t))
+                  return {
+                    extracted: parsed,
+                    records: verifyFacts(parsed.facts, [part], cid, revision),
+                  }
+                },
+              },
+            )
+            sceneResults[idx] = data
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(concurrency, parts.length) }, () => worker()))
+        const mergedFacts: z.infer<typeof factList> = []
+        const mergedUses: { source: string; quote: string }[] = []
+        const seenUses = new Set<string>()
+        const mergedProposals: z.infer<typeof proposalItemSchema>[] = []
+        const seenProposals = new Set<string>()
+        const mergedRecords: RecordFact[] = []
+        const seenRecords = new Set<string>()
+        for (const item of sceneResults) {
+          mergedFacts.push(...item.extracted.facts)
+          for (const u of item.extracted.uses) {
+            const key = `${u.source}\0${u.quote}`
+            if (!seenUses.has(key)) {
+              seenUses.add(key)
+              mergedUses.push(u)
+            }
+          }
+          for (const p of item.extracted.proposals ?? []) {
+            const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
+            const key = `${p.kind}\0${nameKey}`
+            if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
+              if (nameKey) seenProposals.add(key)
+              mergedProposals.push(p)
+            }
+          }
+          for (const rec of item.records) {
+            if (!seenRecords.has(rec.id)) {
+              seenRecords.add(rec.id)
+              mergedRecords.push(rec)
+            }
+          }
+        }
+        extracted = { facts: mergedFacts, uses: mergedUses, proposals: mergedProposals }
+        records = mergedRecords
+      } else {
+        const res = await call(
+          'archivist',
+          {
+            task: archiveTaskPrompt,
+            characterDirectory,
+            parts,
+            sources,
+          },
+          {
+            validate: (t) => {
+              const parsed = archiveAnswerSchema.parse(jsonResult(t))
+              return { extracted: parsed, records: verifyFacts(parsed.facts, parts, cid, revision) }
+            },
+          },
+        )
+        extracted = res.data.extracted
+        records = res.data.records
+      }
+      for (const f of records) {
+        if (
+          records.some(
+            (other) =>
+              other.scene === f.scene &&
+              other.kind === f.kind &&
+              other.subject === f.subject &&
+              other.key === f.key &&
+              other.value !== f.value,
+          )
+        )
+          f.status = 'pending'
+      }
+      check()
+      let proposalsCreated = 0
+      transaction(book.db, () => {
+        for (const dep of book.deps(cid))
+          if (!text.includes(String(dep.excerpt)))
+            book.db
+              .prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
+              .run(cid, dep.source, dep.excerpt)
+        for (const dep of extracted.uses)
+          if (text.includes(dep.quote) && sources.some((s) => s.id === dep.source))
+            book.db
+              .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+              .run(cid, dep.source, dep.quote)
+        book.db.prepare('DELETE FROM scene_spans WHERE revision=?').run(revision)
+        markers.forEach((s, i) =>
+          book.db
+            .prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
+            .run(
+              cid,
+              revision,
+              s.id,
+              starts[i],
+              starts[i + 1] ?? text.length,
+              s.pov,
+              s.time,
+              times[i],
+            ),
+        )
+        book.db.prepare('DELETE FROM facts WHERE chapter=? AND revision=?').run(cid, revision)
+        for (const f of records)
+          book.db
+            .prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
+            .run(f.id, cid, revision, f.day, f.status, JSON.stringify(f))
+        book.db
+          .prepare(
+            "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=?",
+          )
+          .run(times.at(-1) ?? null, JSON.stringify(markers), cid)
+      })
+      for (const prop of extracted.proposals ?? []) {
+        try {
+          book.addProposal({
+            kind: prop.kind,
+            mode: prop.mode,
+            chapter: cid,
+            reason: prop.reason,
+            evidence: prop.evidence,
+            data: prop.data,
+          })
+          proposalsCreated++
+        } catch {
+          // Ignore malformed optional proposals so core archive never fails.
+        }
+      }
+      return {
+        revision,
+        accepted: records.filter((f) => f.status === 'accepted').length,
+        pending: records.filter((f) => f.status === 'pending').length,
+        proposals: proposalsCreated,
+        parts: markers,
+      }
+    }
+
+    if (input.kind === 'review') {
+      const text = input.baseText ?? draft.text
+      const chunks = splitReviewChunks(text)
+      const isChunked = chunks.length > 1
+      stage(
+        isChunked ? `连续性与文学审稿（长章分段 · 共 ${chunks.length} 段）` : '连续性与文学审稿',
+      )
+      const chapterWordBudget = resolveChapterWordBudget(book, cid)
+      const allFacts = book.facts(cid)
+      const continuityFacts = compactFacts(
+        allFacts.filter((f) => f.status === 'accepted'),
+        60,
+      )
+      const editorFacts = compactFacts(
+        allFacts.filter((f) => f.status === 'accepted' && f.kind === 'disclosure'),
+        60,
+      )
+      const priorDependencies = book.deps(cid)
+      const actualWords = wordCount(text)
+
+      type ReportItem = z.infer<typeof reports>[number]
+      const alignReportQuotes = (items: ReportItem[], scopeText: string): ReportItem[] => {
+        const aligned: ReportItem[] = []
+        for (const r of items) {
+          const hit =
+            findVerbatimEvidence(scopeText, r.quote) ?? findVerbatimEvidence(text, r.quote)
+          if (!hit) continue
+          aligned.push(hit === r.quote ? r : { ...r, quote: hit })
+        }
+        return aligned
+      }
+
+      const runReviewSlice = async (
+        role: 'editor' | 'continuity',
+        chunk: (typeof chunks)[number],
+      ): Promise<ReportItem[]> => {
+        const taskInstruction = isChunked
+          ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 中真正影响故事成立或阅读体验的明确问题，按影响从重到轻输出 JSON 数组（本段聚焦最关键问题，严禁在思考中逐段复述原文或凑条数），每项含 quote（本段 text 中的逐字原句）、severity（critical、major 或 minor）、type（类别）、issue（问题）、evidence（依据及可用来源）、suggestion（最小修改建议）、edit（allowedEdits 中的一项）。没有问题输出 []。`
+          : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type（类别）、issue（问题）、evidence（依据及可用来源）、suggestion（最小修改建议）、edit（allowedEdits 中的一项）。请聚焦真正影响逻辑成立或阅读体验的明确问题，快速定位后直接输出紧凑 JSON，无需在内部思考中逐段复述原文。没有问题输出 []。'
+
+        const payload: Record<string, unknown> = {
+          task: taskInstruction,
+          allowedEdits: editActions,
+          text: chunk.text,
+          scenes,
+          facts: role === 'continuity' ? continuityFacts : editorFacts,
+          priorDependencies,
+        }
+        if (isChunked) {
+          payload.chunk = {
+            index: chunk.index + 1,
+            total: chunk.total,
+            note: '仅审读本段 text 并引用本段逐字原句；若提供 contextBefore 仅用于理解承接，不要对 contextBefore 报错。',
+          }
+          if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
+        }
+        if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
+          payload.chapterWordBudget = chapterWordBudget
+          payload.actualWords = actualWords
+        }
+        if (role === 'continuity') {
+          const { characterCards: cards, lore: loreEntries, compacted } = buildContinuityAssets(
+            book,
+            cid,
+            chunk.text,
+            scenes,
+          )
+          if (cards.length) payload.characterCards = cards
+          if (loreEntries.length) payload.lore = loreEntries
+          if (notes.world.trim()) payload.world = notes.world.slice(0, 6000)
+          if (compacted)
+            payload.assetHint =
+              '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
+        }
+        const { data: result } = await call(role, payload, {
+          tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+          maxTokens: isChunked ? 16384 : undefined,
+          validate: (t) => reports.parse(jsonResult(t)),
+        })
+        return alignReportQuotes(result, chunk.text)
+      }
+
+      const mergeRoleReports = (lists: ReportItem[][]): ReportItem[] => {
+        const seen = new Set<string>()
+        const merged: ReportItem[] = []
+        for (const list of lists) {
+          for (const item of list) {
+            const key = `${item.quote}\0${item.issue.trim()}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            merged.push(item)
+          }
+        }
+        const rank: Record<string, number> = { critical: 0, major: 1, minor: 2 }
+        merged.sort((a, b) => {
+          const ra = rank[a.severity ?? 'minor'] ?? 2
+          const rb = rank[b.severity ?? 'minor'] ?? 2
+          if (ra !== rb) return ra - rb
+          return text.indexOf(a.quote) - text.indexOf(b.quote)
+        })
+        return merged.slice(0, 80)
+      }
+
+      if (!isChunked) {
+        const [continuity, editor] = await Promise.all([
+          runReviewSlice('continuity', chunks[0]),
+          runReviewSlice('editor', chunks[0]),
+        ])
+        return { continuity, editor }
+      }
+
+      // Long chapters (>5000 chars): run chunked continuity & editor passes with bounded
+      // concurrency to keep reasoning chains short and prevent upstream gateway timeouts.
+      const continuitySlices: ReportItem[][] = Array.from({ length: chunks.length }, () => [])
+      const editorSlices: ReportItem[][] = Array.from({ length: chunks.length }, () => [])
+      const tasks: { role: 'continuity' | 'editor'; chunkIdx: number }[] = []
+      for (let i = 0; i < chunks.length; i++) {
+        tasks.push({ role: 'continuity', chunkIdx: i })
+        tasks.push({ role: 'editor', chunkIdx: i })
+      }
+      const concurrency = 2
+      let nextTask = 0
+      let completedTasks = 0
+      const worker = async () => {
+        while (true) {
+          const idx = nextTask++
+          if (idx >= tasks.length) break
+          const t = tasks[idx]
+          const items = await runReviewSlice(t.role, chunks[t.chunkIdx])
+          if (t.role === 'continuity') continuitySlices[t.chunkIdx] = items
+          else editorSlices[t.chunkIdx] = items
+          completedTasks++
+          stage(`连续性与文学审稿（分段审读 ${completedTasks}/${tasks.length}）`)
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()))
+      return {
+        continuity: mergeRoleReports(continuitySlices),
+        editor: mergeRoleReports(editorSlices),
+      }
+    }
+
+    if (input.kind === 'revise') {
+      const sourceText = input.baseText?.trim() ? input.baseText : draft.text
+      if (!sourceText.trim()) fail(400, '本章正文为空，无法整章修订')
+      const issues = input.issues ?? []
+      if (!issues.length && !input.instruction.trim())
+        fail(400, '请先勾选审稿问题，或在创作意图中填写修订要求')
+      stage(
+        issues.length
+          ? `执笔 · 整章重写（${issues.length} 条问题）`
+          : ch.revision
+            ? '执笔 · 再次修订定稿'
+            : '执笔 · 定向修订整章',
+      )
+      const { payload, usedSources } = buildRevisionPayload(
+        book,
+        cid,
+        scenes,
+        days,
+        sourceText,
+        issues,
+        input.instruction,
+      )
+      const { text } = await call('writer', payload, {
+        stream: true,
+        maxTokens: roleMaxTokens.writer,
+      })
+      check()
+      const excerpt = text.slice(0, 120)
+      const used = excerpt ? usedSources.map((source) => ({ source, excerpt })) : []
+      return {
+        text,
+        used,
+        baseText: draft.text,
+        ...(sourceText !== draft.text ? { sourceText } : {}),
+        issueCount: issues.length,
+        sourceStamp: stamp,
+        plan: ch.scenes,
+      }
+    }
+
+    if (input.kind === 'adjust_length') {
+      const sourceText = input.baseText?.trim() ? input.baseText : draft.text
+      if (!sourceText.trim()) fail(400, '本章正文为空，无法扩写或精简')
+      const budget = resolveChapterWordBudget(book, cid)
+      if (!budget) fail(400, '请先设定全书单章基准字数或本章基准字数')
+      const beforeWords = wordCount(sourceText)
+      const mode: 'expand' | 'condense' =
+        input.lengthMode === 'expand' || input.lengthMode === 'condense'
+          ? input.lengthMode
+          : beforeWords < budget.min
+            ? 'expand'
+            : beforeWords > budget.max
+              ? 'condense'
+              : beforeWords <= budget.target
+                ? 'expand'
+                : 'condense'
+      stage(
+        `执笔 · 一键${mode === 'expand' ? '扩写' : '精简'}（${beforeWords.toLocaleString()} → ${budget.min.toLocaleString()}–${budget.max.toLocaleString()} 字）`,
+      )
+      const { payload, usedSources } = buildLengthAdjustPayload(
+        book,
+        cid,
+        scenes,
+        days,
+        sourceText,
+        budget,
+        beforeWords,
+        mode,
+        input.instruction,
+      )
+      const { text } = await call('writer', payload, {
+        stream: true,
+        maxTokens: roleMaxTokens.writer,
+      })
+      check()
+      const afterWords = wordCount(text)
+      const excerpt = text.slice(0, 120)
+      const used = excerpt ? usedSources.map((source) => ({ source, excerpt })) : []
+      return {
+        text,
+        used,
+        baseText: draft.text,
+        ...(sourceText !== draft.text ? { sourceText } : {}),
+        lengthAdjust: {
+          mode,
+          beforeWords,
+          afterWords,
+          target: budget.target,
+          min: budget.min,
+          max: budget.max,
+          inRange: afterWords >= budget.min && afterWords <= budget.max,
+        },
+        sourceStamp: stamp,
+        plan: ch.scenes,
+      }
+    }
+
+    available(book, cid)
+    if (!scenes.length) fail(400, '请先采用或填写分场计划')
+    if (input.kind === 'rewrite') {
+      const base = input.baseText ?? draft.text
+      if (!input.selection?.trim()) fail(400, '请先选择要修改的段落')
+      const start = input.start ?? base.indexOf(input.selection)
+      if (start < 0 || base.slice(start, start + input.selection.length) !== input.selection)
+        fail(409, '选区已变化')
+      if (input.start === undefined && base.lastIndexOf(input.selection) !== start)
+        fail(409, '原句出现多次，请选中具体段落进行改写')
+      let sceneId = input.scene
+      if (revision) {
+        const segment = book.db
+          .prepare('SELECT id,end FROM scene_spans WHERE revision=? AND start<=? AND end>?')
+          .get(revision, start, start)
+        if (
+          base === book.revision(revision) &&
+          segment &&
+          start + input.selection.length > Number(segment.end)
+        )
+          fail(400, '请在同一场景内选取一段正文')
+        if (segment && scenes.some((s) => s.id === segment.id)) sceneId = String(segment.id)
+      }
+      if (!sceneId && scenes.length === 1) sceneId = scenes[0].id
+      const i = scenes.findIndex((s) => s.id === sceneId)
+      if (i < 0) fail(400, '请指定选区所在场景')
+      stage('选区改写')
+      const { text } = await call(
+        'writer',
+        {
+          material: material(book, cid, scenes[i], days[i]),
+          selection: input.selection,
+          authorInstruction: input.instruction,
+        },
+        { stream: true },
+      )
+      check()
+      return {
+        text,
+        selection: input.selection,
+        start,
+        baseText: base,
+        sourceStamp: stamp,
+        plan: ch.scenes,
+      }
+    }
+
+    const temp: RecordFact[] = []
+    const used: { source: string; excerpt: string }[] = []
+    const outputs: string[] = []
+    for (const [i, scene] of scenes.entries()) {
+      check()
+      stage('执笔 · ' + (i + 1) + ' / ' + scenes.length)
+      if (i) append('\n\n')
+      const sameDayPrev =
+        i > 0 && days[i] !== null && days[i - 1] !== null && days[i] === days[i - 1]
+          ? outputs[i - 1].slice(-360)
+          : ''
+      const pack = material(book, cid, scene, days[i], temp, sameDayPrev, scenes.length)
+      const { text } = await call('writer', pack, { stream: true, maxTokens: roleMaxTokens.writer })
+      outputs.push(text)
+      for (const fact of pack.facts) used.push({ source: fact.source, excerpt: text.slice(0, 120) })
+      if (i < scenes.length - 1) {
+        stage('提取场间衔接')
+        const part = { scene: scene.id, day: days[i], text }
+        const { data: proposed } = await call(
+          'archivist',
+          {
+            task: '以下是候选稿，仅提取临时状态。' + factFormat,
+            parts: [part],
+          },
+          {
+            maxThinkingLevel: 'low',
+            maxTokens: 4096,
+            validate: (t) =>
+              verifyFacts(factList.parse(jsonResult(t)), [part], cid, 'draft:' + rid),
+          },
+        )
+        temp.push(...proposed)
+      }
+    }
+    check()
+    return {
+      text: outputs.join('\n\n'),
+      used,
+      baseText: draft.text,
+      sourceStamp: stamp,
+      plan: ch.scenes,
+    }
+  }
+}

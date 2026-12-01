@@ -1,0 +1,238 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { buildApp } from '../apps/server/app.js'
+import { gateway } from './gateway.js'
+
+test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修 + 方式B并行终审）与路径B（无硬伤跳过自修终审）', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-v2-draft-'))
+  let mode: 'defect_then_clean' | 'clean_first_try' = 'defect_then_clean'
+  let reviewContinuityCalls = 0
+  let reviewEditorCalls = 0
+  let writerRepairCalls = 0
+
+  const mock = await gateway(({ payload }) => {
+    // 1. Planner compiles SceneSpec[] (with parallel tracks: dependsOn: [])
+    if (payload?.task?.includes('beatIds')) {
+      return JSON.stringify([
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          pov: '沈砚',
+          time: '当晚',
+          goal: '在茶馆出示青玉佩试探掌柜',
+          characters: ['沈砚', '掌柜'],
+          topics: ['青玉佩'],
+          visible: ['柜台桌面潮湿，掌柜左手小指有旧疤'],
+          beatIds: ['beat_1'],
+          dependsOn: [],
+        },
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          pov: '陆青',
+          time: '当晚',
+          goal: '在后巷截停报信车夫',
+          characters: ['陆青'],
+          topics: ['密信'],
+          visible: ['巷口灯笼晃动'],
+          beatIds: ['beat_2'],
+          dependsOn: [],
+        },
+      ])
+    }
+
+    // 2. StoryboardCheck
+    if (payload?.storyboards && payload?.draft) {
+      const hasScar = String(payload.draft).includes('旧疤')
+      return JSON.stringify([
+        {
+          beatId: 'beat_1',
+          title: '茶馆试探',
+          priority: 'must_hit',
+          status: hasScar ? 'hit' : 'missed',
+          quote: hasScar ? '掌柜左手小指的旧疤微微一颤。' : '',
+          issue: hasScar ? '已落地' : '遗漏掌柜左手小指旧疤细节',
+          suggestion: hasScar ? '' : '补写掌柜左手小指旧疤的细节动作',
+        },
+        {
+          beatId: 'beat_2',
+          title: '后巷截停',
+          priority: 'optional',
+          status: 'hit',
+          quote: '陆青横刀拦住了马车。',
+          issue: '',
+          suggestion: '',
+        },
+      ])
+    }
+
+    // 3. Continuity & Editor reviews
+    if (payload?.allowedEdits) {
+      const isContinuity = payload?.characterCards !== undefined || payload?.world !== undefined
+      if (isContinuity) {
+        reviewContinuityCalls++
+        if (mode === 'defect_then_clean' && String(payload.text).includes('左手拿刀')) {
+          return JSON.stringify([
+            {
+              quote: '沈砚左手拿刀拍在桌上。',
+              severity: 'critical',
+              type: '身体状态冲突',
+              issue: '沈砚左手骨折未愈，不可能用力拿刀拍桌',
+              evidence: '前章正史记录左手骨折',
+              suggestion: '改为右手放下青玉佩',
+              edit: '修正与本场状态矛盾的动作',
+            },
+          ])
+        }
+        return JSON.stringify([
+          {
+            quote: '沈砚用右手将青玉佩压在案上',
+            severity: 'minor',
+            type: '细节提示',
+            issue: '可顺带交代桌上的茶水已凉',
+            evidence: '夜晚茶馆氛围',
+            suggestion: '补一笔凉茶细节',
+            edit: '调整句式与叙事节奏',
+          },
+        ])
+      } else {
+        reviewEditorCalls++
+        if (String(payload.text).includes('左手拿刀')) {
+          return JSON.stringify([
+            {
+              quote: '沈砚左手拿刀拍在桌上。',
+              severity: 'minor',
+              type: '节奏',
+              issue: '动作略显急促',
+              suggestion: '放缓落手动作',
+              edit: '调整句式与叙事节奏',
+            },
+          ])
+        }
+        return JSON.stringify([
+          {
+            quote: '陆青横刀拦住了马车。',
+            severity: 'minor',
+            type: '画面感',
+            issue: '可增加雨夜声响衬托',
+            suggestion: '补写马蹄溅水声',
+            edit: '调整句式与叙事节奏',
+          },
+        ])
+      }
+    }
+
+    // 4. Writer auto-repair
+    if (payload?.reviewIssues || payload?.draft) {
+      writerRepairCalls++
+      return '雨夜茶馆寂静。沈砚用右手将青玉佩压在案上，掌柜左手小指的旧疤微微一颤。\n\n后巷灯影晃动，陆青横刀拦住了马车。'
+    }
+
+    // 5. Writer scene drafting
+    if (payload?.scene) {
+      if (payload.scene.pov === '沈砚') {
+        if (mode === 'defect_then_clean') {
+          return '雨夜茶馆寂静。沈砚左手拿刀拍在桌上。'
+        }
+        return '雨夜茶馆寂静。沈砚用右手将青玉佩压在案上，掌柜左手小指的旧疤微微一颤。'
+      }
+      return '后巷灯影晃动，陆青横刀拦住了马车。'
+    }
+    return '[]'
+  })
+
+  const { app, library, scheduler } = await buildApp(dir, 'test-password')
+  t.after(async () => {
+    await app.close()
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/login',
+    payload: { password: 'test-password' },
+  })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+  const req = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: unknown) => {
+    const res = await app.inject({ method, url: '/api' + url, headers: { cookie }, payload })
+    assert.equal(res.statusCode, 200, `${method} ${url} failed: ${res.body}`)
+    return res.json()
+  }
+
+  const g = await req('POST', '/settings/gateways', { name: 'G', url: mock.url, protocol: 'chat', maxConcurrency: 4 })
+  await req('POST', '/settings/models', { name: 'M', gateway: g.id, model: 'test-model', prompt: '' })
+  const b = await req('POST', '/books', { title: '玄案录' })
+  const bp = `/books/${b.id}`
+  const ch1 = await req('POST', `${bp}/chapters`, { title: '第一章 雨夜茶馆', volume: '第一卷' })
+  const ch2 = await req('POST', `${bp}/chapters`, { title: '第二章 顺风直通', volume: '第一卷' })
+
+  await req('PUT', `${bp}/chapters/${ch1.id}/storyboard`, {
+    chapterIntent: '双线并进，茶馆试探与后巷截停同时发生',
+    storyboards: [
+      { id: 'beat_1', title: '茶馆试探', detail: '沈砚出示青玉佩，观察掌柜左手小指旧疤', priority: 'must_hit', secretNote: '掌柜真实身份是前朝死士' },
+      { id: 'beat_2', title: '后巷截停', detail: '陆青横刀拦停马车', priority: 'optional' },
+    ],
+  })
+
+  // === Path A: Hard defects trigger 1 round auto-repair + Mode B parallel final review ===
+  mode = 'defect_then_clean'
+  const rA = await req('POST', `${bp}/chapters/${ch1.id}/draft/generate`, {})
+  await scheduler.waitGraph(rA.graphId)
+  const gA = await req('GET', `${bp}/workflows/${rA.graphId}`)
+  assert.equal(gA.status, 'done')
+  assert.equal(gA.summary.repairTriggered, true, '硬伤应触发自修')
+  assert.equal(gA.summary.repairRounds, 1, '自修轮数必须严格为 1')
+  assert.equal(gA.summary.finalReviewRan, true, '方式 B 自修后必须执行并行终审')
+  assert.equal(writerRepairCalls, 1)
+  assert.equal(reviewContinuityCalls, 2, '初审+终审共调用 2 次连续性审稿')
+  assert.equal(reviewEditorCalls, 2, '初审+终审共调用 2 次文学审稿')
+
+  const autoRepairNode = gA.nodes.find((n: any) => n.nodeKey === 'auto_repair')
+  const finalContNode = gA.nodes.find((n: any) => n.nodeKey === 'review_final_continuity')
+  const finalEditNode = gA.nodes.find((n: any) => n.nodeKey === 'review_final_editor')
+  assert.equal(autoRepairNode.status, 'done')
+  assert.equal(finalContNode.status, 'done')
+  assert.equal(finalEditNode.status, 'done')
+
+  // Verify delivered draft fixed the defects and annotations are 100% anchored on the FINAL draft!
+  const book = library.get(b.id)
+  const draft1 = book.draft(book.chapter(ch1.id)).text
+  assert.match(draft1, /沈砚用右手将青玉佩压在案上/)
+  assert.match(draft1, /旧疤/)
+  const anns1 = await req('GET', `${bp}/chapters/${ch1.id}/annotations`)
+  assert.ok(anns1.length >= 2, '终审结果应已挂载为正文批注')
+  for (const a of anns1) {
+    assert.equal(a.stale, false)
+    assert.equal(draft1.slice(a.startOffset, a.endOffset), a.quote, '终审批注必须精准锚定最终初稿原文')
+  }
+
+  // === Path B: Clean initial review skips auto-repair AND skips final review ===
+  reviewContinuityCalls = 0
+  reviewEditorCalls = 0
+  writerRepairCalls = 0
+  mode = 'clean_first_try'
+
+  await req('PUT', `${bp}/chapters/${ch2.id}/storyboard`, {
+    chapterIntent: '一次性写好，无硬伤',
+    storyboards: [
+      { id: 'beat_1', title: '茶馆试探', detail: '沈砚出示青玉佩，观察掌柜左手小指旧疤', priority: 'must_hit' },
+    ],
+  })
+
+  const rB = await req('POST', `${bp}/chapters/${ch2.id}/draft/generate`, {})
+  await scheduler.waitGraph(rB.graphId)
+  const gB = await req('GET', `${bp}/workflows/${rB.graphId}`)
+  assert.equal(gB.status, 'done')
+  assert.equal(gB.summary.repairTriggered, false)
+  assert.equal(gB.summary.repairRounds, 0)
+  assert.equal(gB.summary.finalReviewRan, false)
+  assert.equal(writerRepairCalls, 0, '无硬伤不应触发自修')
+  assert.equal(reviewContinuityCalls, 1, '无硬伤不应重复终审，直接复用初审')
+  assert.equal(reviewEditorCalls, 1)
+  assert.equal(gB.nodes.find((n: any) => n.nodeKey === 'auto_repair').status, 'skipped')
+  assert.equal(gB.nodes.find((n: any) => n.nodeKey === 'review_final_continuity').status, 'skipped')
+  const anns2 = await req('GET', `${bp}/chapters/${ch2.id}/annotations`)
+  assert.ok(anns2.length >= 2, '无硬伤直通时初审建议应直接挂载为正文批注')
+})

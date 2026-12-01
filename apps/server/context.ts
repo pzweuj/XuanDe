@@ -1,0 +1,1036 @@
+import { wordCount, type Book } from './storage.js'
+import {
+  buildAliasMap,
+  filterFacts,
+  type CharacterProfile,
+  type Fact,
+  type LoreProfile,
+  type RecordFact,
+  type Scene,
+} from './story.js'
+import { fail, hash } from './util.js'
+
+export function stripEmpty<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue
+    if (typeof v === 'string' && !v.trim()) continue
+    if (Array.isArray(v) && v.length === 0) continue
+    out[k] = v
+  }
+  return out
+}
+
+export function compactFacts(
+  records: (RecordFact & { chapterTitle?: string })[],
+  maxCount = 80,
+) {
+  const latest = new Map<string, RecordFact & { chapterTitle?: string }>()
+  const events: (RecordFact & { chapterTitle?: string })[] = []
+  for (const f of records) {
+    if (f.status === 'rejected') continue
+    if (f.kind === 'event' || f.kind === 'disclosure') {
+      events.push(f)
+      continue
+    }
+    const owner = f.kind === 'possession' ? '' : f.subject
+    latest.set(JSON.stringify([f.kind, owner, f.key]), f)
+  }
+  const active = [...latest.values()].filter((f) => f.action !== 'end')
+  const merged = [...active, ...events].slice(-maxCount)
+  return merged.map((f) =>
+    stripEmpty({
+      id: f.id,
+      chapter: f.chapterTitle ?? f.chapter,
+      kind: f.kind,
+      subject: f.subject,
+      key: f.key,
+      value: f.value,
+      audience: f.audience === 'private' ? 'private' : undefined,
+      day: f.day,
+      status: f.status !== 'accepted' ? f.status : undefined,
+      evidence: f.evidence.length > 100 ? f.evidence.slice(0, 100) + '…' : f.evidence,
+    }),
+  )
+}
+
+export function buildPlannerPayload(
+  book: Book,
+  cid: string,
+  params: {
+    task: string
+    intent: string
+    scenes: Scene[]
+    history: { author: string; reply: string }[]
+    previous: string
+    compactBudget?: number
+  },
+) {
+  const ch = book.chapter(cid)
+  const rawNotes = book.notes()
+  // Omit writer-only style and empty notes fields to avoid wasting planner tokens.
+  const notes = stripEmpty({
+    world: rawNotes.world,
+    outline: rawNotes.outline,
+    characters: rawNotes.characters,
+    notes: rawNotes.notes,
+  })
+  const volumeSummary = book.volumes().find((v) => v.name === ch.volume)?.summary ?? ''
+  const chapterOutline = book.chapterOutline(cid)
+  const allCharacters = book.characters().map(({ id: _id, version: _v, ...profile }) => profile)
+  const allLore = book.lore().map(({ id: _id, version: _v, ...entry }) => entry)
+  const priorFacts = compactFacts(book.facts(cid))
+
+  const focusText = [
+    volumeSummary,
+    chapterOutline,
+    params.intent,
+    params.previous.slice(-1200),
+    ...params.scenes.flatMap((s) => [s.pov, s.goal, ...s.characters, ...s.topics, ...s.visible]),
+  ].join(' ')
+
+  const budget = params.compactBudget ?? 14_000
+  const rawSize =
+    JSON.stringify(allCharacters).length +
+    JSON.stringify(allLore).length +
+    JSON.stringify(priorFacts).length
+
+  const compactChar = (c: CharacterProfile) =>
+    stripEmpty({
+      name: c.name,
+      aliases: c.aliases,
+      role: c.role,
+      faction: c.faction,
+      status: c.status !== 'active' ? c.status : undefined,
+      identity: c.identity,
+    })
+  const compactLore = (l: LoreProfile) =>
+    stripEmpty({
+      title: l.title,
+      category: l.category,
+      aliases: l.aliases,
+      visibility: l.visibility,
+      summary: l.summary || l.content.slice(0, 180),
+    })
+
+  const shouldCompact = rawSize > budget
+  const characterCards = allCharacters.map((c) => {
+    const mentioned =
+      !shouldCompact || [c.name, ...c.aliases].some((n) => n && focusText.includes(n))
+    return mentioned ? stripEmpty(c as unknown as Record<string, unknown>) : compactChar(c)
+  })
+  const lore = allLore.map((l) => {
+    const mentioned =
+      !shouldCompact || [l.title, ...l.aliases, ...l.tags].some((t) => t && focusText.includes(t))
+    return mentioned ? stripEmpty(l as unknown as Record<string, unknown>) : compactLore(l)
+  })
+
+  // Trim discussion history smoothly (keep latest 8 turns, cap older replies).
+  const trimmedHistory = params.history.slice(-8).map((h, i, arr) => ({
+    author: h.author,
+    reply: i < arr.length - 3 && h.reply.length > 600 ? h.reply.slice(0, 600) + '…' : h.reply,
+  }))
+
+  // Static book-level fields come FIRST to maximize LLM prompt-prefix cache hit rate;
+  // volatile per-request fields (history, intent, task) come LAST.
+  const payload: Record<string, unknown> = {
+    notes,
+  }
+  if (volumeSummary) payload.volumeSummary = volumeSummary
+  if (characterCards.length) payload.characterCards = characterCards
+  if (lore.length) payload.lore = lore
+  if (shouldCompact) {
+    payload.assetHint =
+      '未在当前章直接提及的人物与词条已自动压缩为索引，需要完整设定时请调用 get_character 或 get_lore。'
+  }
+  payload.chapterOutline = chapterOutline
+  const chapterWordBudget = resolveChapterWordBudget(book, cid)
+  if (chapterWordBudget) {
+    payload.chapterWordBudget = {
+      ...chapterWordBudget,
+      guide: `本章基准 ${chapterWordBudget.target} 字，允许上下浮动 ${chapterWordBudget.tolerancePct}%（${chapterWordBudget.min}–${chapterWordBudget.max} 字）。请合理控制分场数量，并为每场填写 targetWords，使各场 targetWords 之和落在允许区间内。`,
+    }
+  }
+  payload.priorFacts = priorFacts
+  if (params.scenes.length) payload.scenes = params.scenes
+  if (params.previous) payload.previous = params.previous.slice(-1800)
+  if (trimmedHistory.length) payload.history = trimmedHistory
+  payload.intent = params.intent
+  payload.task = params.task
+  return payload
+}
+
+export interface WordBudget {
+  target: number
+  tolerancePct: number
+  min: number
+  max: number
+  source: 'chapter' | 'book'
+}
+
+export function resolveChapterWordBudget(book: Book, cid: string): WordBudget | null {
+  const ch = book.chapter(cid)
+  const meta = book.bookMeta()
+  const target =
+    ch.targetWords && ch.targetWords > 0
+      ? ch.targetWords
+      : meta.chapterTargetWords > 0
+        ? meta.chapterTargetWords
+        : 0
+  if (!target) return null
+  const tolerancePct = meta.chapterWordTolerance
+  return {
+    target,
+    tolerancePct,
+    min: Math.max(100, Math.round((target * (100 - tolerancePct)) / 100)),
+    max: Math.round((target * (100 + tolerancePct)) / 100),
+    source: ch.targetWords && ch.targetWords > 0 ? 'chapter' : 'book',
+  }
+}
+
+export function resolveSceneWordBudget(
+  book: Book,
+  cid: string,
+  scene: Scene,
+  sceneCount = 1,
+) {
+  const chapterBudget = resolveChapterWordBudget(book, cid)
+  const tolerancePct = chapterBudget?.tolerancePct ?? book.bookMeta().chapterWordTolerance
+  const target =
+    scene.targetWords && scene.targetWords > 0
+      ? scene.targetWords
+      : chapterBudget
+        ? Math.max(150, Math.round(chapterBudget.target / Math.max(1, sceneCount)))
+        : 0
+  if (!target) return null
+  return {
+    target,
+    tolerancePct,
+    min: Math.max(100, Math.round((target * (100 - tolerancePct)) / 100)),
+    max: Math.round((target * (100 + tolerancePct)) / 100),
+    ...(chapterBudget
+      ? {
+          chapterTarget: chapterBudget.target,
+          chapterMin: chapterBudget.min,
+          chapterMax: chapterBudget.max,
+        }
+      : {}),
+  }
+}
+
+export function buildContinuityAssets(
+  book: Book,
+  cid: string,
+  text: string,
+  scenes: Scene[],
+  compactBudget = 12_000,
+) {
+  const allCharacters = book.characters().map(({ id: _id, version: _v, ...profile }) => profile)
+  const allLore = book.lore().map(({ id: _id, version: _v, ...entry }) => entry)
+  const focus = [
+    text,
+    ...scenes.flatMap((s) => [s.pov, s.goal, ...s.characters, ...s.topics]),
+  ].join(' ')
+  const rawSize = JSON.stringify(allCharacters).length + JSON.stringify(allLore).length
+  const shouldCompact = rawSize > compactBudget
+
+  const characterCards = allCharacters.map((c) => {
+    const mentioned = !shouldCompact || [c.name, ...c.aliases].some((n) => n && focus.includes(n))
+    return mentioned
+      ? stripEmpty(c as unknown as Record<string, unknown>)
+      : stripEmpty({
+          name: c.name,
+          aliases: c.aliases,
+          role: c.role,
+          status: c.status,
+          faction: c.faction,
+          identity: c.identity,
+        })
+  })
+  const lore = allLore.map((l) => {
+    const mentioned =
+      !shouldCompact || [l.title, ...l.aliases, ...l.tags].some((t) => t && focus.includes(t))
+    return mentioned
+      ? stripEmpty(l as unknown as Record<string, unknown>)
+      : stripEmpty({
+          title: l.title,
+          category: l.category,
+          visibility: l.visibility,
+          summary: l.summary || l.content.slice(0, 160),
+        })
+  })
+  return { characterCards, lore, compacted: shouldCompact }
+}
+
+export function buildChiefPayload(
+  book: Book,
+  cid: string,
+  params: {
+    author: string
+    scenes: Scene[]
+    hasDraft: boolean
+    task: string
+  },
+) {
+  const ch = book.chapter(cid)
+  const meta = book.bookMeta()
+  const rawNotes = book.notes()
+  const volumeSummary = book.volumes().find((v) => v.name === ch.volume)?.summary ?? ''
+  const chapterIndex = book.chapterSummaries().map((c) => ({
+    title: c.title,
+    volume: c.volume,
+    archive: c.archive,
+    words: c.wordCount,
+    scenes: c.sceneCount,
+    hasOutline: c.hasOutline,
+  }))
+  const characterIndex = book.characters().map((c) =>
+    stripEmpty({
+      name: c.name,
+      role: c.role,
+      faction: c.faction,
+      status: c.status !== 'active' ? c.status : undefined,
+    }),
+  )
+  const loreIndex = book.lore().map((l) =>
+    stripEmpty({
+      title: l.title,
+      category: l.category,
+      visibility: l.visibility,
+    }),
+  )
+  const chaptersById = new Map(book.chapters().map((c) => [c.id, c.title]))
+  const chiefMemory = book.db
+    .prepare(
+      "SELECT chapter,input,result FROM runs WHERE kind='coordinate' AND status='done' ORDER BY rowid DESC LIMIT 8",
+    )
+    .all()
+    .reverse()
+    .map((r) => {
+      const inp = JSON.parse(String(r.input))
+      const res = r.result ? JSON.parse(String(r.result)) : {}
+      return stripEmpty({
+        chapter: chaptersById.get(String(r.chapter)) ?? '',
+        author: String(inp.instruction ?? '').slice(0, 160),
+        action: res.delegatedKind,
+        brief: res.brief,
+        reason: res.reason,
+      })
+    })
+
+  // Static book-level overview FIRST (prefix-cache friendly across turns),
+  // editorial memory & current request LAST.
+  const payload: Record<string, unknown> = {
+    book: stripEmpty({
+      title: book.title,
+      genre: meta.genre,
+      synopsis: meta.synopsis,
+      outline: rawNotes.outline ? rawNotes.outline.slice(0, 4000) : undefined,
+      worldSummary: rawNotes.world ? rawNotes.world.slice(0, 1500) : undefined,
+    }),
+    chapterIndex,
+  }
+  if (volumeSummary) payload.volumeSummary = volumeSummary
+  if (characterIndex.length) payload.characterIndex = characterIndex
+  if (loreIndex.length) payload.loreIndex = loreIndex
+  if (chiefMemory.length) payload.chiefMemory = chiefMemory
+  payload.chapter = ch.title
+  payload.chapterOutline = book.chapterOutline(cid)
+  const chapterWordBudget = resolveChapterWordBudget(book, cid)
+  if (chapterWordBudget) payload.chapterWordBudget = chapterWordBudget
+  payload.scenes = params.scenes
+  payload.hasDraft = params.hasDraft
+  payload.author = params.author
+  payload.task = params.task
+  return payload
+}
+
+export function material(
+  book: Book,
+  cid: string,
+  scene: Scene,
+  day: number | null,
+  extra: RecordFact[] = [],
+  previousExcerpt = '',
+  sceneCount?: number,
+) {
+  const records = book.facts(cid)
+  const cards = book.characters()
+  const canonical = buildAliasMap(cards)
+  const norm = (name: string) => canonical.get(name.trim()) ?? name.trim()
+  const present = new Set([norm(scene.pov), ...scene.characters.map(norm)])
+
+  // Strictly expose ONLY observable public traits to the writer. Never expose background/secrets/motivation/relationships.
+  const characters = cards
+    .filter((c) => present.has(c.name))
+    .map((c) => {
+      const entry: Record<string, unknown> = { name: c.name }
+      if (c.aliases.length) entry.aliases = c.aliases
+      if (c.identity.trim()) entry.identity = c.identity.trim()
+      if (c.appearance.trim()) entry.appearance = c.appearance.trim()
+      if (c.personality.trim()) entry.personality = c.personality.trim()
+      return entry
+    })
+    .filter((entry) => Object.keys(entry).length > 1)
+
+  // Strictly expose ONLY public lore entries explicitly relevant to the scene's goal, topics, or visible clues.
+  const terms = [scene.goal, ...scene.topics, ...scene.visible].join(' ')
+  const lore = book
+    .lore()
+    .filter(
+      (l) =>
+        l.visibility === 'public' &&
+        ([l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && terms.includes(k.trim()))),
+    )
+    .map((l) => ({
+      title: l.title,
+      category: l.category,
+      summary: l.summary || l.content.slice(0, 300),
+    }))
+
+  const scenePack: Record<string, unknown> = {
+    pov: scene.pov,
+    time: scene.time,
+    goal: scene.goal,
+    characters: scene.characters,
+    visible: scene.visible,
+  }
+  const count = sceneCount ?? Math.max(1, (JSON.parse(book.chapter(cid).scenes) as Scene[]).length)
+  const wordBudget = resolveSceneWordBudget(book, cid, scene, count)
+  if (wordBudget) {
+    scenePack.targetWords = wordBudget.target
+    scenePack.wordBudget = {
+      target: wordBudget.target,
+      min: wordBudget.min,
+      max: wordBudget.max,
+      tolerancePct: wordBudget.tolerancePct,
+      guide: `本场基准约 ${wordBudget.target} 字，允许范围 ${wordBudget.min}–${wordBudget.max} 字（±${wordBudget.tolerancePct}%），请紧扣该篇幅控制节奏。`,
+    }
+  }
+  if (scene.tone?.trim()) scenePack.tone = scene.tone.trim()
+
+  const pack: Record<string, unknown> = {
+    scene: scenePack,
+    facts: filterFacts([...records, ...extra], scene, day, canonical),
+  }
+  if (characters.length) pack.characters = characters
+  if (lore.length) pack.lore = lore
+  if (previousExcerpt.trim()) pack.previousExcerpt = previousExcerpt.trim()
+  return pack as {
+    scene: { pov: string; time: string; goal: string; characters: string[]; visible: string[] }
+    facts: ReturnType<typeof filterFacts>
+    characters?: Record<string, unknown>[]
+    lore?: { title: string; category: string; summary: string }[]
+    previousExcerpt?: string
+  }
+}
+
+export interface ReviseIssueInput {
+  source: 'continuity' | 'editor'
+  quote: string
+  severity?: 'critical' | 'major' | 'minor'
+  type?: string
+  issue: string
+  evidence?: string
+  suggestion: string
+  edit?: string
+}
+
+function collectIsolatedChapterContext(
+  book: Book,
+  cid: string,
+  scenes: Scene[],
+  days: (number | null)[],
+  sourceText: string,
+) {
+  const sceneMaterials: Record<string, unknown>[] = []
+  const charMap = new Map<string, Record<string, unknown>>()
+  const loreMap = new Map<string, { title: string; category: string; summary: string }>()
+  const usedSources = new Set<string>()
+
+  if (scenes.length) {
+    for (let i = 0; i < scenes.length; i++) {
+      const pack = material(book, cid, scenes[i], days[i] ?? null, [], '', scenes.length)
+      sceneMaterials.push({
+        index: i + 1,
+        ...pack.scene,
+        ...(pack.facts.length ? { facts: pack.facts } : {}),
+      })
+      for (const fact of pack.facts) usedSources.add(fact.source)
+      for (const c of pack.characters ?? []) {
+        const name = String(c.name ?? '')
+        if (name && !charMap.has(name)) charMap.set(name, c)
+      }
+      for (const l of pack.lore ?? []) {
+        if (l.title && !loreMap.has(l.title)) loreMap.set(l.title, l)
+      }
+    }
+  }
+  // Always supplement with public observable character traits and public lore mentioned in sourceText
+  // (covers imported/auto-archived chapters whose scene markers lack detailed characters/topics),
+  // while strictly keeping secrets/backgrounds isolated.
+  for (const c of book.characters()) {
+    if (charMap.has(c.name)) continue
+    const mentioned = [c.name, ...c.aliases].some((n) => n.trim() && sourceText.includes(n.trim()))
+    if (!mentioned) continue
+    const entry: Record<string, unknown> = { name: c.name }
+    if (c.aliases.length) entry.aliases = c.aliases
+    if (c.identity.trim()) entry.identity = c.identity.trim()
+    if (c.appearance.trim()) entry.appearance = c.appearance.trim()
+    if (c.personality.trim()) entry.personality = c.personality.trim()
+    if (Object.keys(entry).length > 1) charMap.set(c.name, entry)
+  }
+  for (const l of book.lore()) {
+    if (l.visibility !== 'public' || loreMap.has(l.title)) continue
+    const mentioned = [l.title, ...l.aliases, ...l.tags].some(
+      (k) => k.trim() && sourceText.includes(k.trim()),
+    )
+    if (!mentioned) continue
+    loreMap.set(l.title, {
+      title: l.title,
+      category: l.category,
+      summary: l.summary || l.content.slice(0, 300),
+    })
+  }
+
+  return { sceneMaterials, charMap, loreMap, usedSources }
+}
+
+export function buildRevisionPayload(
+  book: Book,
+  cid: string,
+  scenes: Scene[],
+  days: (number | null)[],
+  sourceText: string,
+  issues: ReviseIssueInput[],
+  instruction = '',
+) {
+  const ch = book.chapter(cid)
+  const chapterWordBudget = resolveChapterWordBudget(book, cid)
+  const { sceneMaterials, charMap, loreMap, usedSources } = collectIsolatedChapterContext(
+    book,
+    cid,
+    scenes,
+    days,
+    sourceText,
+  )
+
+  const reviewIssues = issues.map((item, idx) =>
+    stripEmpty({
+      index: idx + 1,
+      source: item.source === 'continuity' ? '连续性审稿' : '文学审稿',
+      severity: item.severity,
+      type: item.type,
+      quote: item.quote,
+      issue: item.issue,
+      evidence: item.evidence,
+      suggestion: item.suggestion,
+      edit: item.edit,
+    }),
+  )
+
+  const actualWords = wordCount(sourceText)
+  let wordDirective = ''
+  if (chapterWordBudget) {
+    if (actualWords < chapterWordBudget.min) {
+      const gap = Math.max(100, chapterWordBudget.target - actualWords)
+      wordDirective = `【篇幅硬约束】当前原稿约 ${actualWords} 字，低于设定字数区间（${chapterWordBudget.min}–${chapterWordBudget.max} 字，基准约 ${chapterWordBudget.target} 字，约差 ${gap} 字）。请在落实修订的同时，顺带通过充实具体动作细节、环境感官质感、人物对白交锋与场景张力自然扩足篇幅，使最终成品字数一次性落入 ${chapterWordBudget.min}–${chapterWordBudget.max} 字区间（贴近 ${chapterWordBudget.target} 字），严禁空洞比喻、同义反复或注水凑字。`
+    } else if (actualWords > chapterWordBudget.max) {
+      const excess = Math.max(100, actualWords - chapterWordBudget.target)
+      wordDirective = `【篇幅硬约束】当前原稿约 ${actualWords} 字，超出设定字数区间（${chapterWordBudget.min}–${chapterWordBudget.max} 字，基准约 ${chapterWordBudget.target} 字，约超出 ${excess} 字）。请在落实修订的同时，删减重复解释、冗长心理铺垫与拖沓过渡来收紧节奏，使最终成品字数一次性落回 ${chapterWordBudget.min}–${chapterWordBudget.max} 字区间（贴近 ${chapterWordBudget.target} 字），完整保留核心事件与人物神韵。`
+    } else {
+      wordDirective = `【篇幅约束】当前原稿约 ${actualWords} 字，已位于设定区间（${chapterWordBudget.min}–${chapterWordBudget.max} 字，基准约 ${chapterWordBudget.target} 字）。重写后请保持成品字数稳定落在该区间内并贴近 ${chapterWordBudget.target} 字，切勿因修改导致字数大幅缩水或过度膨胀。`
+    }
+  }
+
+  const isDirectRevision = reviewIssues.length === 0
+  const baseTask = isDirectRevision
+    ? `请以本章现有${ch.revision ? '定稿' : '工作稿'}正文为底本，严格落实作者的修订要求（authorInstruction），输出修订后的完整章节正文。保留未被要求改动的情节顺序、人物状态、事实依据与视角边界；不要只输出局部修改片段，也不要附带任何说明或回复，直接输出可直接替换正文的完整章节文本。`
+    : '根据审稿确认的问题清单，对本章全文进行一次性完整重写。逐条落实所有已勾选的修订问题，通盘理顺段落顺序、场景衔接、视角边界与叙事节奏；保留原稿未被质疑的有效情节，不要只输出局部片段，也不要附带说明或审稿回复，只输出可直接替换工作稿的完整章节正文。'
+
+  const payload: Record<string, unknown> = {
+    task: wordDirective ? `${baseTask}\n\n${wordDirective}` : baseTask,
+    chapter: ch.title,
+    draft: sourceText,
+  }
+  if (reviewIssues.length) payload.reviewIssues = reviewIssues
+  if (instruction.trim()) payload.authorInstruction = instruction.trim()
+  if (chapterWordBudget) {
+    payload.chapterWordBudget = {
+      ...chapterWordBudget,
+      actualWords,
+      status:
+        actualWords < chapterWordBudget.min
+          ? 'under'
+          : actualWords > chapterWordBudget.max
+            ? 'over'
+            : 'ok',
+      guide: wordDirective,
+    }
+  }
+  if (sceneMaterials.length) payload.scenes = sceneMaterials
+  if (charMap.size) payload.characters = [...charMap.values()]
+  if (loreMap.size) payload.lore = [...loreMap.values()]
+
+  return { payload, usedSources: [...usedSources] }
+}
+
+export function buildLengthAdjustPayload(
+  book: Book,
+  cid: string,
+  scenes: Scene[],
+  days: (number | null)[],
+  sourceText: string,
+  budget: WordBudget,
+  actualWords: number,
+  mode: 'expand' | 'condense',
+  instruction = '',
+) {
+  const ch = book.chapter(cid)
+  const { sceneMaterials, charMap, loreMap, usedSources } = collectIsolatedChapterContext(
+    book,
+    cid,
+    scenes,
+    days,
+    sourceText,
+  )
+  const deltaWords =
+    mode === 'expand'
+      ? Math.max(100, budget.target - actualWords)
+      : Math.max(100, actualWords - budget.target)
+
+  const task =
+    mode === 'expand'
+      ? `请将本章现有正文（当前约 ${actualWords} 字）自然扩写至目标字数区间 ${budget.min}–${budget.max} 字（基准目标约 ${budget.target} 字，约需净增 ${deltaWords} 字）。通过充实动作细节、环境感官、人物对白交锋、停顿留白与场景张力来丰满篇幅，严禁空洞比喻、同义反复或 AI 腔注水，也不得违背原有情节脉络、人物设定与视角边界。直接输出完整章节正文，不附任何解释、标题或字数说明。`
+      : `请将本章现有正文（当前约 ${actualWords} 字）精准精简至目标字数区间 ${budget.min}–${budget.max} 字（基准目标约 ${budget.target} 字，约需净减 ${deltaWords} 字）。通过删减重复解释、冗长心理铺垫、无效修饰与拖沓过渡来收紧节奏、提高叙事密度，完整保留所有核心事件、伏笔线索、物品交接、视角信息差与人物神韵，切忌写成大纲提要。直接输出完整章节正文，不附任何解释、标题或字数说明。`
+
+  const payload: Record<string, unknown> = {
+    task,
+    chapter: ch.title,
+    draft: sourceText,
+    lengthAdjust: {
+      mode,
+      actualWords,
+      target: budget.target,
+      min: budget.min,
+      max: budget.max,
+      tolerancePct: budget.tolerancePct,
+      suggestedDelta: mode === 'expand' ? deltaWords : -deltaWords,
+    },
+    chapterWordBudget: {
+      ...budget,
+      guide: `最终成品字数请务必落在 ${budget.min}–${budget.max} 字之间，并尽量贴近基准 ${budget.target} 字。`,
+    },
+  }
+  if (instruction.trim()) payload.authorInstruction = instruction.trim()
+  if (sceneMaterials.length) payload.scenes = sceneMaterials
+  if (charMap.size) payload.characters = [...charMap.values()]
+  if (loreMap.size) payload.lore = [...loreMap.values()]
+
+  return { payload, usedSources: [...usedSources] }
+}
+export function available(book: Book, cid: string) {
+  book.sync()
+  const missing = book.earlier(cid).filter((c) => c.archive !== 'ready')
+  if (missing.length) fail(409, '请先归档或重建：' + missing.map((c) => c.title).join('、'))
+}
+export function sourceStamp(book: Book, cid: string) {
+  book.sync()
+  return hash(
+    JSON.stringify(book.earlier(cid).map((c) => [c.id, c.revision, c.archive, c.endDay])) +
+      JSON.stringify(book.facts(cid)),
+  )
+}
+export function buildArchiveSources(
+  records: RecordFact[],
+  text: string,
+  characters: Pick<CharacterProfile, 'name' | 'aliases'>[] = [],
+  maxCount = 48,
+) {
+  const canonical = buildAliasMap(characters)
+  const aliasesByCanonical = new Map<string, string[]>()
+  for (const c of characters) {
+    aliasesByCanonical.set(c.name, [c.name, ...(c.aliases ?? []).filter((a) => a.trim())])
+  }
+  const norm = (name: string) => canonical.get(name.trim()) ?? name.trim()
+
+  const latest = new Map<string, RecordFact>()
+  const events: RecordFact[] = []
+  for (const f of records) {
+    if (f.status !== 'accepted') continue
+    if (f.kind === 'event' || f.kind === 'disclosure') {
+      events.push(f)
+      continue
+    }
+    const subj = norm(f.subject)
+    const owner = f.kind === 'possession' ? '' : subj
+    latest.set(JSON.stringify([f.kind, owner, f.key]), f)
+  }
+
+  const matchesText = (f: RecordFact) => {
+    if (f.subject && text.includes(f.subject)) return true
+    const canon = norm(f.subject)
+    if (canon && text.includes(canon)) return true
+    const aliases = aliasesByCanonical.get(canon)
+    if (aliases?.some((a) => a && text.includes(a))) return true
+    return f.topics.some((t) => t.trim() && text.includes(t.trim()))
+  }
+
+  const activeStates = [...latest.values()].filter((f) => f.action !== 'end' && matchesText(f))
+  const matchedEvents = events.filter(matchesText)
+
+  const stateBudget = Math.min(
+    activeStates.length,
+    Math.max(Math.floor(maxCount * 0.7), maxCount - matchedEvents.length),
+  )
+  const selectedStates = activeStates.slice(-stateBudget)
+  const eventBudget = Math.max(0, maxCount - selectedStates.length)
+  const selectedEvents = matchedEvents.slice(-eventBudget)
+
+  return [...selectedStates, ...selectedEvents].map((f) => ({
+    id: f.id,
+    state: f.value,
+    subject: f.subject,
+  }))
+}
+
+const PUNCT_MAP: Record<string, string> = {
+  '“': '"',
+  '”': '"',
+  '「': '"',
+  '」': '"',
+  '『': '"',
+  '』': '"',
+  '‘': "'",
+  '’': "'",
+  '，': ',',
+  '。': '.',
+  '！': '!',
+  '？': '?',
+  '：': ':',
+  '；': ';',
+  '（': '(',
+  '）': ')',
+  '—': '-',
+  '–': '-',
+  '－': '-',
+  '、': ',',
+}
+
+function findNormalizedSpan(text: string, target: string, normalizePunct: boolean): string | null {
+  let needle = ''
+  for (let i = 0; i < target.length; i++) {
+    const ch = target[i]
+    if (/\s/.test(ch)) continue
+    needle += normalizePunct ? (PUNCT_MAP[ch] ?? ch) : ch
+  }
+  if (needle.length < 4) return null
+  let norm = ''
+  const map: number[] = []
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (/\s/.test(ch)) continue
+    norm += normalizePunct ? (PUNCT_MAP[ch] ?? ch) : ch
+    map.push(i)
+  }
+  const idx = norm.indexOf(needle)
+  if (idx < 0) return null
+  return text.slice(map[idx], map[idx + needle.length - 1] + 1)
+}
+
+export interface ArchiveSegment {
+  start: string
+  time: string
+  pov: string
+}
+
+function findSegmentStartInText(
+  text: string,
+  rawStart: string,
+  fromIndex: number,
+): { pos: number; len: number } | null {
+  const slice = text.slice(fromIndex)
+  if (!rawStart || !slice) return null
+
+  const exact = slice.indexOf(rawStart)
+  if (exact >= 0) return { pos: fromIndex + exact, len: rawStart.length }
+
+  const cleaned = rawStart
+    .trim()
+    .replace(/^[「『“"'《]+|[」』”"'》]+$/g, '')
+    .replace(/(?:……|\.{3,}|…)+$/g, '')
+    .trim()
+  if (!cleaned) return null
+
+  if (cleaned.length >= 2) {
+    const cleanIdx = slice.indexOf(cleaned)
+    if (cleanIdx >= 0) return { pos: fromIndex + cleanIdx, len: cleaned.length }
+  }
+
+  for (const normalizePunct of [false, true]) {
+    const span = findNormalizedSpan(slice, cleaned, normalizePunct)
+    if (span) {
+      const idx = slice.indexOf(span)
+      if (idx >= 0) return { pos: fromIndex + idx, len: span.length }
+    }
+  }
+
+  const noSpace = cleaned.replace(/\s+/g, '')
+  for (const prefixLen of [16, 10, 6]) {
+    if (noSpace.length <= prefixLen) continue
+    const prefix = noSpace.slice(0, prefixLen)
+    const span = findNormalizedSpan(slice, prefix, true)
+    if (span) {
+      const idx = slice.indexOf(span)
+      if (idx >= 0) return { pos: fromIndex + idx, len: span.length }
+    }
+  }
+
+  return null
+}
+
+export function resolveArchiveSegments(
+  text: string,
+  segments: ArchiveSegment[],
+): { segments: ArchiveSegment[]; starts: number[] } {
+  const resolvedSegments: ArchiveSegment[] = []
+  const starts: number[] = []
+  let cursor = 0
+  let missedCount = 0
+
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i]
+    const hit = findSegmentStartInText(text, s.start, cursor)
+    if (i === 0) {
+      if (!hit) {
+        fail(422, `场景开头与定稿不匹配，未在正文找到首场开头：「${s.start.slice(0, 40)}」`)
+      }
+      const leading = text.slice(0, hit.pos).trim()
+      if (leading.length > 160) {
+        fail(
+          422,
+          `第一场开头偏离正文起始位置过多（前文漏掉 ${leading.length} 字），请从正文首句开始`,
+        )
+      }
+      resolvedSegments.push(s)
+      starts.push(leading ? 0 : hit.pos)
+      cursor = hit.pos + Math.max(1, hit.len)
+      continue
+    }
+
+    if (hit && hit.pos > (starts.at(-1) ?? -1)) {
+      resolvedSegments.push(s)
+      starts.push(hit.pos)
+      cursor = hit.pos + Math.max(1, hit.len)
+    } else {
+      missedCount++
+    }
+  }
+
+  if (
+    segments.length >= 2 &&
+    missedCount > 0 &&
+    resolvedSegments.length < Math.ceil(segments.length / 2)
+  ) {
+    fail(
+      422,
+      `场景开头与定稿不匹配（${segments.length} 个分场中有 ${missedCount} 处开头无法在正文定位）`,
+    )
+  }
+
+  return { segments: resolvedSegments, starts }
+}
+
+export function findVerbatimEvidence(text: string, evidence: string): string | null {
+  if (!evidence) return null
+  if (text.includes(evidence)) return evidence
+  const trimmed = evidence.trim()
+  if (!trimmed) return null
+  if (text.includes(trimmed)) return trimmed
+  const trimmedCompact = findNormalizedSpan(text, trimmed, false)
+  if (trimmedCompact) return trimmedCompact
+  const trimmedPunct = findNormalizedSpan(text, trimmed, true)
+  if (trimmedPunct) return trimmedPunct
+  const stripped = trimmed.replace(/^[「『“"'《]+|[」』”"'》]+$/g, '').trim()
+  if (stripped.length >= 2 && text.includes(stripped)) return stripped
+  const compactMatch = findNormalizedSpan(text, stripped, false)
+  if (compactMatch) return compactMatch
+  const punctMatch = findNormalizedSpan(text, stripped, true)
+  if (punctMatch) return punctMatch
+  const ellipsisParts = stripped
+    .split(/(?:……|\.{3,}|…)/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4)
+  if (ellipsisParts.length >= 2) {
+    const head = findVerbatimEvidence(text, ellipsisParts[0])
+    if (head) {
+      const headPos = text.indexOf(head)
+      const tailZone = text.slice(headPos + head.length, headPos + 240)
+      const tail = findVerbatimEvidence(tailZone, ellipsisParts[ellipsisParts.length - 1])
+      if (tail) {
+        const tailEnd = headPos + head.length + tailZone.indexOf(tail) + tail.length
+        const span = text.slice(headPos, tailEnd)
+        if (span.length <= 240) return span
+      }
+    }
+  }
+  return null
+}
+export interface ReviewChunk {
+  index: number
+  total: number
+  start: number
+  end: number
+  text: string
+  contextBefore: string
+}
+
+export function splitReviewChunks(
+  text: string,
+  options: {
+    thresholdChars?: number
+    targetChunkChars?: number
+    maxChunkChars?: number
+    contextChars?: number
+  } = {},
+): ReviewChunk[] {
+  const threshold = options.thresholdChars ?? 5000
+  const target = options.targetChunkChars ?? 3800
+  const maxChars = options.maxChunkChars ?? 4600
+  const contextChars = options.contextChars ?? 260
+
+  if (text.length <= threshold) {
+    return [{ index: 0, total: 1, start: 0, end: text.length, text, contextBefore: '' }]
+  }
+
+  const spans: { start: number; end: number }[] = []
+  let cursor = 0
+  const minStep = Math.max(800, Math.floor(target * 0.6))
+
+  const pickSplitPos = (from: number, ideal: number, limit: number): number => {
+    const windowStart = Math.min(from + minStep, limit)
+    const slice = text.slice(windowStart, limit)
+
+    const bestMatch = (re: RegExp): number => {
+      let best = -1
+      let bestDist = Infinity
+      for (const m of slice.matchAll(re)) {
+        const pos = windowStart + (m.index ?? 0) + m[0].length
+        if (pos <= from || pos > limit) continue
+        const dist = Math.abs(pos - ideal)
+        if (dist < bestDist) {
+          bestDist = dist
+          best = pos
+        }
+      }
+      return best
+    }
+
+    const paraBreak = bestMatch(/\n\s*\n/g)
+    if (paraBreak > from) return paraBreak
+
+    const lineBreak = bestMatch(/\n/g)
+    if (lineBreak > from) return lineBreak
+
+    const sentenceBreak = bestMatch(/[。！？!?…]+[”’」』）】》"']*/g)
+    if (sentenceBreak > from) return sentenceBreak
+
+    return Math.min(limit, Math.max(from + 1, ideal))
+  }
+
+  while (cursor < text.length) {
+    if (text.length - cursor <= maxChars) {
+      spans.push({ start: cursor, end: text.length })
+      break
+    }
+    const end = pickSplitPos(cursor, cursor + target, Math.min(text.length, cursor + maxChars))
+    spans.push({ start: cursor, end })
+    cursor = end
+  }
+
+  if (spans.length >= 2) {
+    const last = spans[spans.length - 1]
+    const prev = spans[spans.length - 2]
+    if (last.end - last.start < 1000 && last.end - prev.start <= maxChars + 1000) {
+      prev.end = last.end
+      spans.pop()
+    }
+  }
+
+  const total = spans.length
+  return spans.map((sp, index) => ({
+    index,
+    total,
+    start: sp.start,
+    end: sp.end,
+    text: text.slice(sp.start, sp.end),
+    contextBefore:
+      index === 0 ? '' : text.slice(Math.max(0, sp.start - contextChars), sp.start).trim(),
+  }))
+}
+
+export function verifyFacts(
+  facts: Fact[],
+  parts: { scene: string; text: string; day: number | null }[],
+  chapter: string,
+  revision: string,
+): RecordFact[] {
+  const verified: RecordFact[] = []
+  const unmatched: Fact[] = []
+  for (const f of facts) {
+    let part = parts.find((p) => p.scene === f.scene)
+    let matched = part ? findVerbatimEvidence(part.text, f.evidence) : null
+    if (!matched) {
+      for (const candidate of parts) {
+        const hit = findVerbatimEvidence(candidate.text, f.evidence)
+        if (hit) {
+          part = candidate
+          matched = hit
+          break
+        }
+      }
+    }
+    if (!part || !matched) {
+      unmatched.push(f)
+      continue
+    }
+    const ambiguous = f.kind === 'temporary' && part.day === null
+    verified.push({
+      ...f,
+      scene: part.scene,
+      evidence: matched,
+      id: hash(
+        JSON.stringify([
+          chapter,
+          revision,
+          part.scene,
+          f.kind,
+          f.subject,
+          f.key,
+          f.value,
+          matched,
+        ]),
+      ),
+      chapter,
+      revision,
+      day: part.day,
+      status: f.certainty === 'explicit' && !ambiguous ? 'accepted' : 'pending',
+    })
+  }
+  if (unmatched.length > 0) {
+    const tolerable =
+      verified.length >= 3 && unmatched.length <= 2 && unmatched.length / facts.length <= 0.25
+    if (!tolerable) {
+      fail(
+        422,
+        '归档证据与场景原文不符，未在原文中找到逐字依据：「' +
+          unmatched[0].evidence.slice(0, 60) +
+          '」',
+      )
+    }
+  }
+  return verified.sort(
+    (a, b) =>
+      parts.findIndex((p) => p.scene === a.scene) - parts.findIndex((p) => p.scene === b.scene),
+  )
+}

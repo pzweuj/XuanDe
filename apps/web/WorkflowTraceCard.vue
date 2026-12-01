@@ -1,0 +1,227 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { api, workflowKindNames, type WorkflowGraph, type WorkflowNode } from './client'
+import UiIcon from './UiIcon.vue'
+
+const props = defineProps<{
+  bookId: string
+  graphId: string
+  compact?: boolean
+}>()
+
+const emit = defineEmits<{
+  done: [graph: WorkflowGraph]
+  failed: [graph: WorkflowGraph]
+  updated: [graph: WorkflowGraph]
+}>()
+
+const graph = ref<WorkflowGraph | null>(null)
+const expanded = ref(!props.compact)
+const inspectNodeKey = ref('')
+const cancelling = ref(false)
+let es: EventSource | null = null
+let notifiedTerminal = false
+
+function closeStream() {
+  if (es) {
+    es.close()
+    es = null
+  }
+}
+
+function connect(gid: string) {
+  closeStream()
+  notifiedTerminal = false
+  if (!gid || !props.bookId) return
+  es = new EventSource(`/api/books/${props.bookId}/workflows/${gid}/stream`)
+  es.onmessage = (evt) => {
+    try {
+      const data = JSON.parse(evt.data) as WorkflowGraph
+      graph.value = data
+      emit('updated', data)
+      if (!['queued', 'running'].includes(data.status)) {
+        closeStream()
+        if (!notifiedTerminal) {
+          notifiedTerminal = true
+          if (data.status === 'done') emit('done', data)
+          else emit('failed', data)
+        }
+      }
+    } catch {
+      // ignore malformed keepalive
+    }
+  }
+  es.onerror = () => {
+    // Fallback to one-shot poll if SSE closes prematurely
+    closeStream()
+    void api<WorkflowGraph>(`/books/${props.bookId}/workflows/${gid}`)
+      .then((data) => {
+        graph.value = data
+        emit('updated', data)
+        if (!notifiedTerminal && !['queued', 'running'].includes(data.status)) {
+          notifiedTerminal = true
+          if (data.status === 'done') emit('done', data)
+          else emit('failed', data)
+        }
+      })
+      .catch(() => {})
+  }
+}
+
+watch(
+  () => [props.bookId, props.graphId],
+  ([, gid]) => connect(gid),
+  { immediate: true },
+)
+
+onBeforeUnmount(closeStream)
+
+const isRunning = computed(() => graph.value && ['queued', 'running'].includes(graph.value.status))
+const kindLabel = computed(() =>
+  graph.value ? (workflowKindNames[graph.value.kind] ?? graph.value.kind) : '工作流',
+)
+const doneCount = computed(
+  () => graph.value?.nodes.filter((n) => n.status === 'done' || n.status === 'skipped').length ?? 0,
+)
+const totalCount = computed(() => graph.value?.nodes.length ?? 0)
+const runningNodes = computed(
+  () => graph.value?.nodes.filter((n) => n.status === 'running') ?? [],
+)
+
+function statusIcon(st: WorkflowNode['status']) {
+  if (st === 'done') return '✓'
+  if (st === 'running') return '◌'
+  if (st === 'failed') return '✕'
+  if (st === 'skipped') return '–'
+  return '○'
+}
+
+function durationText(n: WorkflowNode) {
+  if (!n.startedAt || !n.finishedAt) return ''
+  const ms = Math.max(0, n.finishedAt - n.startedAt)
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
+}
+
+function toggleInspect(key: string) {
+  inspectNodeKey.value = inspectNodeKey.value === key ? '' : key
+}
+
+async function cancel() {
+  if (!graph.value || cancelling.value) return
+  cancelling.value = true
+  try {
+    await api(`/books/${props.bookId}/workflows/${graph.value.id}/cancel`, 'POST', {})
+  } finally {
+    cancelling.value = false
+  }
+}
+</script>
+
+<template>
+  <section v-if="graph" class="wf-trace-card" :class="['wf-st-' + graph.status]" aria-label="编辑部协作进度">
+    <header class="wf-head">
+      <button type="button" class="wf-toggle" @click="expanded = !expanded">
+        <UiIcon :name="expanded ? 'chevron-down' : 'chevron-right'" />
+        <span class="wf-title">{{ kindLabel }}</span>
+        <span class="wf-badge" :class="'badge-' + graph.status">
+          {{
+            graph.status === 'running'
+              ? `执行中 ${doneCount}/${totalCount}`
+              : graph.status === 'done'
+                ? '已完成'
+                : graph.status === 'failed'
+                  ? '失败'
+                  : graph.status === 'cancelled'
+                    ? '已取消'
+                    : '排队中'
+          }}
+        </span>
+      </button>
+      <div class="wf-head-actions">
+        <button
+          v-if="isRunning"
+          type="button"
+          class="wf-cancel-btn"
+          :disabled="cancelling"
+          @click="cancel"
+        >
+          <UiIcon name="stop" />取消
+        </button>
+      </div>
+    </header>
+
+    <div v-if="runningNodes.length" class="wf-live-strip">
+      <span v-for="rn in runningNodes" :key="rn.nodeKey" class="wf-live-pill">
+        <span class="wf-spin" />
+        {{ rn.liveActivity || rn.label }}
+      </span>
+    </div>
+
+    <div v-if="expanded" class="wf-body">
+      <ol class="wf-nodes">
+        <li
+          v-for="node in graph.nodes"
+          :key="node.nodeKey"
+          class="wf-node"
+          :class="['node-' + node.status]"
+        >
+          <div class="wf-node-row" @click="toggleInspect(node.nodeKey)">
+            <span class="wf-node-mark">{{ statusIcon(node.status) }}</span>
+            <span class="wf-node-label">{{ node.label }}</span>
+            <span v-if="node.liveActivity" class="wf-node-live">{{ node.liveActivity }}</span>
+            <span v-else-if="node.error" class="wf-node-err">{{ node.error }}</span>
+            <span v-else-if="durationText(node)" class="wf-node-dur">{{ durationText(node) }}</span>
+          </div>
+          <div v-if="inspectNodeKey === node.nodeKey" class="wf-node-detail">
+            <div v-if="node.inputSummary" class="wf-meta-line">输入摘要：{{ node.inputSummary }}</div>
+            <div v-if="node.dependsOn.length" class="wf-meta-line">
+              前置依赖：{{ node.dependsOn.join(', ') }}
+            </div>
+            <div v-if="node.result?.scenes" class="wf-sub-block">
+              <strong>编译分场（{{ node.result.scenes.length }} 场，已脱敏）</strong>
+              <div v-for="(sc, idx) in node.result.scenes" :key="idx" class="wf-scene-mini">
+                <span>#{{ Number(idx) + 1 }} [{{ sc.pov }} · {{ sc.time }}]</span>
+                <span>{{ sc.goal }}</span>
+              </div>
+            </div>
+            <div v-else-if="node.result?.writerMaterials" class="wf-sub-block">
+              <strong>执笔脱敏底料验密（{{ node.result.writerMaterials.length }} 场）</strong>
+              <pre class="wf-json">{{ JSON.stringify(node.result.writerMaterials, null, 2) }}</pre>
+            </div>
+            <pre v-else-if="Object.keys(node.result || {}).length" class="wf-json">{{
+              JSON.stringify(node.result, null, 2)
+            }}</pre>
+          </div>
+        </li>
+      </ol>
+
+      <div v-if="graph.status === 'done' && graph.kind === 'draft_generate'" class="wf-summary-box">
+        <div class="wf-summary-metrics">
+          <span>字数：<strong>{{ graph.summary.wordCount ?? 0 }}</strong></span>
+          <span>分场：<strong>{{ graph.summary.sceneCount ?? 0 }}</strong></span>
+          <span>自修：<strong>{{ graph.summary.repairTriggered ? '已自修 1 轮 + 方式B终审' : '无硬伤直通' }}</strong></span>
+          <span>挂载批注：<strong>{{ graph.summary.mountedAnnotationCount ?? 0 }}</strong> 条</span>
+        </div>
+        <div v-if="graph.summary.repairSummary" class="wf-summary-note">
+          {{ graph.summary.repairSummary }}
+        </div>
+        <div v-if="Array.isArray(graph.summary.storyboardChecks) && graph.summary.storyboardChecks.length" class="wf-beats-check">
+          <div class="wf-beats-title">分镜落地简报</div>
+          <div
+            v-for="b in graph.summary.storyboardChecks"
+            :key="b.beatId"
+            class="wf-beat-chip"
+            :class="'beat-' + b.status"
+          >
+            <span>{{ b.status === 'hit' ? '✓' : b.status === 'partial' ? '◐' : '✕' }}</span>
+            <span>{{ b.title }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="graph.status === 'failed' && graph.summary?.error" class="wf-error-box">
+        {{ graph.summary.error }}
+      </div>
+    </div>
+  </section>
+</template>

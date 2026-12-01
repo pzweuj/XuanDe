@@ -1,0 +1,1055 @@
+import Fastify, { type FastifyRequest } from 'fastify'
+import { extname, join, resolve } from 'node:path'
+import { existsSync, createReadStream, readdirSync } from 'node:fs'
+import { z, ZodError } from 'zod'
+import { Library } from './storage.js'
+import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels } from './settings.js'
+import { Jobs, taskSchema } from './workflows.js'
+import { WorkflowScheduler } from './scheduler.js'
+import { BlueprintService, batchOutlinesSchema, blueprintGenerateSchema } from './blueprint.js'
+import { Orchestrator } from './orchestrator.js'
+import { listReconciledAnnotations, locateQuoteOffset } from './annotations.js'
+import { revertAuditLog } from './asset-merger.js'
+import {
+  AssetOrganizer,
+  applyOrganizePlan,
+  organizeApplySchema,
+  organizeInputSchema,
+} from './organizer.js'
+import { generate, systemText } from './runtime-pi.js'
+import { instructions } from './role-prompts.js'
+import { material, sourceStamp } from './context.js'
+import {
+  annotationStatuses,
+  chapterStoryboardSchema,
+  characterSchema,
+  decisionCategories,
+  decisionScopes,
+  decisionStatuses,
+  editorialDecisionInputSchema,
+  factUpdateSchema,
+  loreSchema,
+  manualFactSchema,
+  scenesSchema,
+} from './story.js'
+import { atomic, closeDb, fail, hash, id, label, prose, transaction, uid } from './util.js'
+
+const params = (r: FastifyRequest) => r.params as Record<string, string>
+const cookie = (r: FastifyRequest) =>
+  r.headers.cookie
+    ?.split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith('xuande='))
+    ?.slice(7) ?? ''
+const revision = z.union([uid, z.literal('')])
+export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
+  const app = Fastify({ bodyLimit: 12 * 1024 * 1024 })
+  const settings = new Settings(root, password),
+    library = new Library(join(root, 'books')),
+    scheduler = new WorkflowScheduler(),
+    jobs = new Jobs(settings, scheduler),
+    blueprint = new BlueprintService(settings, scheduler),
+    orchestrator = new Orchestrator(settings, scheduler, blueprint),
+    organizer = new AssetOrganizer(settings)
+  library.isBusy = (bid) => jobs.isBookBusy(bid) || scheduler.isBookBusy(bid)
+  const book = (r: FastifyRequest) => library.get(params(r).bid)
+  const cid = (r: FastifyRequest) => uid.parse(params(r).cid)
+  const bp = '/api/books/:bid',
+    cp = bp + '/chapters/:cid'
+  app.setErrorHandler((err: Error & { statusCode?: number }, _r, reply) => {
+    const code = err instanceof ZodError ? 400 : (err.statusCode ?? 500)
+    reply
+      .code(code)
+      .send({
+        error:
+          err instanceof ZodError
+            ? '参数有误：' + err.issues.map((i) => i.path.join('.') + ' ' + i.message).join('，')
+            : code >= 500
+              ? '操作失败，请检查数据卷权限或服务配置'
+              : err.message,
+      })
+  })
+  app.addHook('onRequest', async (r, p) => {
+    const path = r.routeOptions.url ?? ''
+    if (!path.startsWith('/api/')) return
+    p.header('Cache-Control', 'no-store')
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method)) {
+      const origin = r.headers.origin
+      if (origin && new URL(origin).host !== r.headers.host) fail(403, '请求来源不匹配')
+      if (r.headers['sec-fetch-site'] === 'cross-site') fail(403, '请求来源不匹配')
+    }
+    if (path !== '/api/login' && !settings.authenticated(cookie(r))) fail(401, '请登录')
+  })
+  app.get('/health', async () => ({ ok: true }))
+  const attempts = new Map<string, { since: number; count: number }>()
+  app.post('/api/login', async (r, p) => {
+    const now = Date.now()
+    for (const [ip, value] of attempts) if (now - value.since > 600000) attempts.delete(ip)
+    if (attempts.size >= 500 && !attempts.has(r.ip)) {
+      const oldest = attempts.keys().next().value
+      if (oldest) attempts.delete(oldest)
+    }
+    const attempt = attempts.get(r.ip) ?? { since: now, count: 0 }
+    if (attempt.count >= 12) fail(429, '尝试次数过多，请稍后重试')
+    const { password } = z.object({ password: z.string().min(1).max(2048) }).parse(r.body)
+    attempt.count++
+    attempts.set(r.ip, attempt)
+    const token = settings.login(password)
+    attempts.delete(r.ip)
+    p.header(
+      'Set-Cookie',
+      'xuande=' +
+        token +
+        '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' +
+        (process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''),
+    )
+    return { ok: true }
+  })
+  app.post('/api/logout', async (r, p) => {
+    settings.logout(cookie(r))
+    p.header('Set-Cookie', 'xuande=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+    return { ok: true }
+  })
+  app.get('/api/settings', async () => ({
+    ...settings.list(),
+    agents: Object.fromEntries(
+      roles.map((role) => [
+        role,
+        {
+          defaultPrompt: instructions[role],
+          prompt: settings.rolePrompt(role) ?? instructions[role],
+          thinkingLevel: settings.roleThinking(role),
+        },
+      ]),
+    ),
+  }))
+  app.post('/api/settings/gateways', async (r) => ({
+    id: settings.gateway(gatewaySchema.parse(r.body)),
+  }))
+  app.delete('/api/settings/gateways/:id', async (r) => {
+    settings.deleteGateway(params(r).id)
+    return { ok: true }
+  })
+  app.post('/api/settings/models', async (r) => ({ id: settings.model(modelSchema.parse(r.body)) }))
+  app.delete('/api/settings/models/:id', async (r) => {
+    settings.deleteModel(params(r).id)
+    return { ok: true }
+  })
+  app.put('/api/settings/agents/:role', async (r) => {
+    const role = z.enum(roles).parse(params(r).role)
+    const body = z
+      .object({
+        prompt: z.string().trim().min(1).max(20000).nullable().optional(),
+        thinkingLevel: z.enum(thinkingLevels).optional(),
+      })
+      .parse(r.body)
+    if (body.prompt !== undefined) settings.setRolePrompt(role, body.prompt)
+    if (body.thinkingLevel !== undefined) settings.setRoleThinking(role, body.thinkingLevel)
+    return { ok: true }
+  })
+  app.post('/api/settings/bindings', async (r) => {
+    const v = z.object({ role: z.enum(roles), model: uid }).parse(r.body)
+    settings.bind(v.role, v.model)
+    return { ok: true }
+  })
+  app.post('/api/settings/models/:id/test', async (r) => {
+    const cfg = settings.resolve(uid.parse(params(r).id))
+    try {
+      const text = await generate(cfg, '仅回复 OK', 'OK', AbortSignal.timeout(30000), undefined, 32)
+      return { text: text.slice(0, 200) }
+    } catch (error) {
+      fail(422, '模型测试失败：' + (error instanceof Error ? error.message : '网关未返回文本'))
+    }
+  })
+  app.get('/api/books', async () => library.list())
+  app.post('/api/books', async (r) =>
+    library.create(z.object({ title: label }).parse(r.body).title),
+  )
+  app.get(bp, async (r) => {
+    const b = book(r)
+    b.sync()
+    const facts = b.facts()
+    const chapters = b.chapterSummaries(facts)
+    const characters = b.characters()
+    const lore = b.lore()
+    return {
+      id: b.bookId,
+      title: b.title,
+      meta: b.bookMeta(),
+      chapters,
+      volumes: b.volumes(),
+      notes: b.notes(),
+      characters,
+      lore,
+      stats: b.stats({
+        chapters,
+        facts,
+        characterCount: characters.length,
+        loreCount: lore.length,
+      }),
+    }
+  })
+  app.put(bp, async (r) => {
+    const b = book(r)
+    const v = z
+      .object({
+        title: label.optional(),
+        synopsis: z.string().max(4000).optional(),
+        genre: z.string().max(120).optional(),
+        targetWords: z.number().int().nonnegative().max(20_000_000).optional(),
+        chapterTargetWords: z
+          .number()
+          .int()
+          .refine((n) => n === 0 || (n >= 200 && n <= 50000), '单章基准字数需为 0（不限）或 200–50000')
+          .optional(),
+        chapterWordTolerance: z.number().int().min(5).max(50).optional(),
+      })
+      .parse(r.body)
+    if (v.title !== undefined) b.rename(v.title)
+    const meta = b.saveBookMeta({
+      synopsis: v.synopsis,
+      genre: v.genre,
+      targetWords: v.targetWords,
+      chapterTargetWords: v.chapterTargetWords,
+      chapterWordTolerance: v.chapterWordTolerance,
+    })
+    return { id: b.bookId, title: b.title, meta }
+  })
+  app.delete(bp, async (r) => {
+    library.delete(params(r).bid)
+    return { ok: true }
+  })
+  app.put(bp + '/volumes', async (r) => {
+    const v = z.object({ name: label, summary: z.string().max(8000).default('') }).parse(r.body)
+    return book(r).saveVolume(v.name, v.summary)
+  })
+  app.put(bp + '/volumes/rename', async (r) => {
+    const v = z.object({ oldName: label, newName: label }).parse(r.body)
+    return book(r).renameVolume(v.oldName, v.newName)
+  })
+  app.post(bp + '/volumes/delete', async (r) => {
+    const v = z
+      .object({
+        name: label,
+        mode: z.enum(['empty', 'move', 'delete_chapters']).default('empty'),
+        targetVolume: label.optional(),
+      })
+      .parse(r.body)
+    return book(r).deleteVolume(v.name, { mode: v.mode, targetVolume: v.targetVolume })
+  })
+  app.post(bp + '/sort', async (r) => book(r).autoSortVolumesAndChapters())
+  app.post(bp + '/chapters/batch-delete', async (r) => {
+    const v = z.object({ ids: z.array(uid).min(1).max(2000) }).parse(r.body)
+    return book(r).deleteChapters(v.ids)
+  })
+  app.put(bp + '/notes', async (r) => {
+    const b = book(r),
+      v = z.object({ world: prose.optional(), outline: prose, characters: prose, notes: prose, style: prose }).parse(r.body)
+    for (const [k, value] of Object.entries(v))
+      if (value !== undefined) atomic(k === 'style' ? join(b.root, 'style.md') : join(b.root, 'planning', k + '.md'), value)
+    return { ok: true }
+  })
+  app.post(bp + '/chapters', async (r) => {
+    const v = z.object({ title: label, volume: label }).parse(r.body)
+    return book(r).add(v.title, v.volume)
+  })
+  app.delete(cp, async (r) => {
+    book(r).deleteChapter(cid(r))
+    return { ok: true }
+  })
+  app.put(cp + '/volume', async (r) => {
+    const { volume } = z.object({ volume: label }).parse(r.body)
+    return book(r).moveChapterVolume(cid(r), volume)
+  })
+  app.put(bp + '/order', async (r) => {
+    book(r).reorder(z.array(uid).parse(r.body))
+    return { ok: true }
+  })
+  app.get(cp, async (r) => book(r).details(cid(r)))
+  app.put(bp + '/characters/:characterId', async (r) => {
+    const { version, ...fields } = characterSchema.extend({ version: z.string().max(64) }).parse(r.body)
+    return book(r).saveCharacter(params(r).characterId, fields, version, { trackManual: true })
+  })
+  app.delete(bp + '/characters/:characterId', async (r) => {
+    book(r).deleteCharacter(params(r).characterId)
+    return { ok: true }
+  })
+  app.put(bp + '/lore/:loreId', async (r) => {
+    const { version, ...fields } = loreSchema.extend({ version: z.string().max(64) }).parse(r.body)
+    return book(r).saveLore(params(r).loreId, fields, version, { trackManual: true })
+  })
+  app.delete(bp + '/lore/:loreId', async (r) => {
+    book(r).deleteLore(params(r).loreId)
+    return { ok: true }
+  })
+  app.get(bp + '/proposals', async (r) => {
+    const b = book(r)
+    b.sync()
+    const status = (r.query as Record<string, string>)?.status
+    return b.proposals(status || undefined)
+  })
+  app.post(bp + '/proposals/batch', async (r) => {
+    const b = book(r)
+    b.sync()
+    const body = z
+      .object({
+        action: z.enum(['accept', 'dismiss']),
+        ids: z.array(uid).min(1).max(200),
+      })
+      .parse(r.body)
+    const pendingSet = new Set(b.proposals('pending').map((p) => p.id))
+    let count = 0
+    for (const pid of body.ids) {
+      if (!pendingSet.has(pid)) continue
+      if (body.action === 'accept') b.acceptProposal(pid)
+      else b.dismissProposal(pid)
+      count++
+    }
+    return { ok: true, count }
+  })
+  app.post(bp + '/proposals/:pid/accept', async (r) => {
+    const b = book(r)
+    b.sync()
+    const override =
+      r.body && typeof r.body === 'object'
+        ? z.record(z.string(), z.unknown()).optional().parse((r.body as any).data)
+        : undefined
+    return b.acceptProposal(params(r).pid, override)
+  })
+  app.post(bp + '/proposals/:pid/dismiss', async (r) => {
+    const b = book(r)
+    b.sync()
+    b.dismissProposal(params(r).pid)
+    return { ok: true }
+  })
+  app.delete(bp + '/proposals/:pid', async (r) => {
+    const b = book(r)
+    b.sync()
+    b.deleteProposal(params(r).pid)
+    return { ok: true }
+  })
+  app.get(bp + '/timeline', async (r) => {
+    const b = book(r)
+    b.sync()
+    return b.timeline()
+  })
+  app.get(bp + '/search', async (r) => {
+    const b = book(r)
+    b.sync()
+    const q = String((r.query as Record<string, string>)?.q ?? '')
+    return b.search(q)
+  })
+  app.get(bp + '/export', async (r, p) => {
+    const b = book(r)
+    b.sync()
+    const format = (r.query as Record<string, string>)?.format === 'txt' ? 'txt' : 'md'
+    const content = b.exportBook(format)
+    const safeName = encodeURIComponent(b.title + '.' + format)
+    p.header('Content-Disposition', `attachment; filename*=UTF-8''${safeName}`)
+    p.type(format === 'md' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8')
+    return content
+  })
+  app.get(cp + '/outline', async r => {
+    const b = book(r), c = b.chapter(cid(r))
+    const text = b.chapterOutline(c.id)
+    return { text, version: hash(text) }
+  })
+  app.put(cp + '/outline', async r => {
+    const {text, version} = z.object({text: prose, version: z.string().length(64)}).parse(r.body)
+    book(r).saveOutline(cid(r), text, version)
+    return { version: hash(text) }
+  })
+  app.put(cp + '/title', async (r) => {
+    const b = book(r),
+      c = b.chapter(cid(r)),
+      { title } = z.object({ title: label }).parse(r.body)
+    b.db.prepare('UPDATE chapters SET title=? WHERE id=?').run(title, c.id)
+    b.manifest()
+    return { ok: true }
+  })
+  app.put(cp + '/target-words', async (r) => {
+    const { targetWords } = z
+      .object({ targetWords: z.number().int().min(200).max(50000).nullable() })
+      .parse(r.body)
+    return { targetWords: book(r).setChapterTargetWords(cid(r), targetWords) }
+  })
+  app.put(cp + '/scenes', async (r) => {
+    const b = book(r),
+      c = b.chapter(cid(r)),
+      s = scenesSchema.parse(r.body)
+    if (new Set(s.map((x) => x.id)).size !== s.length) fail(400, '场景 ID 重复')
+    b.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(s), c.id)
+    return s
+  })
+  app.put(cp + '/draft', async (r) => {
+    const v = z.object({ text: prose, base: revision, version: revision }).parse(r.body)
+    return book(r).saveDraft(cid(r), v.text, v.base, v.version)
+  })
+  app.post(cp + '/finalize', async (r) => {
+    const v = z.object({ text: prose, base: revision, version: revision }).parse(r.body),
+      b = book(r),
+      c = b.chapter(cid(r))
+    if (b.draft(c).version !== v.version && !(c.revision && b.revision(c.revision) === v.text))
+      fail(409, '工作稿已更新，请先比较')
+    const prevRevision = c.revision
+    const rev = b.finalize(c.id, v.text, v.base)
+    const changed = rev !== prevRevision
+    const isRevision = Boolean(prevRevision) && changed
+    const downstreamStale = isRevision
+      ? b.chapters().filter((x) => x.position > c.position && x.revision && x.archive === 'stale').length
+      : 0
+    const auto =
+      settings.list().bindings.archivist &&
+      !b.earlier(c.id).some((x) => x.archive !== 'ready') &&
+      b.chapter(c.id).archive !== 'ready'
+    return {
+      revision: rev,
+      isRevision,
+      changed,
+      downstreamStale,
+      run: auto ? jobs.start(b, c.id, taskSchema.parse({ kind: 'archive' })) : null,
+    }
+  })
+  app.get(cp + '/history/:rid', async (r) => {
+    const b = book(r),
+      rid = uid.parse(params(r).rid)
+    if (!b.db.prepare('SELECT id FROM revisions WHERE chapter=? AND id=?').get(cid(r), rid))
+      fail(404, '版本不存在')
+    return { text: b.revision(rid) }
+  })
+  app.post(bp + '/organize-assets/plan', async (r) => {
+    const b = book(r)
+    const input = organizeInputSchema.parse(r.body)
+    return organizer.start(b, input)
+  })
+  app.get(bp + '/organize-assets/:oid', async (r) => {
+    const b = book(r)
+    return organizer.get(b.bookId, uid.parse(params(r).oid))
+  })
+  app.post(bp + '/organize-assets/apply', async (r) => {
+    const b = book(r)
+    const { plan, noteMode, files } = organizeApplySchema.parse(r.body)
+    return applyOrganizePlan(b, plan, noteMode, files)
+  })
+  app.post(bp + '/import', async (r) => {
+    const v = z
+        .object({
+          volume: label,
+          request: uid.default(id),
+          items: z
+            .array(z.object({ title: label, text: prose.refine((s) => !!s.trim()) }))
+            .min(1)
+            .max(200),
+        })
+        .parse(r.body),
+      b = book(r)
+    const ids = b.import(v.volume, v.items, v.request)
+    return { ids }
+  })
+  app.get(cp + '/context/:scene', async (r) => {
+    const b = book(r),
+      ch = b.details(cid(r)),
+      i = ch.scenes.findIndex((s) => s.id === params(r).scene)
+    if (i < 0) fail(404, '场景不存在')
+    const cfg = settings.list().bindings.writer ? settings.profile('writer') : null
+    return {
+      materials: material(b, ch.id, ch.scenes[i], b.sceneDays(ch.id, ch.scenes)[i], [], '', ch.scenes.length),
+      instructions: cfg ? systemText('writer', cfg, b.notes().style, settings.rolePrompt('writer')) : '',
+      dependencies: b
+        .earlier(ch.id)
+        .filter((c) => c.archive !== 'ready')
+        .map((c) => c.title),
+    }
+  })
+  app.post(bp + '/archive-range', async (r) => {
+    const { first, last } = z.object({ first: uid, last: uid }).parse(r.body),
+      b = book(r)
+    b.sync()
+    const start = b.chapter(first),
+      end = b.chapter(last)
+    if (start.position > end.position) fail(400, '起始章须位于结束章之前')
+    if (b.earlier(first).some((c) => c.archive !== 'ready')) fail(409, '请从第一处待归档的章节开始')
+    const chapters = b
+      .chapters()
+      .filter(
+        (c) =>
+          c.position >= start.position &&
+          c.position <= end.position &&
+          c.revision &&
+          c.archive !== 'ready',
+      )
+    return {
+      ids: chapters.map((c) => jobs.start(b, c.id, taskSchema.parse({ kind: 'archive' }), true)),
+    }
+  })
+  app.get(bp + '/facts', async (r) => {
+    const b = book(r)
+    b.sync()
+    return b.facts()
+  })
+  app.post(bp + '/facts', async (r) => {
+    const b = book(r)
+    b.sync()
+    return b.addManualFact(manualFactSchema.parse(r.body))
+  })
+  app.post(bp + '/facts/batch', async (r) => {
+    const b = book(r)
+    b.sync()
+    const body = z
+      .object({
+        status: z.enum(['accepted', 'rejected']),
+        ids: z.array(z.string().trim().min(1).max(128)).min(1).max(500),
+      })
+      .parse(r.body)
+    let count = 0
+    for (const fid of body.ids) {
+      try {
+        b.updateFact(fid, { status: body.status })
+        count++
+      } catch {
+        // Skip deleted or invalid IDs gracefully in batch operations
+      }
+    }
+    return { ok: true, count }
+  })
+  app.put(bp + '/facts/:fid', async (r) => {
+    const b = book(r)
+    b.sync()
+    const patch = factUpdateSchema.parse(r.body)
+    return b.updateFact(params(r).fid, patch)
+  })
+  app.delete(bp + '/facts/:fid', async (r) => {
+    const b = book(r)
+    b.sync()
+    b.deleteFact(params(r).fid)
+    return { ok: true }
+  })
+  app.get(cp + '/dependencies', async (r) => {
+    const b = book(r),
+      c = b.chapter(cid(r))
+    return b.db
+      .prepare(
+        'SELECT d.chapter,d.source,d.excerpt,f.chapter AS factChapter,f.data AS factData FROM dependencies d LEFT JOIN facts f ON f.id=d.source WHERE d.chapter=?',
+      )
+      .all(c.id)
+      .map((row) => ({
+        chapter: row.chapter,
+        source: row.source,
+        excerpt: row.excerpt,
+        sourceFact:
+          row.factChapter !== null && row.factChapter !== undefined
+            ? { chapter: row.factChapter, data: row.factData }
+            : undefined,
+      }))
+  })
+  app.get(cp + '/timeline', async (r) => {
+    const b = book(r),
+      c = b.chapter(cid(r))
+    return b.db
+      .prepare('SELECT id,pov,time,day,start,end FROM scene_spans WHERE revision=? ORDER BY start')
+      .all(c.revision)
+  })
+  app.put(cp + '/timeline/:scene', async (r) => {
+    const b = book(r)
+    b.sync()
+    const c = b.chapter(cid(r)),
+      input = z.object({ revision: uid, time: label }).parse(r.body)
+    if (c.archive !== 'ready' || input.revision !== c.revision)
+      fail(409, '请先重建当前定稿版本的记录')
+    const rows = b.db
+      .prepare('SELECT id,time FROM scene_spans WHERE revision=? ORDER BY start')
+      .all(c.revision)
+    const current = rows.find((s) => s.id === params(r).scene)
+    if (!current) fail(404, '场景不存在')
+    current.time = input.time
+    const days = b.sceneDays(
+      c.id,
+      rows.map((s) => ({ time: String(s.time) })),
+    )
+    if (days[rows.indexOf(current)] === null)
+      fail(400, '请填写明确日期，或使用当天、次日、一个月后等相对时间')
+    transaction(b.db, () => {
+      b.db
+        .prepare('INSERT OR REPLACE INTO time_overrides VALUES(?,?,?)')
+        .run(c.revision, current.id, input.time)
+      rows.forEach((s, i) => {
+        b.db
+          .prepare('UPDATE scene_spans SET time=?,day=? WHERE revision=? AND id=?')
+          .run(s.time, days[i], c.revision, s.id)
+        b.db
+          .prepare("UPDATE facts SET day=? WHERE revision=? AND json_extract(data,'$.scene')=?")
+          .run(days[i], c.revision, s.id)
+      })
+      b.db.prepare('UPDATE chapters SET endDay=? WHERE id=?').run(days.at(-1) ?? null, c.id)
+      b.invalidate(c.position + 1)
+    })
+    return { ok: true }
+  })
+  app.get(cp + '/jobs', async (r) => jobs.list(book(r), cid(r)))
+  app.get(cp + '/discussions', async (r) => jobs.discussions(book(r), cid(r)))
+  app.get(cp + '/assistant', async (r) => {
+    const b = book(r)
+    const id = cid(r)
+    const runs = jobs.list(b, id)
+    const discussions = jobs.discussions(b, id)
+    const latest = runs.length ? jobs.get(b, String(runs[0].id), true) : null
+    return { runs, discussions, latest }
+  })
+  app.post(cp + '/jobs', async (r) => ({
+    id: jobs.start(book(r), cid(r), taskSchema.parse(r.body)),
+  }))
+  app.get(bp + '/jobs', async (r) => {
+    const raw = String((r.query as Record<string, string>)?.ids ?? '')
+    const ids = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return jobs.listByIds(book(r), ids)
+  })
+  app.get(bp + '/jobs/:rid', async (r) =>
+    jobs.get(book(r), params(r).rid, (r.query as Record<string, string>)?.compact === '1'),
+  )
+  app.post(bp + '/jobs/:rid/cancel', async (r) => {
+    jobs.get(book(r), params(r).rid)
+    jobs.cancel(params(r).rid)
+    return { ok: true }
+  })
+  app.post(bp + '/jobs/:rid/retry', async (r) => {
+    const b = book(r),
+      run = jobs.get(b, params(r).rid)
+    if (['queued', 'running'].includes(String(run.status))) fail(409, '任务正在运行')
+    return { id: jobs.start(b, String(run.chapter), taskSchema.parse(run.input)) }
+  })
+  app.post(cp + '/accept/:rid', async (r) => {
+    const b = book(r),
+      c = b.chapter(cid(r)),
+      run = jobs.get(b, params(r).rid)
+    if (
+      run.chapter !== c.id ||
+      run.status !== 'done' ||
+      !['rewrite', 'write', 'revise', 'adjust_length'].includes(
+        String(run.result?.delegatedKind ?? run.kind),
+      )
+    )
+      fail(400, '候选稿无效')
+    const v = z
+      .object({
+        version: revision,
+        base: revision,
+        start: z.number().int().nonnegative().optional(),
+      })
+      .parse(r.body)
+    const draft = b.draft(c),
+      res = run.result
+    if (
+      draft.text !== res.baseText ||
+      run.input.revision !== c.revision ||
+      (res.plan && c.scenes !== res.plan) ||
+      (res.sourceStamp && sourceStamp(b, c.id) !== res.sourceStamp)
+    )
+      fail(409, '生成依据或工作稿已变化，请手动合并')
+    let text = res.text
+    if (run.kind === 'rewrite') {
+      const start = res.start ?? v.start ?? draft.text.indexOf(res.selection)
+      if (start < 0 || draft.text.slice(start, start + res.selection.length) !== res.selection)
+        fail(409, '原选区已变化')
+      text = draft.text.slice(0, start) + text + draft.text.slice(start + res.selection.length)
+    }
+    const saved = b.saveDraft(c.id, text, v.base, v.version)
+    if(res.generatedScenes) b.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(res.generatedScenes),c.id)
+    for (const d of res.used ?? [])
+      b.db
+        .prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+        .run(c.id, d.source, d.excerpt)
+    return saved
+  })
+  app.get(bp + '/jobs/:rid/events', async (r, p) => {
+    const b = book(r),
+      rid = uid.parse(params(r).rid)
+    jobs.get(b, rid)
+    p.hijack()
+    p.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    })
+    let offset = 0
+    const send = () => {
+      const live = jobs.liveState(rid)
+      if (live) {
+        const delta = live.output.slice(offset)
+        offset = live.output.length
+        p.raw.write(
+          'data: ' +
+            JSON.stringify({
+              status: live.status,
+              stage: live.stage,
+              error: live.error,
+              delta,
+              length: offset,
+              activity: live.activity,
+            }) +
+            '\n\n',
+        )
+        if (!['queued', 'running'].includes(live.status)) p.raw.end()
+        return
+      }
+      const row = b.db
+        .prepare(
+          'SELECT status,stage,error,substr(output,?+1) delta,length(output) length FROM runs WHERE id=?',
+        )
+        .get(offset, rid)!
+      offset = Number(row.length)
+      p.raw.write('data: ' + JSON.stringify(row) + '\n\n')
+      if (!['queued', 'running'].includes(String(row.status))) p.raw.end()
+    }
+    const heartbeat = setInterval(() => p.raw.write(': ping\n\n'), 15000)
+    jobs.events.on(rid, send)
+    p.raw.on('close', () => {
+      clearInterval(heartbeat)
+      jobs.events.off(rid, send)
+    })
+    send()
+  })
+  // ==================== XuanDe V2.0 API Routes ====================
+
+  // 1. Blueprint (Stage 1: Master outline -> Volumes/Chapters + Batched Relay Outlines)
+  app.post(bp + '/blueprint/generate', async (r) => {
+    const b = book(r)
+    const input = blueprintGenerateSchema.parse(r.body)
+    const { graphId } = blueprint.startBlueprint(b, input)
+    return { graphId }
+  })
+  app.post(bp + '/blueprint/outlines', async (r) => {
+    const b = book(r)
+    const input = batchOutlinesSchema.parse(r.body)
+    const { graphId } = blueprint.startBatchOutlines(b, input)
+    return { graphId }
+  })
+
+  // 2. Storyboard (Stage 2: Author Director Layer decoupled from machine SceneSpec)
+  app.get(cp + '/storyboard', async (r) => book(r).storyboard(cid(r)))
+  app.put(cp + '/storyboard', async (r) => {
+    const input = chapterStoryboardSchema.partial().parse(r.body)
+    return book(r).saveStoryboard(cid(r), input)
+  })
+
+  // 3. Single-Chapter Draft Generation (Stage 3: Author-triggered Mode B Full Closed Loop)
+  app.post(cp + '/draft/generate', async (r) => {
+    const b = book(r)
+    const body = z
+      .object({
+        instruction: z.string().max(12000).optional(),
+        reuseExistingScenes: z.boolean().optional(),
+        applyToDraft: z.boolean().optional(),
+      })
+      .parse(r.body ?? {})
+    const { graphId } = orchestrator.startDraftPipeline(b, cid(r), body)
+    return { graphId }
+  })
+
+  // 4. Unified Annotations & AI Re-Review (Stage 4)
+  app.get(cp + '/annotations', async (r) => {
+    const b = book(r)
+    b.sync()
+    return listReconciledAnnotations(b, cid(r))
+  })
+  app.post(cp + '/annotations', async (r) => {
+    const b = book(r)
+    b.sync()
+    const chId = cid(r)
+    const ch = b.chapter(chId)
+    const text = b.draft(ch).text
+    const body = z
+      .object({
+        quote: z.string().max(4000).default(''),
+        startOffset: z.number().int().optional(),
+        endOffset: z.number().int().optional(),
+        issue: z.string().trim().min(1).max(4000),
+        suggestion: z.string().max(4000).optional().default(''),
+        severity: z.enum(['critical', 'major', 'minor']).optional().default('major'),
+        type: z.string().max(120).optional().default('作者批注'),
+      })
+      .parse(r.body)
+    let startOffset = body.startOffset ?? -1
+    let endOffset = body.endOffset ?? -1
+    let quote = body.quote
+    if (quote && (startOffset < 0 || endOffset <= startOffset || text.slice(startOffset, endOffset) !== quote)) {
+      const loc = locateQuoteOffset(text, quote, startOffset)
+      if (loc) {
+        startOffset = loc.startOffset
+        endOffset = loc.endOffset
+        quote = loc.matchedQuote
+      }
+    }
+    return b.addAnnotation({
+      chapter: chId,
+      draftHash: hash(text),
+      source: 'author',
+      quote,
+      startOffset,
+      endOffset,
+      severity: body.severity,
+      type: body.type,
+      issue: body.issue,
+      suggestion: body.suggestion,
+      status: 'open',
+    })
+  })
+  app.patch(cp + '/annotations/:aid', async (r) => {
+    const b = book(r)
+    const body = z
+      .object({
+        status: z.enum(annotationStatuses).optional(),
+        authorNote: z.string().max(4000).optional(),
+        issue: z.string().trim().min(1).max(4000).optional(),
+        suggestion: z.string().max(4000).optional(),
+      })
+      .parse(r.body)
+    const updated = b.updateAnnotation(params(r).aid, body)
+    // Optional: when dismissing an AI annotation with a reason, record chapter-level editorial decision
+    if (body.status === 'dismissed' && body.authorNote?.trim() && updated.source !== 'author') {
+      b.upsertDecision({
+        scope: 'chapter',
+        scopeId: cid(r),
+        category: 'constraint',
+        content: `作者驳回审稿批注「${updated.quote.slice(0, 30)}」：${body.authorNote.trim()}`,
+      })
+    }
+    return updated
+  })
+  app.delete(cp + '/annotations/:aid', async (r) => {
+    book(r).deleteAnnotation(params(r).aid)
+    return { ok: true }
+  })
+  app.post(cp + '/annotations/review', async (r) => {
+    const { graphId } = orchestrator.startReviewAnnotations(book(r), cid(r))
+    return { graphId }
+  })
+
+  // 5. Confirmed Revision (Stage 4: Plan, Execute Local Parallel / Chapter, Apply Diff)
+  app.post(cp + '/revise/plan', async (r) => {
+    const body = z
+      .object({
+        annotationIds: z.array(uid).max(200).optional(),
+        instruction: z.string().max(4000).optional(),
+      })
+      .parse(r.body ?? {})
+    return orchestrator.planRevision(book(r), cid(r), body.annotationIds, body.instruction)
+  })
+  app.post(cp + '/revise/execute', async (r) => {
+    const body = z
+      .object({
+        mode: z.enum(['local', 'chapter', 'auto_plan']).default('auto_plan'),
+        annotationIds: z.array(uid).max(200).optional(),
+        instruction: z.string().max(12000).optional(),
+      })
+      .parse(r.body ?? {})
+    const { graphId } = orchestrator.startRevision(book(r), cid(r), body)
+    return { graphId }
+  })
+  app.post(cp + '/revise/apply', async (r) => {
+    const body = z
+      .object({
+        text: prose,
+        base: revision,
+        version: revision,
+        appliedAnnotationIds: z.array(uid).max(200).optional(),
+      })
+      .parse(r.body)
+    return orchestrator.applyRevision(book(r), cid(r), body)
+  })
+
+  // 6. Chapter Complete & Approval-Free Silent Asset Archive + Audit Log (Stage 5)
+  app.post(cp + '/complete', async (r) => {
+    const body = z
+      .object({
+        text: prose,
+        base: revision,
+        version: revision,
+      })
+      .parse(r.body)
+    const res = orchestrator.completeChapter(book(r), cid(r), body)
+    return { revision: res.revision, graphId: res.graphId }
+  })
+  app.get(bp + '/assets/audit', async (r) => {
+    const b = book(r)
+    const chapter = (r.query as Record<string, string>)?.chapter
+    return b.auditLogs(chapter || undefined)
+  })
+  app.post(bp + '/assets/audit/:logId/revert', async (r) => {
+    return revertAuditLog(book(r), params(r).logId)
+  })
+
+  // 7. Chief Multi-Turn Chat & Editorial Decisions Ledger
+  app.get(bp + '/chief/messages', async (r) => {
+    const q = r.query as Record<string, string>
+    const scope = q?.scope === 'chapter' ? 'chapter' : 'book'
+    const scopeId = scope === 'chapter' ? (q?.scopeId ?? '') : ''
+    return book(r).chiefMessages(scope, scopeId)
+  })
+  app.post(bp + '/chief/chat', async (r, p) => {
+    const b = book(r)
+    const body = z
+      .object({
+        scope: z.enum(['book', 'chapter']).default('book'),
+        scopeId: z.string().max(120).optional().default(''),
+        message: z.string().trim().min(1).max(12000),
+        stream: z.boolean().optional(),
+      })
+      .parse(r.body)
+
+    const wantsStream =
+      body.stream === true || String(r.headers.accept ?? '').includes('text/event-stream')
+    if (!wantsStream) {
+      return orchestrator.chatWithChief(b, body, AbortSignal.timeout(180_000))
+    }
+
+    p.hijack()
+    p.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    })
+    const controller = new AbortController()
+    p.raw.on('close', () => controller.abort())
+    const writeEvent = (evt: Record<string, unknown>) => {
+      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.write('data: ' + JSON.stringify(evt) + '\n\n')
+    }
+    try {
+      const result = await orchestrator.chatWithChief(b, body, controller.signal, {
+        onDelta: (delta) => writeEvent({ type: 'delta', delta }),
+        onTool: (tool) => writeEvent({ type: 'tool', tool }),
+        onAction: (action) => writeEvent({ type: 'action', action }),
+      })
+      writeEvent({ type: 'done', ...result })
+    } catch (err) {
+      writeEvent({ type: 'error', error: err instanceof Error ? err.message : '主编回复失败' })
+    } finally {
+      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
+    }
+  })
+
+  app.get(bp + '/decisions', async (r) => {
+    const q = r.query as Record<string, string>
+    return book(r).decisions({
+      scope: q?.scope as any,
+      scopeId: q?.scopeId,
+      status: q?.status as any,
+    })
+  })
+  app.post(bp + '/decisions', async (r) => {
+    const input = editorialDecisionInputSchema.parse(r.body)
+    return book(r).upsertDecision(input)
+  })
+  app.patch(bp + '/decisions/:did', async (r) => {
+    const patch = z
+      .object({
+        scope: z.enum(decisionScopes).optional(),
+        scopeId: z.string().max(120).optional(),
+        category: z.enum(decisionCategories).optional(),
+        content: z.string().trim().min(1).max(2000).optional(),
+        status: z.enum(decisionStatuses).optional(),
+      })
+      .parse(r.body)
+    return book(r).updateDecision(params(r).did, patch)
+  })
+  app.delete(bp + '/decisions/:did', async (r) => {
+    book(r).deleteDecision(params(r).did)
+    return { ok: true }
+  })
+
+  // 8. DAG Workflow Graphs & Real-time SSE Stream
+  app.get(bp + '/workflows', async (r) => {
+    const chapter = (r.query as Record<string, string>)?.chapter
+    return scheduler.listGraphs(book(r), chapter || undefined)
+  })
+  app.get(bp + '/workflows/:graphId', async (r) => scheduler.getGraph(book(r), params(r).graphId))
+  app.post(bp + '/workflows/:graphId/cancel', async (r) => {
+    scheduler.getGraph(book(r), params(r).graphId)
+    return { ok: true, cancelled: scheduler.cancelGraph(params(r).graphId) }
+  })
+  app.get(bp + '/workflows/:graphId/stream', async (r, p) => {
+    const b = book(r)
+    const graphId = uid.parse(params(r).graphId)
+    scheduler.getGraph(b, graphId)
+    p.hijack()
+    p.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    })
+    const eventKey = 'graph:' + graphId
+    let closed = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      clearInterval(heartbeat)
+      scheduler.events.off(eventKey, send)
+    }
+    const send = () => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      const graph = scheduler.getGraph(b, graphId)
+      p.raw.write('data: ' + JSON.stringify(graph) + '\n\n')
+      if (!['queued', 'running'].includes(graph.status)) {
+        cleanup()
+        p.raw.end()
+      }
+    }
+    const heartbeat = setInterval(() => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write(': ping\n\n')
+    }, 15000)
+    scheduler.events.on(eventKey, send)
+    p.raw.on('close', cleanup)
+    send()
+  })
+
+  if (existsSync(join(web, 'index.html'))) {
+    for (const path of ['/', '/settings']) {
+      app.get(path, async (_r, p) =>
+        p
+          .header('Cache-Control', 'no-cache')
+          .type('text/html; charset=utf-8')
+          .send(createReadStream(join(web, 'index.html'))),
+      )
+    }
+    for (const [name, mime] of Object.entries({
+      'manifest.webmanifest': 'application/manifest+json',
+      'favicon.ico': 'image/x-icon',
+      'xuande-icon.png': 'image/png',
+      'xuande-192.png': 'image/png',
+      'xuande-512.png': 'image/png',
+    })) {
+      app.get('/' + name, async (_r, p) =>
+        p.header('Cache-Control', 'no-cache').type(mime).send(createReadStream(join(web, name))),
+      )
+    }
+    const assetTypes: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.jpg': 'image/jpeg' }
+    for (const asset of readdirSync(join(web, 'assets'))) {
+      const type = assetTypes[extname(asset)]
+      if (type)
+        app.get('/assets/' + asset, async (_r, p) =>
+          p
+            .header('Cache-Control', 'public, max-age=31536000, immutable')
+            .type(type)
+            .send(createReadStream(join(web, 'assets', asset))),
+        )
+    }
+  }
+  app.addHook('onClose', async () => {
+    organizer.close()
+    for (const controller of jobs.controller.values()) controller.abort()
+    await jobs.tail
+    await scheduler.close()
+    library.close()
+    closeDb(settings.db)
+  })
+  return { app, library, settings, jobs, scheduler, orchestrator, blueprint }
+}

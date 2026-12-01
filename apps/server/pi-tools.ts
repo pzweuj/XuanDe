@@ -1,0 +1,618 @@
+import type { AgentTool } from './runtime-pi.js'
+import type { Book } from './storage.js'
+import { stripEmpty } from './context.js'
+import {
+  buildAliasMap,
+  characterRoles,
+  characterStatuses,
+  decisionCategories,
+  decisionScopes,
+  kinds,
+  loreCategories,
+  storyboardBeatSchema,
+} from './story.js'
+
+function textResult(data: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data) }],
+    details: data,
+  }
+}
+
+export function describeToolCall(toolName: string, args: unknown): string {
+  const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>
+  switch (toolName) {
+    case 'search_book':
+      return `检索全书：${String(a.query ?? '')}`
+    case 'get_character':
+      return `查阅人物档案：${String(a.name ?? '')}`
+    case 'get_lore':
+      return `查阅词条百科：${String(a.title ?? '')}`
+    case 'get_chapter_excerpt':
+      return `查阅章节原文：${String(a.chapterTitle ?? a.chapter ?? '')}`
+    case 'query_facts':
+      return `核查历史正史：${[a.subject, a.kind].filter(Boolean).join(' · ') || '全部'}`
+    case 'propose_character':
+      return `提交人物提案：${String(a.name ?? '')}`
+    case 'propose_lore':
+      return `提交词条提案：${String(a.title ?? '')}`
+    case 'read_inbox_file':
+      return `读取沙箱文件：${String(a.path ?? '')}`
+    case 'run_python':
+      return '沙箱执行 Python 解析脚本'
+    case 'upsert_decision':
+      return `记录编辑部决议（${String(a.scope ?? 'book')}）：${String(a.content ?? '').slice(0, 30)}`
+    case 'get_storyboards':
+      return `查阅章节分镜：${String(a.chapterTitle ?? a.chapterId ?? '当前章')}`
+    case 'sync_storyboard':
+      return `同步章节分镜：${String(a.chapterTitle ?? a.chapterId ?? '当前章')}`
+    case 'update_chapter_outline':
+      return `更新章节小纲：${String(a.chapterTitle ?? a.chapterId ?? '当前章')}`
+    case 'dispatch_planner':
+      return '派发策划编译分场'
+    case 'dispatch_review':
+      return '派发连续性与文学复审'
+    case 'dispatch_blueprint':
+      return '派发策划批量生成/重排小纲'
+    case 'dispatch_draft':
+      return '派发单章初稿全闭环工作流'
+    default:
+      return toolName
+  }
+}
+
+export function buildResearchTools(
+  book: Book,
+  cid?: string,
+  scope: 'all' | 'earlier' = 'all',
+): AgentTool<any>[] {
+  const currentPos = cid ? book.chapter(cid).position : 2147483647
+  const earlierIds = new Set(book.chapters().filter((c) => c.position < currentPos).map((c) => c.id))
+
+  const searchBookTool: AgentTool<any> = {
+    name: 'search_book',
+    label: '全书检索',
+    description: '按关键词检索本书的正文、小纲、人物档案、词条百科与已确认正史，返回匹配摘要。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '要检索的关键词（人名、地名、道具、关键语句等）' },
+        limit: { type: 'number', description: '最多返回条数，默认 12，上限 25' },
+      },
+      required: ['query'],
+    },
+    execute: async (_id, params: { query: string; limit?: number }) => {
+      const limit = Math.min(20, Math.max(1, Number(params.limit || 8)))
+      let hits = book.search(String(params.query ?? ''))
+      if (scope === 'earlier') {
+        hits = hits.filter(
+          (h) =>
+            h.type === 'character' ||
+            h.type === 'lore' ||
+            h.type === 'note' ||
+            (h.chapterId ? earlierIds.has(h.chapterId) : false),
+        )
+      }
+      return textResult({ total: hits.length, hits: hits.slice(0, limit) })
+    },
+  }
+
+  const getCharacterTool: AgentTool<any> = {
+    name: 'get_character',
+    label: '查阅人物档案',
+    description: '按人物姓名或别名获取完整人物卡设定以及该人物在前文中的全部已确认正史记录。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '人物姓名或别名' },
+      },
+      required: ['name'],
+    },
+    execute: async (_callId, params: { name: string }) => {
+      const target = String(params.name ?? '').trim()
+      const cards = book.characters()
+      const card = cards.find((c) => c.name === target || c.aliases.includes(target))
+      const canonical = buildAliasMap(cards)
+      const norm = canonical.get(target) ?? target
+      const facts = book
+        .facts(cid)
+        .filter((f) => f.status === 'accepted' && (canonical.get(f.subject) ?? f.subject) === norm)
+        .map((f) => ({
+          id: f.id,
+          chapter: f.chapterTitle,
+          kind: f.kind,
+          key: f.key,
+          value: f.value,
+          action: f.action,
+          day: f.day,
+          evidence: f.evidence,
+        }))
+      if (!card && !facts.length) return textResult({ found: false, message: `未找到人物「${target}」` })
+      return textResult({
+        found: true,
+        profile: card ? stripEmpty((({ id: _cid, version: _v, ...rest }) => rest)(card) as any) : null,
+        canonHistory: facts.slice(-25),
+      })
+    },
+  }
+
+  const getLoreTool: AgentTool<any> = {
+    name: 'get_lore',
+    label: '查阅词条百科',
+    description: '按词条名称或别名读取完整的世界观/地点/势力/道具/规则/伏笔词条内容。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '词条名称或别名' },
+      },
+      required: ['title'],
+    },
+    execute: async (_callId, params: { title: string }) => {
+      const target = String(params.title ?? '').trim()
+      const entry = book
+        .lore()
+        .find((l) => l.title === target || l.aliases.includes(target) || l.title.includes(target))
+      if (!entry) return textResult({ found: false, message: `未找到词条「${target}」` })
+      const { id: _lid, version: _v, ...rest } = entry
+      return textResult({ found: true, entry: stripEmpty(rest as any) })
+    },
+  }
+
+  const getChapterExcerptTool: AgentTool<any> = {
+    name: 'get_chapter_excerpt',
+    label: '查阅章节原文',
+    description: '读取指定前章的定稿正文片段（每次最多 3000 字），用于核对原文细节或接续前文。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chapterTitle: { type: 'string', description: '章节标题（支持模糊匹配）' },
+        offset: { type: 'number', description: '起始字符偏移，默认 0；传负数表示从章末倒数截取' },
+        length: { type: 'number', description: '读取字数，默认 2000，上限 3000' },
+      },
+      required: ['chapterTitle'],
+    },
+    execute: async (_id, params: { chapterTitle: string; offset?: number; length?: number }) => {
+      const q = String(params.chapterTitle ?? '').trim()
+      const chapters = book
+        .chapters()
+        .filter((c) => (scope === 'earlier' ? c.position < currentPos : true))
+      const ch = chapters.find((c) => c.title === q) ?? chapters.find((c) => c.title.includes(q))
+      if (!ch) return textResult({ found: false, message: `未找到章节「${q}」` })
+      const full = ch.revision ? book.revision(ch.revision) : book.draft(ch).text
+      const len = Math.min(2500, Math.max(100, Number(params.length || 1500)))
+      const rawOffset = Number(params.offset ?? 0)
+      const start = rawOffset < 0 ? Math.max(0, full.length + rawOffset) : Math.min(full.length, rawOffset)
+      return textResult({
+        found: true,
+        chapter: ch.title,
+        volume: ch.volume,
+        totalLength: full.length,
+        start,
+        excerpt: full.slice(start, start + len),
+      })
+    },
+  }
+
+  const queryFactsTool: AgentTool<any> = {
+    name: 'query_facts',
+    label: '查询历史正史',
+    description: '按主体（人物名或“读者”）与状态类型筛选前文已确认正史，可用于查证物品归属、伤病、秘密或伏笔。',
+    parameters: {
+      type: 'object',
+      properties: {
+        subject: { type: 'string', description: '可选：人物姓名、别名或“读者”' },
+        kind: { type: 'string', enum: [...kinds], description: '可选：正史状态类型' },
+      },
+    },
+    execute: async (_id, params: { subject?: string; kind?: string }) => {
+      const canonical = buildAliasMap(book.characters())
+      const wantSubject = params.subject?.trim()
+        ? (canonical.get(params.subject.trim()) ?? params.subject.trim())
+        : ''
+      const rows = book
+        .facts(cid)
+        .filter((f) => {
+          if (f.status !== 'accepted') return false
+          if (wantSubject && (canonical.get(f.subject) ?? f.subject) !== wantSubject) return false
+          if (params.kind && f.kind !== params.kind) return false
+          return true
+        })
+        .slice(0, 25)
+        .map((f) => ({
+          id: f.id,
+          chapter: f.chapterTitle,
+          kind: f.kind,
+          subject: f.subject,
+          key: f.key,
+          value: f.value,
+          action: f.action,
+          audience: f.audience,
+          day: f.day,
+          evidence: f.evidence,
+        }))
+      return textResult({ count: rows.length, facts: rows })
+    },
+  }
+
+  return [searchBookTool, getCharacterTool, getLoreTool, getChapterExcerptTool, queryFactsTool]
+}
+
+export function buildProposalTools(
+  book: Book,
+  cid: string,
+  createdIds: string[],
+): AgentTool<any>[] {
+  const proposeCharacterTool: AgentTool<any> = {
+    name: 'propose_character',
+    label: '提交人物提案',
+    description:
+      '向作者的「资产提案箱」提交一条新建或补充更新人物卡的草案（不会直接修改正式人物库，须作者点击采纳）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '人物主名' },
+        aliases: { type: 'array', items: { type: 'string' }, description: '别名或称谓列表' },
+        role: { type: 'string', enum: [...characterRoles], description: '角色定位' },
+        faction: { type: 'string', description: '所属阵营或势力' },
+        status: { type: 'string', enum: [...characterStatuses], description: '当前状态' },
+        identity: { type: 'string', description: '身份职业' },
+        appearance: { type: 'string', description: '外貌特征' },
+        personality: { type: 'string', description: '性格与说话方式' },
+        motivation: { type: 'string', description: '目标与动机' },
+        relationships: { type: 'string', description: '人物关系' },
+        background: { type: 'string', description: '背景与秘密' },
+        reason: { type: 'string', description: '提议建档或更新的简短理由' },
+        evidence: { type: 'string', description: '正文依据或讨论出处' },
+      },
+      required: ['name', 'reason'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      const { reason, evidence, ...data } = params
+      const saved = book.addProposal({
+        kind: 'character',
+        chapter: cid,
+        reason: String(reason ?? 'AI 提议建档'),
+        evidence: String(evidence ?? ''),
+        data,
+      })
+      if (!createdIds.includes(saved.id)) createdIds.push(saved.id)
+      return textResult({
+        ok: true,
+        proposalId: saved.id,
+        mode: saved.mode,
+        message: `已提交人物提案「${String(data.name)}」（${saved.mode === 'update' ? '补充更新' : '新建'}）至提案箱`,
+      })
+    },
+  }
+
+  const proposeLoreTool: AgentTool<any> = {
+    name: 'propose_lore',
+    label: '提交词条提案',
+    description:
+      '向作者的「资产提案箱」提交一条新建或补充更新词条百科的草案（地点、势力、道具、规则、术语或伏笔）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '词条名称' },
+        category: { type: 'string', enum: [...loreCategories], description: '词条分类' },
+        aliases: { type: 'array', items: { type: 'string' }, description: '别名或检索触发词' },
+        tags: { type: 'array', items: { type: 'string' }, description: '标签' },
+        summary: { type: 'string', description: '一句话摘要' },
+        content: { type: 'string', description: '详细设定内容' },
+        relatedCharacters: { type: 'array', items: { type: 'string' }, description: '关联人物主名' },
+        visibility: { type: 'string', enum: ['public', 'secret'], description: '公开常识或隐藏真相' },
+        reason: { type: 'string', description: '提议建档或更新的简短理由' },
+        evidence: { type: 'string', description: '正文依据或讨论出处' },
+      },
+      required: ['title', 'category', 'reason'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      const { reason, evidence, ...data } = params
+      const saved = book.addProposal({
+        kind: 'lore',
+        chapter: cid,
+        reason: String(reason ?? 'AI 提议建档'),
+        evidence: String(evidence ?? ''),
+        data,
+      })
+      if (!createdIds.includes(saved.id)) createdIds.push(saved.id)
+      return textResult({
+        ok: true,
+        proposalId: saved.id,
+        mode: saved.mode,
+        message: `已提交词条提案「${String(data.title)}」（${saved.mode === 'update' ? '补充更新' : '新建'}）至提案箱`,
+      })
+    },
+  }
+
+  return [proposeCharacterTool, proposeLoreTool]
+}
+
+export interface ChiefDispatchCallbacks {
+  onAction: (action: Record<string, unknown>) => void
+  dispatchDraft?: (cid: string) => Promise<{ graphId: string }>
+  dispatchReview?: (cid: string) => Promise<{ graphId: string; annotationCount?: number }>
+  dispatchBlueprintOutlines?: (opts: {
+    volumeName?: string
+    chapterIds?: string[]
+    instruction?: string
+    overwriteExisting?: boolean
+  }) => Promise<{ graphId: string }>
+}
+
+export function buildChiefTools(
+  book: Book,
+  currentCid: string | undefined,
+  callbacks: ChiefDispatchCallbacks,
+): AgentTool<any>[] {
+  const resolveChapter = (chapterId?: string, chapterTitle?: string) => {
+    if (chapterId) {
+      const hit = book.chapters().find((c) => c.id === chapterId)
+      if (hit) return hit
+    }
+    if (chapterTitle) {
+      const q = chapterTitle.trim()
+      const hit =
+        book.chapters().find((c) => c.title === q) ??
+        book.chapters().find((c) => c.title.includes(q))
+      if (hit) return hit
+    }
+    if (currentCid) return book.chapter(currentCid)
+    return book.chapters()[0]
+  }
+
+  const upsertDecisionTool: AgentTool<any> = {
+    name: 'upsert_decision',
+    label: '写入编辑部决议',
+    description:
+      '将作者拍板的长期文风、剧情锁定、人物规则或创作约束沉淀到「编辑部决议账本」，后续相关章节自动生效。',
+    parameters: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: [...decisionScopes], description: '作用域：book / volume / chapter' },
+        scopeId: {
+          type: 'string',
+          description: 'book 留空；volume 填卷名；chapter 填章节 ID（留空默认当前章）',
+        },
+        category: {
+          type: 'string',
+          enum: [...decisionCategories],
+          description: '类型：tone | plot_lock | constraint | character_rule',
+        },
+        content: { type: 'string', description: '清晰具体的决议内容' },
+        supersedeId: { type: 'string', description: '可选：被本条替代的旧决议 ID' },
+      },
+      required: ['scope', 'category', 'content'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      const scope = (params.scope as 'book' | 'volume' | 'chapter') || 'book'
+      let scopeId = String(params.scopeId ?? '').trim()
+      if (scope === 'chapter' && !scopeId && currentCid) scopeId = currentCid
+      if (scope === 'volume' && !scopeId && currentCid) scopeId = book.chapter(currentCid).volume
+      if (params.supersedeId && typeof params.supersedeId === 'string') {
+        try {
+          book.updateDecision(params.supersedeId, { status: 'superseded' })
+        } catch {
+          // ignore if old id does not exist
+        }
+      }
+      const saved = book.upsertDecision({
+        scope,
+        scopeId,
+        category: (params.category as any) || 'constraint',
+        content: String(params.content ?? '').trim(),
+      })
+      callbacks.onAction({
+        type: 'decision',
+        decisionId: saved.id,
+        scope: saved.scope,
+        category: saved.category,
+        content: saved.content,
+      })
+      return textResult({ ok: true, decision: saved })
+    },
+  }
+
+  const getStoryboardsTool: AgentTool<any> = {
+    name: 'get_storyboards',
+    label: '查阅章节分镜',
+    description: '读取指定章节的小纲、作者核心想法（chapterIntent）与细节分镜卡片列表。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chapterId: { type: 'string', description: '可选：章节 UUID' },
+        chapterTitle: { type: 'string', description: '可选：章节标题（支持模糊匹配）' },
+      },
+    },
+    execute: async (_id, params: { chapterId?: string; chapterTitle?: string }) => {
+      const ch = resolveChapter(params.chapterId, params.chapterTitle)
+      if (!ch) return textResult({ found: false, message: '未找到指定章节' })
+      return textResult({
+        found: true,
+        chapterId: ch.id,
+        title: ch.title,
+        volume: ch.volume,
+        outline: book.chapterOutline(ch.id),
+        storyboard: book.storyboard(ch.id),
+      })
+    },
+  }
+
+  const syncStoryboardTool: AgentTool<any> = {
+    name: 'sync_storyboard',
+    label: '更新章节分镜',
+    description:
+      '根据作者指示新增或更新指定章节的「本章核心想法」与「细节分镜卡片」。可选择追加（append=true）或完整替换。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chapterId: { type: 'string', description: '可选：章节 UUID' },
+        chapterTitle: { type: 'string', description: '可选：章节标题' },
+        chapterIntent: { type: 'string', description: '可选：更新后的本章核心想法' },
+        append: { type: 'boolean', description: 'true 表示追加分镜卡片到现有列表末尾；false 表示替换列表' },
+        storyboards: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              detail: { type: 'string' },
+              priority: { type: 'string', enum: ['must_hit', 'optional'] },
+              povHint: { type: 'string' },
+              secretNote: { type: 'string' },
+            },
+            required: ['title'],
+          },
+        },
+      },
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      const ch = resolveChapter(
+        params.chapterId as string | undefined,
+        params.chapterTitle as string | undefined,
+      )
+      if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+      const current = book.storyboard(ch.id)
+      const incoming = Array.isArray(params.storyboards)
+        ? params.storyboards.map((item) => storyboardBeatSchema.parse(item))
+        : []
+      const nextBeats = params.append
+        ? [...current.storyboards, ...incoming]
+        : incoming.length
+          ? incoming
+          : current.storyboards
+      const saved = book.saveStoryboard(ch.id, {
+        chapterIntent:
+          typeof params.chapterIntent === 'string' && params.chapterIntent.trim()
+            ? params.chapterIntent.trim()
+            : current.chapterIntent,
+        storyboards: nextBeats,
+      })
+      callbacks.onAction({
+        type: 'storyboard_updated',
+        chapterId: ch.id,
+        chapterTitle: ch.title,
+        beatCount: saved.storyboards.length,
+      })
+      return textResult({ ok: true, chapter: ch.title, storyboard: saved })
+    },
+  }
+
+  const updateOutlineTool: AgentTool<any> = {
+    name: 'update_chapter_outline',
+    label: '更新章节小纲',
+    description: '按作者明确要求修改指定章节的小纲文本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chapterId: { type: 'string', description: '可选：章节 UUID' },
+        chapterTitle: { type: 'string', description: '可选：章节标题' },
+        outline: { type: 'string', description: '更新后的完整章节小纲' },
+      },
+      required: ['outline'],
+    },
+    execute: async (_id, params: { chapterId?: string; chapterTitle?: string; outline: string }) => {
+      const ch = resolveChapter(params.chapterId, params.chapterTitle)
+      if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+      book.saveOutlineUnchecked(ch.id, String(params.outline ?? '').trim())
+      callbacks.onAction({
+        type: 'outline_updated',
+        chapterId: ch.id,
+        chapterTitle: ch.title,
+      })
+      return textResult({ ok: true, chapterId: ch.id, title: ch.title })
+    },
+  }
+
+  const tools: AgentTool<any>[] = [
+    upsertDecisionTool,
+    getStoryboardsTool,
+    syncStoryboardTool,
+    updateOutlineTool,
+  ]
+
+  if (callbacks.dispatchReview) {
+    tools.push({
+      name: 'dispatch_review',
+      label: '派发 AI 复审',
+      description: '对指定章节正文派发连续性审稿与文学审稿，并将结果挂载为正文批注。',
+      parameters: {
+        type: 'object',
+        properties: {
+          chapterId: { type: 'string' },
+          chapterTitle: { type: 'string' },
+        },
+      },
+      execute: async (_id, params: { chapterId?: string; chapterTitle?: string }) => {
+        const ch = resolveChapter(params.chapterId, params.chapterTitle)
+        if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+        const res = await callbacks.dispatchReview!(ch.id)
+        callbacks.onAction({
+          type: 'dispatch_review',
+          chapterId: ch.id,
+          chapterTitle: ch.title,
+          graphId: res.graphId,
+        })
+        return textResult({ ok: true, chapter: ch.title, ...res })
+      },
+    })
+  }
+
+  if (callbacks.dispatchBlueprintOutlines) {
+    tools.push({
+      name: 'dispatch_blueprint',
+      label: '派发批量小纲重排',
+      description: '派发策划按卷或指定章节批量生成/重排小纲（不覆盖已有正文的章节）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          volumeName: { type: 'string', description: '可选：指定卷名' },
+          instruction: { type: 'string', description: '调整说明' },
+          overwriteExisting: { type: 'boolean', description: '是否允许覆写尚未动笔的旧小纲' },
+        },
+      },
+      execute: async (_id, params: Record<string, unknown>) => {
+        const res = await callbacks.dispatchBlueprintOutlines!({
+          volumeName: params.volumeName as string | undefined,
+          instruction: params.instruction as string | undefined,
+          overwriteExisting: Boolean(params.overwriteExisting),
+        })
+        callbacks.onAction({
+          type: 'dispatch_blueprint',
+          graphId: res.graphId,
+        })
+        return textResult({ ok: true, ...res })
+      },
+    })
+  }
+
+  if (callbacks.dispatchDraft) {
+    tools.push({
+      name: 'dispatch_draft',
+      label: '派发初稿生成工作流',
+      description:
+        '仅在作者明确要求开始起草或生成初稿时调用：启动单章初稿方式 B 全闭环 DAG 工作流。绝不可擅自起草。',
+      parameters: {
+        type: 'object',
+        properties: {
+          chapterId: { type: 'string' },
+          chapterTitle: { type: 'string' },
+        },
+      },
+      execute: async (_id, params: { chapterId?: string; chapterTitle?: string }) => {
+        const ch = resolveChapter(params.chapterId, params.chapterTitle)
+        if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+        const res = await callbacks.dispatchDraft!(ch.id)
+        callbacks.onAction({
+          type: 'dispatch_draft',
+          chapterId: ch.id,
+          chapterTitle: ch.title,
+          graphId: res.graphId,
+        })
+        return textResult({ ok: true, chapter: ch.title, ...res })
+      },
+    })
+  }
+
+  return tools
+}

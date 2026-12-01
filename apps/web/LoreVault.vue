@@ -1,0 +1,347 @@
+<script setup lang="ts">
+import { computed, nextTick, ref } from 'vue'
+import {
+  api,
+  clientId,
+  loreCategoryNames,
+  type CharacterCard,
+  type LoreCategory,
+  type LoreEntry,
+} from './client'
+import UiIcon from './UiIcon.vue'
+
+const props = defineProps<{
+  bookId: string
+  entries: LoreEntry[]
+  characters: CharacterCard[]
+}>()
+const emit = defineEmits<{
+  saved: [entry: LoreEntry]
+  deleted: [id: string]
+}>()
+
+const query = ref('')
+const activeCategory = ref<'all' | LoreCategory>('all')
+const draft = ref<LoreEntry>()
+const titleField = ref<HTMLInputElement>()
+const saving = ref(false)
+const error = ref('')
+const aliasInput = ref('')
+const tagInput = ref('')
+
+const categories = Object.entries(loreCategoryNames) as [LoreCategory, string][]
+
+const counts = computed(() => {
+  const map: Record<string, number> = { all: props.entries.length }
+  for (const [k] of categories) map[k] = 0
+  for (const e of props.entries) map[e.category] = (map[e.category] ?? 0) + 1
+  return map
+})
+
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return props.entries.filter((e) => {
+    if (activeCategory.value !== 'all' && e.category !== activeCategory.value) return false
+    if (!q) return true
+    return [e.title, ...e.aliases, ...e.tags, e.summary, e.content, ...e.relatedCharacters]
+      .join(' ')
+      .toLowerCase()
+      .includes(q)
+  })
+})
+
+async function edit(entry?: LoreEntry) {
+  draft.value = entry
+    ? {
+        ...entry,
+        aliases: [...entry.aliases],
+        tags: [...entry.tags],
+        relatedCharacters: [...entry.relatedCharacters],
+      }
+    : {
+        id: clientId(),
+        version: '',
+        title: '',
+        category: activeCategory.value === 'all' ? 'location' : activeCategory.value,
+        aliases: [],
+        tags: [],
+        summary: '',
+        content: '',
+        relatedCharacters: [],
+        visibility: 'public',
+      }
+  aliasInput.value = draft.value.aliases.join('，')
+  tagInput.value = draft.value.tags.join('，')
+  error.value = ''
+  await nextTick()
+  titleField.value?.focus()
+}
+
+function splitList(text: string) {
+  return [...new Set(text.split(/[，,\n]/).map((s) => s.trim()).filter(Boolean))]
+}
+
+function toggleChar(name: string) {
+  if (!draft.value) return
+  const list = draft.value.relatedCharacters
+  const idx = list.indexOf(name)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(name)
+}
+
+async function save() {
+  if (!draft.value || saving.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    const payload = {
+      ...draft.value,
+      aliases: splitList(aliasInput.value),
+      tags: splitList(tagInput.value),
+    }
+    const saved = await api<LoreEntry>(`/books/${props.bookId}/lore/${payload.id}`, 'PUT', payload)
+    emit('saved', saved)
+    draft.value = undefined
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function remove(entry: LoreEntry) {
+  if (!window.confirm(`确定删除词条「${entry.title}」？此操作不可撤销。`)) return
+  await api(`/books/${props.bookId}/lore/${entry.id}`, 'DELETE')
+  emit('deleted', entry.id)
+}
+</script>
+<template>
+  <section class="lore-vault" aria-label="词条百科">
+    <form v-if="draft" class="entry-editor" @submit.prevent="save">
+      <h2>{{ draft.version ? '编辑词条' : '新增词条' }}</h2>
+      <fieldset :disabled="saving">
+        <label>
+          词条名称
+          <input ref="titleField" v-model.trim="draft.title" maxlength="240" required placeholder="例如：黑水渡 / 青鸟社 / 潮历规则" />
+        </label>
+        <label>
+          词条分类
+          <select v-model="draft.category">
+            <option v-for="[k, name] in categories" :key="k" :value="k">{{ name }}</option>
+          </select>
+        </label>
+        <label>
+          别名 / 检索触发词（逗号分隔）
+          <input v-model="aliasInput" placeholder="场景提及这些词时可匹配到执笔材料" />
+        </label>
+        <label>
+          信息边界（是否对执笔可见）
+          <select v-model="draft.visibility">
+            <option value="public">公开常识（本场提及可注入执笔）</option>
+            <option value="secret">隐藏真相（仅策划与连续性审稿可见）</option>
+          </select>
+        </label>
+        <label class="wide">
+          一句话摘要
+          <input v-model="draft.summary" maxlength="1000" placeholder="简洁概括核心特征，用于卡片与场景情报卡展示" />
+        </label>
+        <label class="wide">
+          详细设定
+          <textarea v-model="draft.content" rows="7" maxlength="30000" placeholder="记录细节、历史沿革、运作机制、禁忌或写作注意事项…"></textarea>
+        </label>
+        <label class="wide">
+          标签（逗号分隔）
+          <input v-model="tagInput" placeholder="例如：核心线索，北方边境，第一卷" />
+        </label>
+        <div v-if="characters.length" class="wide chip-field">
+          <span class="field-caption">关联人物</span>
+          <div class="chip-picker">
+            <button
+              v-for="c in characters"
+              :key="c.id"
+              type="button"
+              class="chip"
+              :class="{ selected: draft.relatedCharacters.includes(c.name) }"
+              @click="toggleChar(c.name)"
+            >
+              {{ c.name }}
+            </button>
+          </div>
+        </div>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <div class="actions">
+          <button class="primary">保存词条</button>
+          <button type="button" @click="draft = undefined">取消</button>
+        </div>
+      </fieldset>
+    </form>
+    <template v-else>
+      <div class="asset-toolbar">
+        <div class="pill-tabs" role="tablist" aria-label="词条分类筛选">
+          <button :class="{ active: activeCategory === 'all' }" @click="activeCategory = 'all'">
+            全部 <span>{{ counts.all }}</span>
+          </button>
+          <button
+            v-for="[k, name] in categories"
+            :key="k"
+            :class="{ active: activeCategory === k }"
+            @click="activeCategory = k"
+          >
+            {{ name }} <span v-if="counts[k]">{{ counts[k] }}</span>
+          </button>
+        </div>
+        <div class="asset-toolbar-right">
+          <input v-model="query" class="search-input" type="search" placeholder="检索词条名、别名或内容…" aria-label="检索词条" />
+          <button class="primary" @click="edit()"><UiIcon name="plus" />新增词条</button>
+        </div>
+      </div>
+
+      <p v-if="!entries.length" class="asset-empty">
+        将地点、势力、道具、世界规则与伏笔沉淀为独立词条。设为「公开常识」的词条会在分场提及关键词时自动注入执笔材料；设为「隐藏真相」则严守信息边界，绝不提前剧透。
+      </p>
+      <p v-else-if="!filtered.length" class="muted">没有符合当前筛选条件的词条。</p>
+
+      <div v-else class="asset-grid">
+        <article v-for="entry in filtered" :key="entry.id" class="entry-card lore-card" :aria-label="entry.title">
+          <header>
+            <span class="cat-badge" :data-cat="entry.category">{{ loreCategoryNames[entry.category] }}</span>
+            <span class="vis-badge" :data-vis="entry.visibility">
+              {{ entry.visibility === 'secret' ? '隐藏真相' : '公开常识' }}
+            </span>
+            <span
+              v-if="entry._meta?.autoCreatedChapter || entry._meta?.lastAutoUpdatedChapter"
+              class="v2-auto-badge"
+              title="完章后由系统静默归档自动入库/补全"
+            >
+              {{ entry._meta?.autoCreatedChapter ? '自动入库' : '自动更新' }}
+            </span>
+            <span
+              v-if="entry._meta?.manualFields?.length"
+              class="v2-lock-badge"
+              :title="'作者手工锁定字段：' + entry._meta.manualFields.join('、')"
+            >
+              🔒 {{ entry._meta.manualFields.length }}
+            </span>
+            <div class="entry-tools">
+              <button title="编辑词条" :aria-label="'编辑' + entry.title" @click="edit(entry)"><UiIcon name="write" /></button>
+              <button title="删除词条" :aria-label="'删除' + entry.title" @click="remove(entry)"><UiIcon name="trash" /></button>
+            </div>
+          </header>
+          <h3>{{ entry.title }}</h3>
+          <p v-if="entry.aliases.length" class="alias-line">别名：{{ entry.aliases.join(' / ') }}</p>
+          <p class="excerpt">{{ entry.summary || entry.content || '尚未填写详细内容' }}</p>
+          <footer v-if="entry.tags.length || entry.relatedCharacters.length" class="card-tags">
+            <span v-for="c in entry.relatedCharacters" :key="'c-' + c" class="mini-tag person">{{ c }}</span>
+            <span v-for="t in entry.tags" :key="'t-' + t" class="mini-tag">{{ t }}</span>
+          </footer>
+        </article>
+      </div>
+    </template>
+  </section>
+</template>
+<style scoped>
+.lore-vault {
+  display: grid;
+  gap: 16px;
+}
+.lore-card {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 14px;
+}
+.lore-card header {
+  padding: 12px 14px 6px 16px;
+  gap: 6px;
+}
+.lore-card h3 {
+  margin: 2px 16px 6px;
+  font: 650 17px/1.35 'Songti SC', SimSun, serif;
+}
+.alias-line {
+  margin: 0 16px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.lore-card .excerpt {
+  margin: 0 16px 10px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.card-tags {
+  margin: auto 16px 0;
+  padding-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cat-badge,
+.vis-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+.cat-badge {
+  background: #e6eef3;
+  color: #244861;
+}
+.cat-badge[data-cat='plot'] {
+  background: #f5eadb;
+  color: #825317;
+}
+.cat-badge[data-cat='item'] {
+  background: #e4f1ea;
+  color: #1f5c41;
+}
+.cat-badge[data-cat='faction'] {
+  background: #ece7f5;
+  color: #4f3a7d;
+}
+.vis-badge[data-vis='public'] {
+  background: #eef2ee;
+  color: #365947;
+}
+.vis-badge[data-vis='secret'] {
+  background: #fae8e6;
+  color: #933126;
+}
+.mini-tag {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--field);
+  color: var(--muted);
+}
+.mini-tag.person {
+  background: #e8eef3;
+  color: #2c4e66;
+}
+.chip-field {
+  display: grid;
+  gap: 6px;
+}
+.field-caption {
+  font-size: 0.89rem;
+  color: var(--ink);
+}
+.chip-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  border-radius: 99px;
+  font-size: 12px;
+  padding: 4px 11px;
+}
+.chip.selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+</style>

@@ -1,0 +1,2400 @@
+<script setup lang="ts">
+import {
+  ref,
+  computed,
+  defineAsyncComponent,
+  onMounted,
+  watch,
+  onErrorCaptured,
+  onBeforeUnmount,
+  nextTick,
+} from 'vue'
+import {
+  api,
+  ApiError,
+  computeWordBudget,
+  countWords,
+  roleNames,
+  states,
+  type AnnotationItem,
+  type Book,
+  type BookSummary,
+  type Chapter,
+  type CharacterCard,
+  type Detail,
+  type Draft,
+  type LoreEntry,
+  type Notes,
+  type WorkflowGraph,
+} from './client'
+import UiIcon from './UiIcon.vue'
+import Assistant from './Assistant.vue'
+import CodeOverlay from './CodeOverlay.vue'
+import SelectionToolbar from './SelectionToolbar.vue'
+import { getTextareaSelectionPosition, type SelectionPosition } from './textarea-caret'
+
+const Settings = defineAsyncComponent(() => import('./Settings.vue'))
+const Import = defineAsyncComponent(() => import('./Import.vue'))
+const BookOverview = defineAsyncComponent(() => import('./BookOverview.vue'))
+const Bookshelf = defineAsyncComponent(() => import('./Bookshelf.vue'))
+const AssetOrganizer = defineAsyncComponent(() => import('./AssetOrganizer.vue'))
+const CharacterCards = defineAsyncComponent(() => import('./CharacterCards.vue'))
+const LoreVault = defineAsyncComponent(() => import('./LoreVault.vue'))
+const CanonLedger = defineAsyncComponent(() => import('./CanonLedger.vue'))
+const TimelineView = defineAsyncComponent(() => import('./TimelineView.vue'))
+const OutlineBoard = defineAsyncComponent(() => import('./OutlineBoard.vue'))
+const GlobalSearch = defineAsyncComponent(() => import('./GlobalSearch.vue'))
+const BatchArchive = defineAsyncComponent(() => import('./BatchArchive.vue'))
+const DiffView = defineAsyncComponent(() => import('./DiffView.vue'))
+const ProposalInbox = defineAsyncComponent(() => import('./ProposalInbox.vue'))
+const BlueprintWizard = defineAsyncComponent(() => import('./BlueprintWizard.vue'))
+const StoryboardEditor = defineAsyncComponent(() => import('./StoryboardEditor.vue'))
+const AnnotationRail = defineAsyncComponent(() => import('./AnnotationRail.vue'))
+
+type AssetTab = keyof Notes | 'lore' | 'proposals' | 'canon' | 'timeline' | 'structure'
+type AnnotationFilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
+
+const authed = ref(false)
+const loading = ref(true)
+const chapterLoading = ref(false)
+const password = ref('')
+const message = ref('')
+const books = ref<BookSummary[]>([])
+const book = ref<Book>()
+const detail = ref<Detail>()
+const text = ref('')
+const editor = ref<HTMLTextAreaElement>()
+const backdrop = ref<HTMLDivElement>()
+const panel = ref<InstanceType<typeof Assistant>>()
+const annotationRailRef = ref<any>()
+const chapterMode = ref<'prose' | 'storyboard'>('prose')
+const showAnnotationRail = ref(false)
+const openAnnotationCount = ref(0)
+const chapterAnnotations = ref<AnnotationItem[]>([])
+const annotationFilter = ref<AnnotationFilterMode>('all')
+const activeAnnotationId = ref('')
+const showStoryboardDrawer = ref(false)
+const showMoreMenu = ref(false)
+const showTocMenu = ref(false)
+const activeV2GraphId = ref('')
+const draftGenerating = ref(false)
+const bgArchivingChapters = ref<string[]>([])
+const completingChapter = ref(false)
+const workPage = ref('')
+const title = ref('')
+const volume = ref('第一卷')
+const selectedBook = ref('')
+const saveState = ref('')
+const error = ref('')
+const mobilePane = ref('正文')
+const historyText = ref('')
+const historyId = ref('')
+const remote = ref<Detail>()
+const formNotes = ref<Notes>({ world: '', outline: '', characters: '', notes: '', style: '' })
+const noteTab = ref<AssetTab>('characters')
+
+// Editorial writing appearance preferences
+const paperTheme = ref<'paper' | 'sepia' | 'night'>(
+  (localStorage.getItem('xuande.theme') as 'paper' | 'sepia' | 'night') || 'paper',
+)
+const fontSize = ref<number>(Number(localStorage.getItem('xuande.fontSize') || 18))
+const showAppearance = ref(false)
+const showWordTarget = ref(false)
+const chapterTargetInput = ref('')
+const chapterTargetSaving = ref(false)
+watch(paperTheme, (v) => localStorage.setItem('xuande.theme', v))
+watch(fontSize, (v) => localStorage.setItem('xuande.fontSize', String(v)))
+
+const currentWordCount = computed(() => countWords(text.value))
+const currentWordBudget = computed(() =>
+  computeWordBudget(book.value?.meta, detail.value?.targetWords),
+)
+const wordBudgetState = computed<'ok' | 'under' | 'over' | ''>(() => {
+  const b = currentWordBudget.value
+  if (!b) return ''
+  const n = currentWordCount.value
+  if (n > b.max) return 'over'
+  if (n >= b.min) return 'ok'
+  return 'under'
+})
+const viewFinalizedDiff = ref(false)
+const isFinalized = computed(() => Boolean(detail.value?.revision))
+const hasFinalizedEdits = computed(() =>
+  Boolean(detail.value?.revision && text.value !== detail.value.text),
+)
+const finalizedWordCount = computed(() => countWords(detail.value?.text ?? ''))
+const finalizedWordDelta = computed(() => currentWordCount.value - finalizedWordCount.value)
+watch(hasFinalizedEdits, (edited) => {
+  if (!edited) viewFinalizedDiff.value = false
+})
+
+const noteLabels: Record<keyof Notes, string> = {
+  world: '世界观',
+  outline: '全书大纲',
+  characters: '人物设定',
+  notes: '作者笔记',
+  style: '作品文风',
+}
+const assetSections: { key: AssetTab; label: string; group: 'asset' | 'note' }[] = [
+  { key: 'characters', label: '人物设定', group: 'asset' },
+  { key: 'lore', label: '词条百科', group: 'asset' },
+  { key: 'canon', label: '正史台账', group: 'asset' },
+  { key: 'proposals', label: '自动入库审计', group: 'asset' },
+  { key: 'timeline', label: '故事时间轴', group: 'asset' },
+  { key: 'structure', label: '卷章结构', group: 'asset' },
+  { key: 'world', label: '世界观', group: 'note' },
+  { key: 'outline', label: '全书大纲', group: 'note' },
+  { key: 'notes', label: '作者笔记', group: 'note' },
+  { key: 'style', label: '作品文风', group: 'note' },
+]
+const validAssetKeys = new Set<string>(assetSections.map((s) => s.key))
+const isTextNoteTab = computed(
+  () => noteTab.value === 'world' || noteTab.value === 'outline' || noteTab.value === 'notes' || noteTab.value === 'style',
+)
+const isAssetHubTab = computed(() =>
+  ['characters', 'lore', 'proposals', 'canon', 'timeline', 'structure'].includes(noteTab.value),
+)
+
+const settingsPage = ref(location.pathname === '/settings')
+type SettingsTab = 'agents' | 'models'
+const settingsLinks = [
+  { id: 'agents', label: 'Agent 设置', icon: 'agents' },
+  { id: 'models', label: '模型设置', icon: 'layers' },
+] as const
+
+function currentTab(): SettingsTab {
+  const id = new URLSearchParams(location.search).get('section')
+  if (id === 'gateways') return 'models'
+  return settingsLinks.find((link) => link.id === id)?.id ?? 'agents'
+}
+const settingsTab = ref(currentTab())
+const settingsRole = ref<keyof typeof roleNames | undefined>(currentSettingsRole())
+function currentSettingsRole(): keyof typeof roleNames | undefined {
+  const role = new URLSearchParams(location.search).get('role')
+  return role && role in roleNames ? (role as keyof typeof roleNames) : undefined
+}
+const sidebarOpen = ref(false)
+const assistantVisible = ref(true)
+const assistantWidth = ref<number>(Number(localStorage.getItem('xuande.assistantWidth') || 0))
+const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '' })
+const selectionPos = ref<SelectionPosition | null>(null)
+const modelReady = ref(true)
+const mobileFocus = ref(false)
+const returnToOverview = ref(false)
+
+const layoutStyle = computed(() =>
+  assistantVisible.value && assistantWidth.value >= 290
+    ? { '--assistant-width': `${assistantWidth.value}px` }
+    : undefined,
+)
+
+function setAssistantWidth(width: number) {
+  const clamped = Math.max(290, Math.min(580, Math.round(width)))
+  assistantWidth.value = clamped
+  localStorage.setItem('xuande.assistantWidth', String(clamped))
+}
+
+function resetAssistantWidth() {
+  assistantWidth.value = 0
+  localStorage.removeItem('xuande.assistantWidth')
+}
+
+function closeMobileDrawer() {
+  sidebarOpen.value = false
+  if (mobilePane.value === '目录') mobilePane.value = '正文'
+}
+
+function toggleMobileFocus() {
+  mobileFocus.value = !mobileFocus.value
+  if (mobileFocus.value) {
+    sidebarOpen.value = false
+    showWordTarget.value = false
+  }
+}
+
+watch([workPage, settingsPage, mobilePane, detail], () => {
+  if (workPage.value || settingsPage.value || mobilePane.value !== '正文' || !detail.value) {
+    mobileFocus.value = false
+  }
+})
+
+function bookPath(view: 'book' | 'manuscript', id = book.value?.id) {
+  return id ? '/?' + new URLSearchParams({ book: id, view }) : '/'
+}
+async function overview() {
+  if (!book.value) return
+  await flushIfNeeded()
+  changeUrl(bookPath('book'))
+  await syncPage()
+}
+const breadcrumb = computed(() =>
+  settingsPage.value
+    ? settingsLinks.find((link) => link.id === settingsTab.value)?.label
+    : (book.value?.title ?? '手稿编辑'),
+)
+const noteDrafts = new Map<string, Notes>()
+const notesSaving = ref(false)
+const notesChanged = computed(
+  () =>
+    book.value &&
+    Object.keys(noteLabels).some(
+      (key) => formNotes.value[key as keyof Notes] !== book.value!.notes[key as keyof Notes],
+    ),
+)
+const pageHeading = ref<HTMLHeadingElement>()
+watch(workPage, async (page) => {
+  sidebarOpen.value = false
+  showAppearance.value = false
+  showWordTarget.value = false
+  if (page) {
+    await nextTick()
+    pageHeading.value?.focus()
+  }
+})
+function changeUrl(path: string, replace = false) {
+  if (location.pathname + location.search === path) return
+  if (replace) window.history.replaceState({}, '', path)
+  else window.history.pushState({}, '', path)
+}
+function showPage(page: string, autoLoadChapter = true) {
+  if (workPage.value !== page) returnToOverview.value = workPage.value === '作品总览' && !!page
+  if (page && settingsPage.value) {
+    settingsPage.value = false
+    changeUrl('/')
+  }
+  if (!page || (new URLSearchParams(location.search).get('view') === 'notes' && page !== '作品设定'))
+    changeUrl(bookPath('manuscript'))
+  workPage.value = page
+  sidebarOpen.value = false
+  if (
+    autoLoadChapter &&
+    !page &&
+    !settingsPage.value &&
+    book.value &&
+    !detail.value &&
+    activeChapterSummary.value
+  ) {
+    openChapter(activeChapterSummary.value.id).catch(caught)
+  }
+}
+function displayNotes(tab: AssetTab) {
+  if (!book.value) return
+  formNotes.value = noteDrafts.get(book.value.id) ?? { ...book.value.notes }
+  noteTab.value = tab
+  showPage('作品设定')
+}
+async function syncPage() {
+  settingsPage.value = location.pathname === '/settings'
+  settingsTab.value = currentTab()
+  settingsRole.value = currentSettingsRole()
+  sidebarOpen.value = false
+  workPage.value = ''
+  const query = new URLSearchParams(location.search)
+  if (!settingsPage.value && authed.value) {
+    if (query.get('view') === 'bookshelf') {
+      books.value = await api('/books')
+      workPage.value = '我的书架'
+      return
+    }
+    const id = query.get('book') ?? book.value?.id
+    if (!id || !books.value.some((b) => b.id === id)) return
+    const wantsManuscript = query.get('view') === 'manuscript'
+    if (book.value?.id !== id) await openBook(id, undefined, wantsManuscript)
+    if (workPage.value === '稿件变更') return
+    if (query.get('view') === 'notes') {
+      const section = query.get('section') ?? 'world'
+      displayNotes((validAssetKeys.has(section) ? section : 'world') as AssetTab)
+    } else if (
+      query.get('view') === 'outline' &&
+      book.value?.chapters.some((ch) => ch.id === query.get('chapter'))
+    ) {
+      workPage.value = ''
+      await openChapter(query.get('chapter')!)
+      chapterMode.value = 'storyboard'
+    } else if (query.get('view') === 'search') {
+      workPage.value = '全书检索'
+    } else if (query.get('view') === 'organize') {
+      workPage.value = '主编收件箱'
+    } else if (wantsManuscript) {
+      if (!detail.value && activeChapterSummary.value) {
+        await openChapter(activeChapterSummary.value.id)
+      }
+    } else {
+      workPage.value = '作品总览'
+    }
+  }
+}
+function restorePage() {
+  syncPage().catch(caught)
+}
+async function navigateSettings(
+  open: boolean,
+  tab: SettingsTab = 'agents',
+  role?: keyof typeof roleNames,
+) {
+  if (open) await flushIfNeeded()
+  const qs = new URLSearchParams()
+  if (tab !== 'agents') qs.set('section', tab)
+  if (role) qs.set('role', role)
+  const suffix = qs.toString() ? '?' + qs.toString() : ''
+  changeUrl(open ? '/settings' + suffix : bookPath('manuscript'))
+  await syncPage()
+  mobilePane.value = '正文'
+}
+
+const codeViewActive = ref(false)
+let savedTitle = typeof document !== 'undefined' ? document.title : ''
+let exitSeq = ''
+
+function enterCodeView() {
+  if (codeViewActive.value) return
+  savedTitle = document.title
+  document.title = 'setup.py'
+  exitSeq = ''
+  ;(document.activeElement as HTMLElement | null)?.blur?.()
+  codeViewActive.value = true
+}
+
+function leaveCodeView() {
+  if (!codeViewActive.value) return
+  codeViewActive.value = false
+  exitSeq = ''
+  document.title = savedTitle
+}
+
+function isBossKeyEvent(e: KeyboardEvent) {
+  const isDesktop =
+    window.matchMedia('(any-pointer: fine)').matches ||
+    window.matchMedia('(hover: hover)').matches ||
+    window.innerWidth >= 768
+  if (!isDesktop || e.altKey || !(e.ctrlKey || e.metaKey)) return false
+  return (
+    e.code === 'Backquote' ||
+    e.key === '~' ||
+    e.key === '`' ||
+    e.key === '～' ||
+    e.key === '·' ||
+    e.keyCode === 192
+  )
+}
+
+function handleBossKeyUp(e: KeyboardEvent) {
+  if (codeViewActive.value) return
+  if (isBossKeyEvent(e)) {
+    e.preventDefault()
+    e.stopPropagation()
+    enterCodeView()
+  }
+}
+
+function handleShortcut(e: KeyboardEvent) {
+  if (codeViewActive.value) {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ch =
+        e.key.length === 1
+          ? e.key.toLowerCase()
+          : /^Key([A-Z])$/.test(e.code)
+            ? e.code.slice(3).toLowerCase()
+            : ''
+      if (ch) {
+        exitSeq = (exitSeq + ch).slice(-4)
+        if (exitSeq === 'exit') {
+          e.preventDefault()
+          leaveCodeView()
+        }
+      }
+    }
+    return
+  }
+  if (isBossKeyEvent(e)) {
+    e.preventDefault()
+    e.stopPropagation()
+    enterCodeView()
+    return
+  }
+  if (!authed.value) return
+  const mod = e.ctrlKey || e.metaKey
+  if (!mod) return
+  if (e.key.toLowerCase() === 'k' && book.value) {
+    e.preventDefault()
+    void openSearch()
+  } else if (e.key.toLowerCase() === 's') {
+    if (!settingsPage.value && !workPage.value && detail.value) {
+      e.preventDefault()
+      flush()
+        .then(() => notice('工作稿已保存'))
+        .catch(caught)
+    } else if (workPage.value === '作品设定' && notesChanged.value) {
+      e.preventDefault()
+      saveNotes().catch(caught)
+    }
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('popstate', restorePage)
+  window.addEventListener('keydown', handleShortcut, true)
+  window.addEventListener('keyup', handleBossKeyUp, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('popstate', restorePage)
+  window.removeEventListener('keydown', handleShortcut, true)
+  window.removeEventListener('keyup', handleBossKeyUp, true)
+})
+
+const bp = computed(() => '/books/' + book.value?.id)
+const cp = computed(() => bp.value + '/chapters/' + detail.value?.id)
+const activeChapterSummary = computed<Chapter | undefined>(() => {
+  if (detail.value) return detail.value
+  if (!book.value?.chapters.length) return undefined
+  const saved = localStorage.getItem('xuande.chapter.' + book.value.id)
+  return book.value.chapters.find((c) => c.id === saved) ?? book.value.chapters[0]
+})
+const chapterIndex = computed(() =>
+  book.value && detail.value ? book.value.chapters.findIndex((c) => c.id === detail.value!.id) : -1,
+)
+const prevChapter = computed(() =>
+  chapterIndex.value > 0 ? book.value?.chapters[chapterIndex.value - 1] : undefined,
+)
+const nextChapter = computed(() =>
+  chapterIndex.value >= 0 && book.value ? book.value.chapters[chapterIndex.value + 1] : undefined,
+)
+function chapterStateTitle(ch: Chapter) {
+  return `${states[ch.archive] ?? ch.archive} · ${(ch.wordCount ?? 0).toLocaleString()} 字`
+}
+const volumes = computed(() => {
+  const ordered = (book.value?.volumes ?? []).map((v) => v.name)
+  const used = new Set(book.value?.chapters.map((c) => c.volume) ?? [])
+  const out: string[] = []
+  for (const name of ordered) if (used.has(name)) out.push(name)
+  for (const name of used) if (!out.includes(name)) out.push(name)
+  return out
+})
+const volumeGroups = computed(() => {
+  const map = new Map<string, Chapter[]>()
+  for (const v of volumes.value) map.set(v, [])
+  for (const ch of book.value?.chapters ?? []) {
+    const list = map.get(ch.volume)
+    if (list) list.push(ch)
+  }
+  return volumes.value.map((name) => ({ name, chapters: map.get(name) ?? [] }))
+})
+let timer: ReturnType<typeof setTimeout>
+let toast: ReturnType<typeof setTimeout>
+let saving: Promise<Draft> | null = null
+let chapterReqSeq = 0
+
+function notice(value: string) {
+  message.value = value
+  clearTimeout(toast)
+  toast = setTimeout(() => (message.value = ''), 5500)
+}
+function caught(e: unknown) {
+  const msg = e instanceof Error ? e.message : String(e)
+  error.value = msg
+  notice(msg)
+}
+function openHistory() {
+  historyText.value = ''
+  historyId.value = ''
+  showPage('版本对照')
+}
+function restoreHistory() {
+  text.value = historyText.value
+  changed()
+  workPage.value = ''
+}
+function globalError(e: Event) {
+  caught((e as CustomEvent).detail)
+}
+onMounted(() => window.addEventListener('workbench-error', globalError))
+onBeforeUnmount(() => window.removeEventListener('workbench-error', globalError))
+onErrorCaptured((e) => {
+  caught(e)
+  return false
+})
+async function init() {
+  const query = new URLSearchParams(location.search)
+  const isSettings = location.pathname === '/settings'
+  const view = query.get('view')
+  const needsManuscript = !isSettings && view === 'manuscript'
+  const hintBook = query.get('book') || localStorage.getItem('xuande.book') || ''
+  const hintChapter = hintBook ? localStorage.getItem('xuande.chapter.' + hintBook) || '' : ''
+
+  const booksPromise = api<BookSummary[]>('/books')
+  const settingsPromise = api<{ models?: unknown[] }>('/settings').catch(() => null)
+  const bookPromise =
+    hintBook && !isSettings && view !== 'bookshelf'
+      ? api<Book>('/books/' + hintBook).catch(() => null)
+      : Promise.resolve(null)
+  const chapterPromise =
+    hintBook && hintChapter && needsManuscript
+      ? api<Detail>('/books/' + hintBook + '/chapters/' + hintChapter).catch(() => null)
+      : Promise.resolve(null)
+
+  books.value = await booksPromise
+  authed.value = true
+  void settingsPromise.then((s) => {
+    if (s && Array.isArray(s.models)) modelReady.value = s.models.length > 0
+  })
+  const target =
+    books.value.find((b) => b.id === query.get('book')) ??
+    books.value.find((b) => b.id === localStorage.getItem('xuande.book')) ??
+    books.value[0]
+  if (target) {
+    const prefetchedBook = target.id === hintBook ? await bookPromise : null
+    const prefetchedChapter = target.id === hintBook ? await chapterPromise : null
+    if (prefetchedBook) {
+      book.value = prefetchedBook
+      selectedBook.value = target.id
+      localStorage.setItem('xuande.book', target.id)
+      detail.value = undefined
+      text.value = ''
+      if (needsManuscript) {
+        const first =
+          (prefetchedChapter && prefetchedBook.chapters.some((c) => c.id === prefetchedChapter.id)
+            ? prefetchedChapter.id
+            : undefined) ??
+          prefetchedBook.chapters.find((c) => c.id === localStorage.getItem('xuande.chapter.' + target.id))
+            ?.id ??
+          prefetchedBook.chapters[0]?.id
+        if (prefetchedChapter && first === prefetchedChapter.id) {
+          setDetail(prefetchedChapter)
+          localStorage.setItem('xuande.chapter.' + target.id, first)
+        } else if (first) {
+          await openChapter(first)
+        }
+      }
+    } else {
+      await openBook(target.id, undefined, needsManuscript)
+    }
+  }
+  if (workPage.value !== '稿件变更') await syncPage()
+}
+async function login() {
+  try {
+    await api('/login', 'POST', { password: password.value })
+    password.value = ''
+    error.value = ''
+    await init()
+  } catch (e) {
+    caught(e)
+  }
+}
+async function logout() {
+  await flushIfNeeded()
+  await api('/logout', 'POST')
+  signedOut()
+}
+function signedOut() {
+  noteDrafts.clear()
+  authed.value = false
+  book.value = undefined
+  detail.value = undefined
+  workPage.value = ''
+}
+function closeMenus() {
+  showMoreMenu.value = false
+  showTocMenu.value = false
+}
+
+onMounted(async () => {
+  window.addEventListener('signed-out', signedOut)
+  window.addEventListener('beforeunload', leaving)
+  window.addEventListener('click', closeMenus)
+  try {
+    await init()
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) caught(e)
+  } finally {
+    loading.value = false
+  }
+})
+onBeforeUnmount(() => {
+  clearTimeout(timer)
+  clearTimeout(toast)
+  window.removeEventListener('signed-out', signedOut)
+  window.removeEventListener('beforeunload', leaving)
+  window.removeEventListener('click', closeMenus)
+})
+function leaving(e: BeforeUnloadEvent) {
+  const proseDirty = detail.value && (text.value !== detail.value.draft.text || saving)
+  if (proseDirty || notesChanged.value) {
+    e.preventDefault()
+    e.returnValue = ''
+  }
+}
+async function openBook(id: string, chapter?: string, loadChapter = true) {
+  await flushIfNeeded()
+  book.value = await api<Book>('/books/' + id)
+  selectedBook.value = id
+  localStorage.setItem('xuande.book', id)
+  detail.value = undefined
+  text.value = ''
+  if (!loadChapter && !chapter) return
+  const first =
+    chapter ??
+    book.value!.chapters.find((c) => c.id === localStorage.getItem('xuande.chapter.' + id))?.id ??
+    book.value!.chapters[0]?.id
+  if (first) await openChapter(first)
+}
+async function loadChapterAnnotations(bookId: string, chapterId: string) {
+  try {
+    const items = await api<AnnotationItem[]>(
+      `/books/${bookId}/chapters/${chapterId}/annotations`,
+    )
+    if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
+    chapterAnnotations.value = items
+    const activeCount = items.filter((a) => a.status === 'open' || a.status === 'accepted').length
+    openAnnotationCount.value = activeCount
+    if (activeCount > 0 && annotationFilter.value !== 'clean') {
+      showAnnotationRail.value = true
+    }
+  } catch {
+    // ignore background annotation fetch error
+  }
+}
+
+function setDetail(d: Detail) {
+  const switchedChapter = detail.value?.id !== d.id
+  if (switchedChapter) {
+    editorSelection.value = { start: 0, text: '' }
+    selectionPos.value = null
+    viewFinalizedDiff.value = false
+    activeAnnotationId.value = ''
+    showStoryboardDrawer.value = false
+    annotationFilter.value = 'all'
+    chapterAnnotations.value = []
+    openAnnotationCount.value = d.openAnnotationCount ?? 0
+    // Smart V2 default: blank chapter opens Director Storyboard; existing prose opens Manuscript & Annotations
+    chapterMode.value = d.draft.text.trim() ? 'prose' : 'storyboard'
+    showAnnotationRail.value = (d.openAnnotationCount ?? 0) > 0
+  }
+  detail.value = d
+  text.value = d.draft.text
+  if (!d.revision || d.draft.text === d.text) viewFinalizedDiff.value = false
+  saveState.value = d.draft.version ? '工作稿已保存' : '工作稿'
+  error.value = ''
+  if (d.draft.base !== d.revision) {
+    remote.value = d
+    showPage('稿件变更')
+  }
+  if (switchedChapter && book.value) {
+    void loadChapterAnnotations(book.value.id, d.id)
+  }
+}
+async function openChapter(id: string) {
+  await flushIfNeeded()
+  const seq = ++chapterReqSeq
+  chapterLoading.value = true
+  try {
+    const d = await api<Detail>(bp.value + '/chapters/' + id)
+    if (seq !== chapterReqSeq) return
+    setDetail(d)
+    localStorage.setItem('xuande.chapter.' + book.value!.id, id)
+    mobilePane.value = '正文'
+    sidebarOpen.value = false
+  } finally {
+    if (seq === chapterReqSeq) chapterLoading.value = false
+  }
+}
+async function refreshBookOnly() {
+  if (!book.value) return
+  books.value = await api('/books')
+  book.value = await api<Book>(bp.value)
+  if (detail.value && !book.value.chapters.some((c) => c.id === detail.value!.id)) {
+    detail.value = undefined
+    text.value = ''
+    if (book.value.chapters[0]) await openChapter(book.value.chapters[0].id)
+  }
+}
+async function refresh() {
+  if (!book.value) return
+  if (!detail.value) {
+    await refreshBookOnly()
+    return
+  }
+  const path = cp.value
+  const initial = detail.value
+  const wasDirty = text.value !== initial.draft.text
+  book.value = await api<Book>(bp.value)
+  if (!book.value.chapters.some((c) => c.id === initial.id)) {
+    detail.value = undefined
+    text.value = ''
+    if (book.value.chapters[0]) await openChapter(book.value.chapters[0].id)
+    return
+  }
+  const d = await api<Detail>(path)
+  if (path !== cp.value) return
+  if (wasDirty || text.value !== initial.draft.text) {
+    if (d.revision !== initial.revision || d.draft.version !== initial.draft.version) {
+      remote.value = d
+      showPage('稿件变更')
+    } else detail.value = { ...d, draft: initial.draft }
+    return
+  }
+  setDetail(d)
+}
+async function flush(): Promise<Draft> {
+  clearTimeout(timer)
+  if (saving) {
+    await saving
+    return flush()
+  }
+  const d = detail.value!
+  if (d.draft.base !== d.revision) {
+    remote.value = d
+    showPage('稿件变更')
+    throw new Error('请先合并外部改稿')
+  }
+  if (text.value === d.draft.text) return d.draft
+  const path = cp.value
+  const value = text.value
+  saving = api<Draft>(path + '/draft', 'PUT', {
+    text: value,
+    base: d.revision,
+    version: d.draft.version,
+  })
+  try {
+    const result = await saving
+    d.draft = result
+    saveState.value = '工作稿已保存'
+    const entry = book.value?.chapters.find((c) => c.id === d.id)
+    if (entry) entry.wordCount = countWords(value)
+    return result
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) {
+      remote.value = await api(path)
+      showPage('稿件变更')
+    }
+    throw e
+  } finally {
+    saving = null
+  }
+}
+async function flushIfNeeded() {
+  if (detail.value && (saving || text.value !== detail.value.draft.text)) await flush()
+}
+function changed() {
+  saveState.value = '等待保存'
+  clearTimeout(timer)
+  timer = setTimeout(() => flush().catch(caught), 650)
+}
+function nameItem(name: string) {
+  title.value = name === '重命名章节' ? (detail.value?.title ?? '') : ''
+  volume.value = detail.value?.volume ?? '第一卷'
+  showPage(name)
+}
+async function newItem() {
+  if (workPage.value === '新建作品') {
+    const b = await api('/books', 'POST', { title: title.value })
+    books.value = await api('/books')
+    await openBook(b.id)
+    await overview()
+    return
+  } else if (workPage.value === '重命名章节') {
+    await api(cp.value + '/title', 'PUT', { title: title.value })
+    await refresh()
+  } else {
+    await flushIfNeeded()
+    const c = await api(bp.value + '/chapters', 'POST', {
+      title: title.value,
+      volume: volume.value,
+    })
+    await openBook(book.value!.id, c.id)
+  }
+  if (workPage.value !== '稿件变更') showPage('')
+}
+// ==================== XuanDe V2.0 Workspace & Highlight Engine ====================
+type HighlightRange = {
+  id: string
+  source: AnnotationItem['source']
+  start: number
+  end: number
+}
+
+const resolvedAnnotationRanges = computed<HighlightRange[]>(() => {
+  if (annotationFilter.value === 'clean' || chapterMode.value !== 'prose') return []
+  const body = text.value
+  if (!body) return []
+  const ranges: HighlightRange[] = []
+  for (const ann of chapterAnnotations.value) {
+    if (ann.status !== 'open' && ann.status !== 'accepted') continue
+    if (annotationFilter.value === 'continuity' && ann.source !== 'continuity') continue
+    if (annotationFilter.value === 'editor' && ann.source !== 'editor' && ann.source !== 'storyboard') continue
+    if (annotationFilter.value === 'author' && ann.source !== 'author') continue
+    let s = typeof ann.startOffset === 'number' ? ann.startOffset : -1
+    let e = typeof ann.endOffset === 'number' ? ann.endOffset : -1
+    const q = (ann.quote || '').trim()
+    if (s < 0 || e <= s || e > body.length || (q && body.slice(s, e) !== q)) {
+      if (!q) continue
+      const idx = body.indexOf(q)
+      if (idx < 0) continue
+      s = idx
+      e = idx + q.length
+    }
+    if (e > s) ranges.push({ id: ann.id, source: ann.source, start: s, end: e })
+  }
+  return ranges
+})
+
+type HighlightSegment = {
+  key: string
+  text: string
+  kind: '' | 'continuity' | 'editor' | 'author'
+  active: boolean
+}
+
+function sourcePriority(src: AnnotationItem['source']): number {
+  if (src === 'author') return 3
+  if (src === 'continuity') return 2
+  return 1
+}
+
+const highlightedSegments = computed<HighlightSegment[]>(() => {
+  const body = text.value
+  if (!body) return []
+  const ranges = resolvedAnnotationRanges.value
+  if (!ranges.length) {
+    return [{ key: 'plain', text: body, kind: '', active: false }]
+  }
+  const points = new Set<number>([0, body.length])
+  for (const r of ranges) {
+    points.add(Math.max(0, Math.min(body.length, r.start)))
+    points.add(Math.max(0, Math.min(body.length, r.end)))
+  }
+  const sorted = Array.from(points).sort((a, b) => a - b)
+  const activeId = activeAnnotationId.value
+  const out: HighlightSegment[] = []
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const start = sorted[i]
+    const end = sorted[i + 1]
+    if (end <= start) continue
+    const covering = ranges.filter((r) => r.start <= start && r.end >= end)
+    if (!covering.length) {
+      out.push({ key: `${start}-${end}`, text: body.slice(start, end), kind: '', active: false })
+    } else {
+      covering.sort((a, b) => {
+        if (a.id === activeId && b.id !== activeId) return -1
+        if (b.id === activeId && a.id !== activeId) return 1
+        return sourcePriority(b.source) - sourcePriority(a.source)
+      })
+      const top = covering[0]
+      const kind = top.source === 'author' ? 'author' : top.source === 'continuity' ? 'continuity' : 'editor'
+      out.push({
+        key: `${start}-${end}-${top.id}`,
+        text: body.slice(start, end),
+        kind,
+        active: covering.some((c) => c.id === activeId),
+      })
+    }
+  }
+  return out
+})
+
+function syncBackdropScroll() {
+  if (!editor.value || !backdrop.value) return
+  backdrop.value.scrollTop = editor.value.scrollTop
+  backdrop.value.scrollLeft = editor.value.scrollLeft
+}
+
+function syncActiveAnnotationFromCaret() {
+  const el = editor.value
+  if (!el || !resolvedAnnotationRanges.value.length) return
+  const caret = el.selectionStart
+  const hit = resolvedAnnotationRanges.value.find((r) => caret >= r.start && caret <= r.end)
+  if (hit && activeAnnotationId.value !== hit.id) {
+    activeAnnotationId.value = hit.id
+  }
+}
+
+function onAnnotationsChanged(items: AnnotationItem[]) {
+  chapterAnnotations.value = items
+}
+
+function onAnnotationFilterChanged(f: AnnotationFilterMode) {
+  annotationFilter.value = f
+}
+
+async function triggerTopbarAiReview() {
+  if (!text.value.trim()) return
+  chapterMode.value = 'prose'
+  showAnnotationRail.value = true
+  annotationFilter.value = 'all'
+  await nextTick()
+  annotationRailRef.value?.setFilter?.('all')
+  await annotationRailRef.value?.triggerAiReview?.()
+}
+
+async function handleSelectionAnnotate(issue: string) {
+  if (!book.value || !detail.value) return
+  const quote = editorSelection.value.text.trim()
+  const startOffset = editorSelection.value.start
+  const endOffset = startOffset + quote.length
+  await flush()
+  const created = await api<AnnotationItem>(
+    `/books/${book.value.id}/chapters/${detail.value.id}/annotations`,
+    'POST',
+    {
+      quote,
+      startOffset,
+      endOffset,
+      issue,
+    },
+  )
+  selectionPos.value = null
+  annotationFilter.value = 'all'
+  showAnnotationRail.value = true
+  activeAnnotationId.value = created.id
+  await nextTick()
+  annotationRailRef.value?.setFilter?.('all')
+  await annotationRailRef.value?.refresh?.()
+  notice('已添加批注到批注轨道（确认后才执行修改）')
+}
+
+function locateAnnotationQuote(
+  quote: string,
+  startOffset: number,
+  endOffset: number,
+  annotationId = '',
+) {
+  if (annotationId) activeAnnotationId.value = annotationId
+  chapterMode.value = 'prose'
+  nextTick(() => {
+    const el = editor.value
+    if (!el) return
+    let s = startOffset
+    let e = endOffset
+    if (s < 0 || e <= s || el.value.slice(s, e) !== quote) {
+      const idx = el.value.indexOf(quote)
+      if (idx >= 0) {
+        s = idx
+        e = idx + quote.length
+      }
+    }
+    if (s >= 0 && e > s) {
+      el.focus()
+      el.setSelectionRange(s, e)
+      // Smoothly bring target position into view and sync backdrop
+      const approxRatio = el.value.length > 0 ? s / el.value.length : 0
+      const targetScroll = Math.max(0, approxRatio * el.scrollHeight - el.clientHeight * 0.35)
+      el.scrollTop = targetScroll
+      syncBackdropScroll()
+    }
+  })
+}
+
+async function handleAnnotationRevisionApplied(draft: { text: string; base: string; version: string }) {
+  if (!detail.value) return
+  text.value = draft.text
+  detail.value.draft = draft
+  saveState.value = '工作稿已保存'
+  notice('已应用修订至工作稿')
+  await refreshBookOnly()
+}
+
+async function startV2DraftGenerate(instruction = '') {
+  if (!book.value || !detail.value || draftGenerating.value) return
+  draftGenerating.value = true
+  try {
+    const res = await api<{ graphId: string }>(
+      `/books/${book.value.id}/chapters/${detail.value.id}/draft/generate`,
+      'POST',
+      { instruction, applyToDraft: true },
+    )
+    activeV2GraphId.value = res.graphId
+    chapterMode.value = 'prose'
+    assistantVisible.value = true
+    mobilePane.value = '主编'
+    notice('已启动单章初稿方式 B 全闭环工作流')
+  } catch (e) {
+    caught(e)
+  } finally {
+    draftGenerating.value = false
+  }
+}
+
+async function completeChapterV2() {
+  if (!book.value || !detail.value || completingChapter.value || !text.value.trim()) return
+  completingChapter.value = true
+  try {
+    const draft = await flush()
+    const cid = detail.value.id
+    const res = await api<{ revision: string; graphId: string | null }>(
+      `/books/${book.value.id}/chapters/${cid}/complete`,
+      'POST',
+      { text: draft.text, base: draft.base, version: draft.version },
+    )
+    viewFinalizedDiff.value = false
+    if (res.graphId) {
+      if (!bgArchivingChapters.value.includes(cid)) bgArchivingChapters.value.push(cid)
+      activeV2GraphId.value = res.graphId
+      notice('已确认本章完成！正史与人物/词条正在后台静默自动入库，可直接切换下一章写分镜。')
+    } else {
+      notice('已确认本章完成（定稿已落盘）')
+    }
+    await refresh()
+  } catch (e) {
+    caught(e)
+  } finally {
+    completingChapter.value = false
+  }
+}
+
+async function onV2WorkflowDone(graph: WorkflowGraph) {
+  if (graph.chapter) {
+    bgArchivingChapters.value = bgArchivingChapters.value.filter((id) => id !== graph.chapter)
+  }
+  await refresh()
+  if (graph.kind === 'draft_generate') {
+    chapterMode.value = 'prose'
+    showAnnotationRail.value = true
+    await nextTick()
+    annotationRailRef.value?.refresh?.()
+    if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
+    const annCount = Number(graph.summary?.mountedAnnotationCount ?? 0)
+    notice(
+      `初稿已交付（${graph.summary?.wordCount ?? 0} 字）${annCount ? `，已挂载 ${annCount} 条精准批注` : ''}`,
+    )
+  } else if (graph.kind === 'complete_archive') {
+    notice('后台静默归档完成：正史与文学资产已自动合并入库（可在审计日志随时撤销）')
+  } else if (graph.kind === 'annotations_review') {
+    showAnnotationRail.value = true
+    await nextTick()
+    annotationRailRef.value?.refresh?.()
+    if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
+  }
+}
+async function discardFinalizedRevision() {
+  if (!detail.value?.revision) return
+  text.value = detail.value.text
+  viewFinalizedDiff.value = false
+  await flush()
+  notice('已放弃未定稿修订，恢复至当前正式定稿')
+}
+function triggerQuickLengthAdjust(mode: 'auto' | 'expand' | 'condense') {
+  assistantVisible.value = true
+  mobilePane.value = '主编'
+  const action = mode === 'expand' ? '扩写丰富细节' : mode === 'condense' ? '精简压缩节奏' : '调整篇幅'
+  const b = currentWordBudget.value
+  const rangeText = b ? `至 ${b.min}–${b.max} 字区间` : ''
+  nextTick(() => {
+    panel.value?.askChief(`请帮我将本章正文${action}${rangeText}，保持现有分镜与剧情走向不变。`, 'chapter')
+  })
+}
+function openWordTargetBar() {
+  showWordTarget.value = true
+  chapterTargetInput.value = detail.value?.targetWords ? String(detail.value.targetWords) : ''
+}
+async function chooseConflict(source: 'draft' | 'formal' | 'server') {
+  const d = remote.value!
+  const value = source === 'formal' ? d.text : source === 'server' ? d.draft.text : text.value
+  const saved = await api<Draft>(cp.value + '/draft', 'PUT', {
+    text: value,
+    base: d.revision,
+    version: d.draft.version,
+  })
+  workPage.value = ''
+  setDetail({ ...d, draft: saved })
+  notice('已保存所选版本')
+}
+async function history(id: string) {
+  historyId.value = id
+  historyText.value = id ? (await api(cp.value + '/history/' + id)).text : ''
+}
+async function openOutline(id: string) {
+  if (!book.value) return
+  await selectChapter(id)
+  chapterMode.value = 'storyboard'
+}
+async function openSearch() {
+  if (!book.value) return
+  await flushIfNeeded()
+  settingsPage.value = false
+  changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'search' }))
+  showPage('全书检索')
+}
+async function openOrganizer() {
+  if (!book.value) return
+  await flushIfNeeded()
+  settingsPage.value = false
+  changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'organize' }))
+  showPage('主编收件箱')
+}
+async function openBookshelf() {
+  await flushIfNeeded()
+  settingsPage.value = false
+  books.value = await api('/books')
+  const params = new URLSearchParams({ view: 'bookshelf' })
+  if (book.value) params.set('book', book.value.id)
+  changeUrl('/?' + params)
+  showPage('我的书架')
+}
+function toggleWordTarget() {
+  showWordTarget.value = !showWordTarget.value
+  if (showWordTarget.value) {
+    chapterTargetInput.value = detail.value?.targetWords ? String(detail.value.targetWords) : ''
+  }
+}
+async function saveChapterTarget() {
+  if (!detail.value || chapterTargetSaving.value) return
+  chapterTargetSaving.value = true
+  try {
+    const raw = String(chapterTargetInput.value ?? '').trim()
+    const val = raw ? Math.round(Number(raw)) : null
+    const res = await api<{ targetWords: number | null }>(cp.value + '/target-words', 'PUT', {
+      targetWords: val,
+    })
+    detail.value.targetWords = res.targetWords
+    const entry = book.value?.chapters.find((c) => c.id === detail.value!.id)
+    if (entry) entry.targetWords = res.targetWords
+    showWordTarget.value = false
+    notice(res.targetWords ? `本章基准字数已设为 ${res.targetWords.toLocaleString()} 字` : '已恢复沿用全书章节基准字数')
+  } finally {
+    chapterTargetSaving.value = false
+  }
+}
+function updateCharacter(card: CharacterCard) {
+  if (!book.value) return
+  const other = book.value.characters.filter((person) => person.id !== card.id)
+  book.value.characters = [...other, card].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  if (book.value.stats) book.value.stats.characterCount = book.value.characters.length
+  notice('人物卡已保存')
+}
+function deleteCharacter(id: string) {
+  if (!book.value) return
+  book.value.characters = book.value.characters.filter((c) => c.id !== id)
+  if (book.value.stats) book.value.stats.characterCount = book.value.characters.length
+  notice('人物卡已删除')
+}
+function updateLore(entry: LoreEntry) {
+  if (!book.value) return
+  const other = (book.value.lore ?? []).filter((item) => item.id !== entry.id)
+  book.value.lore = [...other, entry].sort(
+    (a, b) => a.category.localeCompare(b.category) || a.title.localeCompare(b.title, 'zh-CN'),
+  )
+  if (book.value.stats) book.value.stats.loreCount = book.value.lore.length
+  notice('词条已保存')
+}
+function deleteLore(id: string) {
+  if (!book.value) return
+  book.value.lore = (book.value.lore ?? []).filter((item) => item.id !== id)
+  if (book.value.stats) book.value.stats.loreCount = book.value.lore.length
+  notice('词条已删除')
+}
+async function notes(tab: string = 'world') {
+  if (!book.value) return
+  await flushIfNeeded()
+  settingsPage.value = false
+  const target = (validAssetKeys.has(tab) ? tab : 'world') as AssetTab
+  const query = new URLSearchParams({ book: book.value.id, view: 'notes', section: target })
+  changeUrl('/?' + query, workPage.value === '作品设定')
+  displayNotes(target)
+}
+function noteEdited() {
+  if (!book.value) return
+  if (noteDrafts.size >= 6 && !noteDrafts.has(book.value.id)) {
+    const oldest = noteDrafts.keys().next().value
+    if (oldest) noteDrafts.delete(oldest)
+  }
+  noteDrafts.set(book.value.id, formNotes.value)
+}
+async function saveNotes() {
+  if (!book.value || notesSaving.value) return
+  const target = book.value.id
+  const saved = { ...formNotes.value }
+  notesSaving.value = true
+  try {
+    await api('/books/' + target + '/notes', 'PUT', saved)
+    if (book.value?.id === target) book.value.notes = saved
+    const draft = noteDrafts.get(target)
+    if (
+      draft &&
+      Object.keys(noteLabels).every(
+        (key) => draft[key as keyof Notes] === saved[key as keyof Notes],
+      )
+    )
+      noteDrafts.delete(target)
+    notice('作品设定已保存')
+  } finally {
+    notesSaving.value = false
+  }
+}
+async function selectBook(id: string) {
+  await flushIfNeeded()
+  await openBook(id, undefined, false)
+  if (workPage.value !== '稿件变更') await overview()
+}
+async function handleBookDeleted() {
+  books.value = await api('/books')
+  book.value = undefined
+  detail.value = undefined
+  text.value = ''
+  workPage.value = ''
+  if (books.value[0]) {
+    await openBook(books.value[0].id)
+    await overview()
+  } else {
+    changeUrl('/')
+  }
+  notice('作品已删除')
+}
+async function selectChapter(id: string) {
+  await flushIfNeeded()
+  showPage('', false)
+  await openChapter(id)
+}
+async function jumpToChapter(chapterId: string, quote?: string) {
+  await selectChapter(chapterId)
+  if (quote) {
+    await nextTick()
+    await locate(quote)
+  }
+}
+async function order(i: number, d: number) {
+  const ids = book.value!.chapters.map((c) => c.id)
+  ids.splice(i + d, 0, ...ids.splice(i, 1))
+  await api(bp.value + '/order', 'PUT', ids)
+  book.value = await api(bp.value)
+}
+async function autoSortBook() {
+  if (!book.value) return
+  const res = await api<{ volumeCount: number; chapterCount: number; movedChapters: number }>(
+    bp.value + '/sort',
+    'POST',
+  )
+  book.value = await api(bp.value)
+  notice(`已按卷号与章号自动排序（${res.volumeCount} 卷 · ${res.chapterCount} 章，调整 ${res.movedChapters} 章）`)
+}
+function sel() {
+  const el = editor.value
+  return {
+    start: el?.selectionStart ?? 0,
+    text: el ? el.value.slice(el.selectionStart, el.selectionEnd) : '',
+  }
+}
+function syncSelection() {
+  const el = editor.value
+  const current = sel()
+  editorSelection.value = current
+  syncActiveAnnotationFromCaret()
+  if (!el || !current.text.trim() || viewFinalizedDiff.value) {
+    selectionPos.value = null
+    return
+  }
+  selectionPos.value = getTextareaSelectionPosition(el, el.selectionStart, el.selectionEnd)
+}
+async function handleSelectionAskChief() {
+  const snippet = editorSelection.value.text.trim()
+  if (!snippet) return
+  selectionPos.value = null
+  assistantVisible.value = true
+  mobilePane.value = '主编'
+  await nextTick()
+  panel.value?.askChief(`关于本章这段正文：「${snippet}」\n`, 'chapter')
+}
+async function handleSelectionCopy() {
+  const snippet = editorSelection.value.text
+  if (!snippet) return
+  try {
+    await navigator.clipboard.writeText(snippet)
+    notice('已复制选中片段')
+  } catch {
+    notice('复制失败，请使用 Ctrl+C')
+  }
+}
+async function locate(quote: string) {
+  const pos = text.value.indexOf(quote)
+  if (pos < 0) {
+    notice('该段已在工作稿中改动')
+    return
+  }
+  chapterMode.value = 'prose'
+  mobilePane.value = '正文'
+  await nextTick()
+  editor.value?.focus()
+  editor.value?.setSelectionRange(pos, pos + quote.length)
+  syncSelection()
+}
+function archiveRange() {
+  showPage('按章归档')
+}
+</script>
+<template>
+  <CodeOverlay v-if="codeViewActive" />
+  <main v-if="!authed" class="login">
+    <section class="login-box">
+      <div class="brand">
+        <img src="/xuande-icon.png" width="28" height="28" alt="" />
+        <strong>Xuan<span>De</span></strong>
+      </div>
+      <h1>小说工作台</h1>
+      <p class="muted" style="margin-bottom: 1.2rem; font-size: 13px">长篇文学资产管理与分场协同创作</p>
+      <form v-if="!loading" @submit.prevent="login">
+        <label>
+          作者密码
+          <input
+            autofocus
+            type="password"
+            v-model="password"
+            required
+            autocomplete="current-password"
+          />
+        </label>
+        <p v-if="error" class="error">{{ error }}</p>
+        <button class="primary">进入工作台</button>
+      </form>
+    </section>
+  </main>
+
+  <main
+    v-else
+    class="studio"
+    :class="{
+      'nav-open': sidebarOpen,
+      'mobile-focus': mobileFocus && !settingsPage && !workPage && !!detail && mobilePane === '正文',
+    }"
+  >
+    <aside class="app-nav" aria-label="主导航">
+      <div class="brand">
+        <img src="/xuande-icon.png" width="28" height="28" alt="" />
+        <strong>Xuan<span>De</span></strong>
+      </div>
+      <section v-show="!settingsPage" class="library book-switch">
+        <div class="library-title">
+          <h2>当前作品</h2>
+          <button class="icon" title="新建作品" aria-label="新建作品" @click="nameItem('新建作品')">
+            ＋
+          </button>
+        </div>
+        <button
+          v-if="book"
+          class="current-book-card"
+          :class="{ current: workPage === '我的书架' }"
+          aria-label="打开我的书架切换作品"
+          @click="openBookshelf"
+        >
+          <span class="cbc-top">
+            <strong class="cbc-title">{{ book.title }}</strong>
+            <span class="cbc-switch">书架</span>
+          </span>
+          <span class="cbc-meta">
+            <span>{{ book.chapters.length }} 章</span>
+            <span>·</span>
+            <span>{{ (book.stats?.totalWords ?? 0).toLocaleString() }} 字</span>
+            <span v-if="books.length > 1" class="cbc-total">共 {{ books.length }} 本</span>
+          </span>
+        </button>
+        <button
+          v-else
+          class="current-book-card"
+          :class="{ current: workPage === '我的书架' }"
+          @click="openBookshelf"
+        >
+          <span class="cbc-top">
+            <strong class="cbc-title">我的书架</strong>
+            <span class="cbc-switch">管理</span>
+          </span>
+          <span class="cbc-meta">点击浏览或新建作品</span>
+        </button>
+        <div v-if="book" class="v2-book-quick-links">
+          <button
+            type="button"
+            :class="{ current: workPage === '立项蓝图' }"
+            title="总大纲 + 卷数 + 章数，由主编与策划分批接力生成全书卷章与每章小纲"
+            @click="showPage('立项蓝图')"
+          >
+            <UiIcon name="compass" />立项蓝图
+          </button>
+          <button
+            type="button"
+            :class="{ current: workPage === '作品总览' }"
+            @click="overview"
+          >
+            <UiIcon name="layers" />作品总览
+          </button>
+        </div>
+      </section>
+
+      <nav v-if="settingsPage" class="nav-group" aria-label="返回">
+        <button @click="navigateSettings(false)">
+          <UiIcon name="write" />返回工作台
+        </button>
+      </nav>
+
+      <section v-if="book && !settingsPage" class="library book-contents">
+        <div class="split-title">
+          <h3>卷章目录 <small v-if="book.chapters.length" class="toc-count" aria-hidden="true">{{ book.chapters.length }}</small></h3>
+          <div class="v2-toc-head-ops">
+            <button class="icon" aria-label="新建章节" title="新建章节" @click="nameItem('新建章节')">
+              ＋
+            </button>
+            <div class="v2-dropdown-wrap" @click.stop>
+              <button
+                type="button"
+                class="icon"
+                aria-label="目录更多操作"
+                title="导入手稿、调整章序、批量归档"
+                :aria-expanded="showTocMenu"
+                @click="showTocMenu = !showTocMenu"
+              >
+                ⋯
+              </button>
+              <div v-if="showTocMenu" class="v2-dropdown-menu">
+                <button type="button" @click="showTocMenu = false; showPage('导入手稿')">
+                  <UiIcon name="download" />导入手稿
+                </button>
+                <button
+                  v-if="book.chapters.length"
+                  type="button"
+                  @click="showTocMenu = false; showPage('调整章序')"
+                >
+                  <UiIcon name="layers" />调整章序
+                </button>
+                <button
+                  v-if="book.chapters.length"
+                  type="button"
+                  @click="showTocMenu = false; archiveRange()"
+                >
+                  <UiIcon name="archive" />按章归档
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-for="group in volumeGroups" :key="group.name" class="volume">
+          <h4>{{ group.name }}</h4>
+          <button
+            v-for="ch in group.chapters"
+            :key="ch.id"
+            class="chapter"
+            :class="{ selected: !workPage && detail?.id === ch.id }"
+            :title="chapterStateTitle(ch)"
+            @click="selectChapter(ch.id)"
+          >
+            <span class="ch-nav-name">
+              <i class="status-dot" :data-state="ch.archive" aria-hidden="true"></i>
+              <span>{{ ch.title }}</span>
+            </span>
+            <small v-if="bgArchivingChapters.includes(ch.id)" class="v2-bg-arch-badge">静默归档…</small>
+            <small v-else-if="ch.archive === 'stale'" class="stale-mark">待重建</small>
+            <small v-else-if="ch.wordCount" class="ch-nav-wc">{{ ch.wordCount }}</small>
+          </button>
+        </div>
+      </section>
+
+      <nav v-if="book && !settingsPage" class="nav-group v2-assets-nav" aria-label="文学资产">
+        <h2>文学资产</h2>
+        <button
+          :class="{ current: workPage === '作品设定' && noteTab === 'characters' }"
+          @click="notes('characters')"
+        >
+          <UiIcon name="user" />人物设定
+        </button>
+        <button
+          :class="{ current: workPage === '作品设定' && noteTab === 'lore' }"
+          @click="notes('lore')"
+        >
+          <UiIcon name="book" />词条百科
+        </button>
+        <button
+          :class="{ current: workPage === '作品设定' && noteTab === 'canon' }"
+          @click="notes('canon')"
+        >
+          <UiIcon name="archive" />正史台账
+        </button>
+        <button
+          :class="{ current: workPage === '作品设定' && noteTab === 'proposals' }"
+          @click="notes('proposals')"
+        >
+          <UiIcon name="clock" />自动入库审计
+        </button>
+        <button
+          :class="{ current: workPage === '作品设定' && (isTextNoteTab || noteTab === 'timeline' || noteTab === 'structure') }"
+          @click="notes('world')"
+        >
+          <UiIcon name="layers" />设定集与时间轴
+        </button>
+        <div class="v2-nav-tools-row">
+          <button
+            :class="{ current: workPage === '全书检索' }"
+            aria-label="全书检索"
+            @click="openSearch"
+          >
+            <UiIcon name="search" />
+            <span class="nav-label">检索</span>
+            <kbd class="nav-kbd" aria-hidden="true">Ctrl+K</kbd>
+          </button>
+          <button
+            :class="{ current: workPage === '主编收件箱' }"
+            title="批量导入并整理零碎设定、大纲与草稿文件"
+            @click="openOrganizer"
+          >
+            <UiIcon name="spark" />收件箱
+          </button>
+        </div>
+      </nav>
+
+      <nav class="nav-group global-config" aria-label="配置">
+        <h2>配置</h2>
+        <button
+          v-for="link in settingsLinks"
+          :key="link.id"
+          :class="{ current: settingsPage && settingsTab === link.id }"
+          :aria-label="link.label"
+          :aria-current="settingsPage && settingsTab === link.id ? 'page' : undefined"
+          @click="navigateSettings(true, link.id)"
+        >
+          <UiIcon :name="link.icon" />
+          <span class="nav-label">{{ link.label }}</span>
+          <span
+            v-if="link.id === 'models' && !modelReady"
+            class="nav-dot-warn"
+            aria-hidden="true"
+            title="尚未配置模型"
+          ></span>
+        </button>
+      </nav>
+    </aside>
+
+    <div
+      v-if="sidebarOpen"
+      class="mobile-nav-backdrop"
+      aria-hidden="true"
+      @click="closeMobileDrawer"
+    ></div>
+
+    <div class="workspace-frame">
+      <header class="topbar">
+        <div class="breadcrumbs">
+          <button
+            class="mobile-menu icon"
+            aria-label="主导航"
+            :aria-expanded="sidebarOpen"
+            @click="sidebarOpen = !sidebarOpen"
+          >
+            <UiIcon name="menu" />
+          </button>
+          <UiIcon class="desktop-crumb" :name="settingsPage ? 'sliders' : 'book'" />
+          <span class="mobile-crumb-prefix">{{ settingsPage ? '配置' : '工作台' }}</span>
+          <i class="mobile-crumb-prefix" aria-hidden="true">›</i>
+          <strong>{{ breadcrumb }}</strong>
+          <template v-if="workPage">
+            <i aria-hidden="true">›</i>
+            <strong>{{ workPage === '作品设定' && isAssetHubTab ? '文学资产' : workPage }}</strong>
+          </template>
+        </div>
+        <span v-if="message" class="workspace-status" role="status">{{ message }}</span>
+        <button class="exit-button" aria-label="退出" title="退出登录" @click="logout">
+          <UiIcon name="exit" />
+        </button>
+      </header>
+
+      <Settings
+        v-if="settingsPage"
+        :tab="settingsTab"
+        :initial-role="settingsRole"
+        @notice="notice"
+        @changed="modelReady = $event"
+        @switch-tab="navigateSettings(true, $event)"
+      />
+
+      <BookOverview
+        v-if="book && workPage === '作品总览'"
+        :key="book.id"
+        :book="book"
+        :current="activeChapterSummary"
+        :model-ready="modelReady"
+        @chapter="selectChapter"
+        @create="nameItem('新建章节')"
+        @import="showPage('导入手稿')"
+        @order="showPage('调整章序')"
+        @archive="archiveRange"
+        @search="openSearch"
+        @organize="openOrganizer"
+        @note="notes"
+        @outline="openOutline"
+        @open-settings="navigateSettings(true, $event)"
+        @refresh="refreshBookOnly"
+        @deleted-book="handleBookDeleted"
+        @notice="notice"
+      />
+
+      <nav v-show="!settingsPage && !workPage" class="mobile-tabs">
+        <button
+          v-for="p in ['目录', '正文', '主编']"
+          :key="p"
+          :class="{ active: p === '目录' ? sidebarOpen : !sidebarOpen && mobilePane === p }"
+          @click="
+            sidebarOpen = p === '目录';
+            mobilePane = p
+          "
+        >
+          {{ p }}
+        </button>
+      </nav>
+
+      <div
+        v-show="!settingsPage && !workPage"
+        class="layout"
+        :data-pane="mobilePane"
+        :data-paper-theme="paperTheme"
+        :style="layoutStyle"
+        :class="{ 'writing-focus': !assistantVisible }"
+      >
+        <section v-if="!detail" class="empty editor">
+          <template v-if="chapterLoading">
+            <div class="book-symbol"><UiIcon name="write" /></div>
+            <h1>正在打开章节…</h1>
+            <p>正在载入正文与工作稿。</p>
+          </template>
+          <template v-else>
+            <div class="book-symbol"><UiIcon name="book" /></div>
+            <h1>{{ book ? '写下第一章' : '打开你的书架' }}</h1>
+            <p>
+              {{
+                book
+                  ? '新建章节开始写作，或按章导入已有手稿。'
+                  : '新建一部作品，统一管理你的手稿、人物档案、世界词条与正史脉络。'
+              }}
+            </p>
+            <div class="actions">
+              <button class="primary" @click="nameItem(book ? '新建章节' : '新建作品')">
+                {{ book ? '新建章节' : '新建作品' }}
+              </button>
+              <button v-if="book" @click="showPage('导入手稿')">导入手稿</button>
+            </div>
+          </template>
+        </section>
+
+        <section v-else class="editor" :data-paper-theme="paperTheme">
+          <header v-if="mobileFocus" class="mobile-focus-bar" aria-label="沉浸写作栏">
+            <span class="mobile-focus-title">{{ detail.title }}</span>
+            <div class="mobile-focus-actions">
+              <span class="mobile-focus-wc">{{ currentWordCount.toLocaleString() }} 字</span>
+              <button
+                class="mobile-focus-chip"
+                :class="{ dirty: saveState === '等待保存' }"
+                aria-label="保存工作稿"
+                @click="flush().then(() => notice('工作稿已保存'))"
+              >
+                {{ saveState === '等待保存' ? '保存' : '已存' }}
+              </button>
+              <button
+                class="mobile-focus-chip"
+                :aria-expanded="showAppearance"
+                aria-label="排版设置"
+                @click="showAppearance = !showAppearance"
+              >
+                <UiIcon name="sliders" />
+              </button>
+              <button
+                class="mobile-focus-chip"
+                aria-label="退出沉浸写作"
+                @click="mobileFocus = false"
+              >
+                <UiIcon name="minimize" />退出
+              </button>
+            </div>
+          </header>
+          <span v-if="message && mobileFocus" class="mobile-focus-toast" role="status">{{ message }}</span>
+
+          <header class="editor-tools v2-clean-topbar">
+            <div class="editor-tools-nav">
+              <button
+                type="button"
+                class="ch-step-btn"
+                :disabled="!prevChapter"
+                :title="prevChapter ? `上一章：${prevChapter.title}` : '已是第一章'"
+                aria-label="上一章"
+                @click="prevChapter && selectChapter(prevChapter.id)"
+              >
+                <UiIcon name="chevron-left" />
+              </button>
+              <span v-if="book && chapterIndex >= 0" class="chapter-pos-chip">
+                第 {{ chapterIndex + 1 }}/{{ book.chapters.length }} 章
+              </span>
+              <button
+                v-if="nextChapter"
+                type="button"
+                class="ch-step-btn"
+                :title="`下一章：${nextChapter.title}`"
+                aria-label="下一章"
+                @click="selectChapter(nextChapter.id)"
+              >
+                <UiIcon name="chevron-right" />
+              </button>
+              <button
+                v-else
+                type="button"
+                class="ch-step-btn ch-step-new"
+                title="新建下一章"
+                aria-label="新建下一章"
+                @click="nameItem('新建章节')"
+              >
+                <UiIcon name="plus" />
+              </button>
+            </div>
+
+            <div class="v2-mode-switch v2-mode-switch-prominent" role="tablist" aria-label="创作模式切换">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="chapterMode === 'storyboard'"
+                :class="{ active: chapterMode === 'storyboard' }"
+                @click="chapterMode = 'storyboard'"
+              >
+                <UiIcon name="plan" />分镜与小纲
+                <small v-if="detail.storyboard?.storyboards?.length" class="v2-tab-count">
+                  {{ detail.storyboard.storyboards.length }}
+                </small>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="chapterMode === 'prose'"
+                :class="{ active: chapterMode === 'prose' }"
+                @click="chapterMode = 'prose'"
+              >
+                <UiIcon name="write" />正文与批注
+                <small v-if="openAnnotationCount" class="v2-tab-count">
+                  {{ openAnnotationCount }}
+                </small>
+              </button>
+            </div>
+
+            <div class="actions editor-tools-actions">
+              <button
+                class="mobile-focus-btn"
+                :aria-pressed="mobileFocus"
+                aria-label="沉浸写作"
+                @click="toggleMobileFocus"
+              >
+                <UiIcon name="maximize" />沉浸
+              </button>
+
+              <template v-if="chapterMode === 'prose'">
+                <button
+                  type="button"
+                  :class="{ active: showStoryboardDrawer }"
+                  title="滑出只读分镜速查抽屉，边写正文边对照导演分镜"
+                  @click="showStoryboardDrawer = !showStoryboardDrawer"
+                >
+                  <UiIcon name="plan" />分镜速查
+                </button>
+                <button
+                  type="button"
+                  class="v2-rail-toggle"
+                  :class="{ active: showAnnotationRail }"
+                  @click="showAnnotationRail = !showAnnotationRail"
+                >
+                  <UiIcon name="bookmark" />批注
+                  <small v-if="openAnnotationCount" class="v2-rail-count">
+                    {{ openAnnotationCount }}
+                  </small>
+                </button>
+                <button
+                  type="button"
+                  :disabled="!text.trim()"
+                  title="手动召回 AI 连贯性与文学复审，刷新挂载批注"
+                  @click="triggerTopbarAiReview"
+                >
+                  <UiIcon name="review" />AI 复审
+                </button>
+                <button
+                  type="button"
+                  class="primary"
+                  :disabled="!text.trim() || completingChapter"
+                  title="确认本章完成：落盘定稿并在后台静默自动归档合并人物/词条/正史，零阻塞进入下一章"
+                  @click="completeChapterV2"
+                >
+                  <UiIcon name="check" />{{ completingChapter ? '提交中…' : '确认本章完成' }}
+                </button>
+              </template>
+
+              <div class="v2-dropdown-wrap" @click.stop>
+                <button
+                  type="button"
+                  class="v2-more-btn"
+                  aria-label="更多写作选项"
+                  title="版本、排版、专注写作、基准字数"
+                  :aria-expanded="showMoreMenu"
+                  @click="showMoreMenu = !showMoreMenu"
+                >
+                  更多 ⋯
+                </button>
+                <div v-if="showMoreMenu" class="v2-dropdown-menu v2-dropdown-right">
+                  <button type="button" @click="showMoreMenu = false; openHistory()">
+                    <UiIcon name="clock" />版本对照
+                  </button>
+                  <button type="button" @click="showMoreMenu = false; showAppearance = !showAppearance">
+                    <UiIcon name="sliders" />纸面与字号排版
+                  </button>
+                  <button type="button" @click="showMoreMenu = false; openWordTargetBar()">
+                    <UiIcon name="compass" />设置本章基准字数
+                  </button>
+                  <button type="button" @click="showMoreMenu = false; assistantVisible = !assistantVisible">
+                    <UiIcon name="menu" />{{ assistantVisible ? '收起主编（专注写作）' : '展开主编指挥台' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <div v-if="showAppearance" class="appearance-bar">
+            <div class="app-opt">
+              <span>纸面风格</span>
+              <button :class="{ active: paperTheme === 'paper' }" @click="paperTheme = 'paper'">宣纸</button>
+              <button :class="{ active: paperTheme === 'sepia' }" @click="paperTheme = 'sepia'">松烟</button>
+              <button :class="{ active: paperTheme === 'night' }" @click="paperTheme = 'night'">夜灯</button>
+            </div>
+            <div class="app-opt">
+              <span>字号</span>
+              <button :class="{ active: fontSize === 16 }" @click="fontSize = 16">小</button>
+              <button :class="{ active: fontSize === 18 }" @click="fontSize = 18">中</button>
+              <button :class="{ active: fontSize === 20 }" @click="fontSize = 20">大</button>
+            </div>
+          </div>
+
+          <StoryboardEditor
+            v-if="chapterMode === 'storyboard' && book"
+            :book-id="book.id"
+            :chapter-id="detail.id"
+            :chapter-title="detail.title"
+            :outline="detail.outline"
+            :storyboard="detail.storyboard"
+            :scenes="detail.scenes"
+            :generating="draftGenerating"
+            @saved="(sb) => { if (detail) detail.storyboard = sb }"
+            @outline-saved="(val) => { if (detail) detail.outline = val }"
+            @generate-draft="startV2DraftGenerate"
+          />
+
+          <div
+            v-else
+            class="v2-prose-split"
+            :class="{ 'with-rail': showAnnotationRail, 'with-sb-drawer': showStoryboardDrawer }"
+          >
+            <!-- Optional read-only Storyboard Quick Reference Drawer -->
+            <aside v-if="showStoryboardDrawer" class="v2-sb-quick-drawer" aria-label="分镜速查抽屉">
+              <header class="v2-sb-qd-head">
+                <strong>本章分镜速查</strong>
+                <div class="v2-sb-qd-ops">
+                  <button type="button" class="v2-mini-btn" @click="chapterMode = 'storyboard'">去编辑</button>
+                  <button type="button" class="v2-icon-btn" aria-label="关闭分镜速查" @click="showStoryboardDrawer = false">
+                    <UiIcon name="x" />
+                  </button>
+                </div>
+              </header>
+              <div class="v2-sb-qd-body">
+                <div v-if="detail.outline" class="v2-sb-qd-block">
+                  <h5>本章小纲</h5>
+                  <p>{{ detail.outline }}</p>
+                </div>
+                <div v-if="detail.storyboard?.chapterIntent" class="v2-sb-qd-block">
+                  <h5>核心想法与禁区</h5>
+                  <p>{{ detail.storyboard.chapterIntent }}</p>
+                </div>
+                <div class="v2-sb-qd-block">
+                  <h5>细节分镜（{{ detail.storyboard?.storyboards?.length ?? 0 }} 条）</h5>
+                  <p v-if="!detail.storyboard?.storyboards?.length" class="v2-muted">
+                    尚未编写细节分镜，点击右上角「去编辑」添加。
+                  </p>
+                  <ol v-else class="v2-sb-qd-list">
+                    <li v-for="b in detail.storyboard.storyboards" :key="b.id">
+                      <div class="v2-sb-qd-item-head">
+                        <strong>{{ b.title }}</strong>
+                        <span :class="b.priority === 'must_hit' ? 'v2-tag-must' : 'v2-tag-opt'">
+                          {{ b.priority === 'must_hit' ? '必达' : '可选' }}
+                        </span>
+                      </div>
+                      <p>{{ b.detail }}</p>
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            </aside>
+
+            <div class="paper">
+              <div class="paper-meta">
+                <span>{{ detail.volume }}</span>
+                <span>·</span>
+                <span class="state-chip" :data-state="detail.archive">{{ states[detail.archive] }}</span>
+                <span v-if="annotationFilter === 'clean'" class="v2-pure-chip">纯净阅读</span>
+              </div>
+              <div class="split-title">
+                <h1>{{ detail.title }}</h1>
+                <button class="link" @click="nameItem('重命名章节')">改名</button>
+              </div>
+
+              <div v-if="isFinalized && hasFinalizedEdits" class="finalized-revise-bar">
+                <span class="finalized-revise-info">
+                  <UiIcon name="edit" />
+                  <strong>正在修订已定稿正文</strong>
+                  <small>
+                    较正式版
+                    {{ finalizedWordDelta > 0 ? `+${finalizedWordDelta.toLocaleString()}` : finalizedWordDelta.toLocaleString() }}
+                    字
+                  </small>
+                </span>
+                <div class="finalized-revise-actions">
+                  <button type="button" @click="viewFinalizedDiff = !viewFinalizedDiff">
+                    <UiIcon name="eye" />{{ viewFinalizedDiff ? '返回编辑' : '对照定稿' }}
+                  </button>
+                  <button type="button" @click="discardFinalizedRevision">
+                    <UiIcon name="reset" />放弃修订
+                  </button>
+                  <button type="button" class="primary" :disabled="completingChapter" @click="completeChapterV2">
+                    <UiIcon name="check" />更新定稿并静默归档
+                  </button>
+                </div>
+              </div>
+
+              <DiffView
+                v-if="viewFinalizedDiff && isFinalized && hasFinalizedEdits"
+                :old-text="detail.text"
+                :new-text="text"
+                old-label="当前正式定稿"
+                new-label="修订工作稿"
+                default-mode="inline"
+              />
+
+              <div
+                v-show="!(viewFinalizedDiff && isFinalized && hasFinalizedEdits)"
+                class="manuscript-stage"
+                :class="{ 'pure-reading': annotationFilter === 'clean' }"
+              >
+                <SelectionToolbar
+                  :text="editorSelection.text"
+                  :position="selectionPos"
+                  @annotate="handleSelectionAnnotate"
+                  @ask-chief="handleSelectionAskChief"
+                  @copy="handleSelectionCopy"
+                  @dismiss="selectionPos = null"
+                />
+                <div class="manuscript-editor-wrap">
+                  <div
+                    ref="backdrop"
+                    class="manuscript-backdrop"
+                    :style="{ fontSize: fontSize + 'px' }"
+                    aria-hidden="true"
+                  >
+                    <template v-for="seg in highlightedSegments" :key="seg.key">
+                      <mark
+                        v-if="seg.kind"
+                        :class="[`hl-${seg.kind}`, { 'is-active': seg.active }]"
+                      >{{ seg.text }}</mark>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>&#8203;
+                  </div>
+                  <textarea
+                    ref="editor"
+                    aria-label="章节正文"
+                    class="manuscript"
+                    :style="{ fontSize: fontSize + 'px' }"
+                    v-model="text"
+                    @input="changed(); syncSelection(); syncBackdropScroll()"
+                    @select="syncSelection"
+                    @keyup="syncSelection"
+                    @mouseup="syncSelection"
+                    @click="syncActiveAnnotationFromCaret"
+                    @scroll="syncBackdropScroll(); syncSelection()"
+                    placeholder="从这一句开始……（也可切至上方「分镜与小纲」撰写细节分镜并让编辑部起草初稿）"
+                    spellcheck="false"
+                  ></textarea>
+                </div>
+              </div>
+            </div>
+
+            <AnnotationRail
+              v-if="showAnnotationRail && book && detail"
+              ref="annotationRailRef"
+              :book-id="book.id"
+              :chapter-id="detail.id"
+              :draft-text="text"
+              :draft-base="detail.draft.base"
+              :draft-version="detail.draft.version"
+              :active-annotation-id="activeAnnotationId"
+              @locate="locateAnnotationQuote"
+              @applied="handleAnnotationRevisionApplied"
+              @count-changed="(n) => (openAnnotationCount = n)"
+              @annotations-changed="onAnnotationsChanged"
+              @filter-changed="onAnnotationFilterChanged"
+              @active-changed="(id) => (activeAnnotationId = id)"
+              @graph-dispatched="(gid) => (activeV2GraphId = gid)"
+            />
+          </div>
+
+          <form
+            v-if="showWordTarget"
+            class="word-target-bar"
+            @submit.prevent="saveChapterTarget"
+          >
+            <label>
+              <span>本章基准字数</span>
+              <input
+                type="number"
+                min="200"
+                max="50000"
+                step="100"
+                v-model="chapterTargetInput"
+                :placeholder="book?.meta?.chapterTargetWords ? `继承全书 ${book.meta.chapterTargetWords}` : '例如：3000'"
+              />
+            </label>
+            <span class="muted">
+              浮动 ±{{ book?.meta?.chapterWordTolerance ?? 20 }}%（全书基准：{{
+                book?.meta?.chapterTargetWords
+                  ? book.meta.chapterTargetWords.toLocaleString() + ' 字'
+                  : '未设'
+              }}）
+            </span>
+            <div class="actions">
+              <button class="primary" :disabled="chapterTargetSaving">保存</button>
+              <button
+                v-if="detail.targetWords"
+                type="button"
+                :disabled="chapterTargetSaving"
+                @click="chapterTargetInput = ''; saveChapterTarget()"
+              >
+                沿用全书
+              </button>
+              <button type="button" @click="showWordTarget = false">关闭</button>
+            </div>
+          </form>
+
+          <footer class="statusbar">
+            <div class="status-words">
+              <span>{{ currentWordCount.toLocaleString() }} 字</span>
+              <button
+                class="word-budget-pill"
+                :data-state="wordBudgetState"
+                :aria-expanded="showWordTarget"
+                title="点击设置或覆盖本章基准字数"
+                @click="toggleWordTarget"
+              >
+                <template v-if="currentWordBudget">
+                  <span>目标 {{ currentWordBudget.target.toLocaleString() }}<span class="budget-range">（{{
+                    currentWordBudget.min.toLocaleString()
+                  }}–{{ currentWordBudget.max.toLocaleString() }}）</span></span>
+                  <em v-if="wordBudgetState === 'ok'">已达标</em>
+                  <em v-else-if="wordBudgetState === 'over'">超出 {{ (currentWordCount - currentWordBudget.max).toLocaleString() }}</em>
+                  <em v-else-if="wordBudgetState === 'under'">不足 {{ (currentWordBudget.min - currentWordCount).toLocaleString() }}</em>
+                </template>
+                <template v-else>
+                  <span class="budget-full-label">设置章字数基准</span>
+                  <span class="budget-short-label">字数基准</span>
+                </template>
+              </button>
+              <button
+                v-if="text.trim() && currentWordBudget && (wordBudgetState === 'under' || wordBudgetState === 'over')"
+                type="button"
+                class="quick-length-btn"
+                :data-mode="wordBudgetState === 'under' ? 'expand' : 'condense'"
+                :title="
+                  wordBudgetState === 'under'
+                    ? `一键扩写至 ${currentWordBudget.min.toLocaleString()}–${currentWordBudget.max.toLocaleString()} 字`
+                    : `一键精简至 ${currentWordBudget.min.toLocaleString()}–${currentWordBudget.max.toLocaleString()} 字`
+                "
+                @click="triggerQuickLengthAdjust(wordBudgetState === 'under' ? 'expand' : 'condense')"
+              >
+                <UiIcon :name="wordBudgetState === 'under' ? 'maximize' : 'minimize'" />
+                {{ wordBudgetState === 'under' ? '一键扩写' : '一键精简' }}
+              </button>
+            </div>
+            <button
+              class="link save-draft-btn"
+              :class="{ dirty: saveState === '等待保存' }"
+              @click="flush().then(() => notice('工作稿已保存'))"
+            >
+              <i v-if="saveState === '等待保存'" class="unsaved-dot" aria-hidden="true"></i>
+              <span class="save-state-prefix">{{ saveState }} · </span>保存工作稿
+              <kbd class="status-kbd" aria-hidden="true">Ctrl+S</kbd>
+            </button>
+          </footer>
+        </section>
+
+        <Assistant
+          v-if="book && detail"
+          :key="book.id"
+          ref="panel"
+          :book="book.id"
+          :chapter="detail"
+          :model-ready="modelReady"
+          :active-graph-id="activeV2GraphId"
+          @graph-dispatched="(gid) => (activeV2GraphId = gid)"
+          @workflow-done="onV2WorkflowDone"
+          @refresh="refresh"
+          @open-settings="navigateSettings(true, $event)"
+          @close="assistantVisible = false"
+          @resize="setAssistantWidth"
+          @reset-width="resetAssistantWidth"
+        />
+      </div>
+
+      <section
+        v-if="workPage && workPage !== '作品总览'"
+        :key="workPage"
+        class="work-page"
+        :aria-label="workPage"
+      >
+        <header class="work-page-head">
+          <h1 ref="pageHeading" tabindex="-1">{{ workPage === '作品设定' && isAssetHubTab ? '文学资产' : workPage }}</h1>
+          <div class="actions">
+            <button v-if="workPage === '作品设定' && book" @click="openOrganizer">
+              <UiIcon name="spark" />主编收件箱
+            </button>
+            <button @click="returnToOverview ? overview() : showPage('')">
+              {{ returnToOverview ? '返回作品总览' : '返回手稿' }}
+            </button>
+            <button
+              v-if="workPage === '作品设定' && (isTextNoteTab || notesChanged)"
+              class="primary"
+              :disabled="notesSaving || !notesChanged"
+              @click="saveNotes"
+            >
+              <UiIcon name="save" />{{ notesSaving ? '保存中…' : '保存设定' }}
+            </button>
+          </div>
+        </header>
+
+        <form v-if="['新建作品', '新建章节', '重命名章节'].includes(workPage)" @submit.prevent="newItem">
+          <label>
+            {{ workPage === '新建作品' ? '书名' : '章名' }}
+            <input v-model.trim="title" autofocus required maxlength="240" />
+          </label>
+          <label v-if="workPage === '新建章节'">
+            卷名
+            <input list="volume-list" v-model.trim="volume" required />
+            <datalist id="volume-list">
+              <option v-for="v in volumes" :key="v">{{ v }}</option>
+            </datalist>
+          </label>
+          <div class="actions">
+            <button class="primary">保存</button>
+            <button type="button" @click="returnToOverview ? overview() : showPage('')">取消</button>
+          </div>
+        </form>
+
+        <BlueprintWizard
+          v-if="workPage === '立项蓝图' && book"
+          :book="book"
+          @updated="refreshBookOnly"
+          @open-chapter="(id) => { showPage('', false); selectChapter(id) }"
+          @close="returnToOverview ? overview() : showPage('')"
+        />
+
+        <Import
+          v-if="workPage === '导入手稿' && book"
+          :book="book.id"
+          @done="
+            async (id) => {
+              showPage('', false)
+              await openBook(book!.id, id)
+              notice('导入完成，可按章归档')
+            }
+          "
+        />
+
+        <Bookshelf
+          v-if="workPage === '我的书架'"
+          :books="books"
+          :current-id="book?.id ?? ''"
+          @select="selectBook"
+          @create="nameItem('新建作品')"
+        />
+
+        <AssetOrganizer
+          v-if="workPage === '主编收件箱' && book"
+          :book-id="book.id"
+          @notice="notice"
+          @configure-agent="navigateSettings(true, 'agents', 'organizer')"
+          @done="
+            async (summary) => {
+              await refreshBookOnly()
+              await overview()
+              notice(summary)
+            }
+          "
+        />
+
+        <GlobalSearch
+          v-if="workPage === '全书检索' && book"
+          :book-id="book.id"
+          @open-chapter="jumpToChapter"
+          @open-outline="openOutline"
+          @open-section="notes"
+        />
+
+        <div v-if="workPage === '作品设定' && book" class="notes-workspace">
+          <nav aria-label="设定分类" class="notes-sections">
+            <span class="nav-subhead">文学资产库</span>
+            <button
+              v-for="s in assetSections.filter((x) => x.group === 'asset')"
+              :key="s.key"
+              :aria-label="s.label"
+              :aria-current="noteTab === s.key ? 'page' : undefined"
+              @click="notes(s.key)"
+            >
+              <span class="sec-label">{{ s.label }}</span>
+            </button>
+            <span class="nav-subhead">长篇设定集</span>
+            <button
+              v-for="s in assetSections.filter((x) => x.group === 'note')"
+              :key="s.key"
+              :aria-current="noteTab === s.key ? 'page' : undefined"
+              @click="notes(s.key)"
+            >
+              {{ s.label }}
+            </button>
+          </nav>
+
+          <div class="notes-content">
+            <div v-if="noteTab === 'characters'">
+              <CharacterCards
+                :key="book.id"
+                :book-id="book.id"
+                :cards="book.characters"
+                @saved="updateCharacter"
+                @deleted="deleteCharacter"
+                @jump="jumpToChapter"
+              />
+              <details v-if="book.notes.characters" class="legacy-notes">
+                <summary>原有人物设定</summary>
+                <label>
+                  原有人物设定原文
+                  <textarea v-model="formNotes.characters" rows="8" @input="noteEdited"></textarea>
+                </label>
+              </details>
+            </div>
+
+            <LoreVault
+              v-else-if="noteTab === 'lore'"
+              :book-id="book.id"
+              :entries="book.lore ?? []"
+              :characters="book.characters"
+              @saved="updateLore"
+              @deleted="deleteLore"
+            />
+
+            <ProposalInbox
+              v-else-if="noteTab === 'proposals'"
+              :book-id="book.id"
+              :chapters="book.chapters"
+              @changed="refreshBookOnly"
+              @jump="jumpToChapter"
+              @notice="notice"
+            />
+
+            <CanonLedger
+              v-else-if="noteTab === 'canon'"
+              :book-id="book.id"
+              :chapters="book.chapters"
+              :characters="book.characters"
+              @jump="jumpToChapter"
+              @changed="refreshBookOnly"
+              @notice="notice"
+            />
+
+            <TimelineView
+              v-else-if="noteTab === 'timeline'"
+              :book-id="book.id"
+              @jump="selectChapter"
+              @changed="refreshBookOnly"
+              @notice="notice"
+            />
+
+            <OutlineBoard
+              v-else-if="noteTab === 'structure'"
+              :book="book"
+              @open-chapter="selectChapter"
+              @open-outline="openOutline"
+              @open-blueprint="showPage('立项蓝图')"
+              @refresh="refreshBookOnly"
+              @notice="notice"
+            />
+
+            <div v-else class="notes-editor">
+              <label :for="'book-note-' + noteTab">{{ noteLabels[noteTab as keyof Notes] }}</label>
+              <textarea
+                :id="'book-note-' + noteTab"
+                v-model="formNotes[noteTab as keyof Notes]"
+                @input="noteEdited"
+                spellcheck="false"
+              ></textarea>
+              <small>
+                {{ countWords(formNotes[noteTab as keyof Notes]).toLocaleString() }} 字
+                <span v-if="notesChanged"> · 有未保存修改</span>
+              </small>
+            </div>
+          </div>
+        </div>
+
+        <template v-if="workPage === '稿件变更' && remote">
+          <p>发现其他版本。请比较后选择要继续编辑的稿件。</p>
+          <label>当前编辑器<textarea v-model="text" rows="7"></textarea></label>
+          <label>磁盘正式正文<textarea :value="remote.text" readonly rows="7"></textarea></label>
+          <label>服务器工作稿<textarea :value="remote.draft.text" readonly rows="5"></textarea></label>
+          <div class="actions">
+            <button @click="chooseConflict('formal')">采用磁盘正文</button>
+            <button @click="chooseConflict('server')">采用服务器工作稿</button>
+            <button class="primary" @click="chooseConflict('draft')">保存编辑器内容</button>
+          </div>
+        </template>
+
+        <template v-if="workPage === '版本对照' && detail">
+          <p v-if="!detail.history.length">定稿后会在这里保留版本。</p>
+          <template v-else>
+            <label>
+              历史版本
+              <select
+                :value="historyId"
+                @change="history(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">选择版本</option>
+                <option v-for="v in detail.history" :key="v.id" :value="v.id">
+                  {{ new Date(v.created).toLocaleString() }} ·
+                  {{ v.origin === 'external' ? '外部改稿' : v.origin === 'import' ? '导入手稿' : '作者定稿' }}
+                </option>
+              </select>
+            </label>
+            <template v-if="historyId">
+              <DiffView
+                :old-text="historyText"
+                :new-text="text"
+                old-label="历史正文"
+                new-label="当前工作稿"
+                default-mode="inline"
+              />
+              <div class="pair" style="margin-top: 14px">
+                <label>历史正文<textarea readonly rows="10" :value="historyText"></textarea></label>
+                <label>当前工作稿<textarea readonly rows="10" :value="text"></textarea></label>
+              </div>
+              <button @click="restoreHistory">取回到工作稿</button>
+            </template>
+          </template>
+        </template>
+
+        <template v-if="workPage === '调整章序' && book">
+          <div class="actions" style="margin-bottom: 12px">
+            <button class="primary" @click="autoSortBook">一键按卷号与章号自动排序</button>
+          </div>
+          <div v-for="(c, i) in book.chapters" :key="c.id" class="split-title">
+            <span>{{ c.volume }} · {{ c.title }}</span>
+            <div class="actions">
+              <button :disabled="!i" @click="order(i, -1)">上移</button>
+              <button :disabled="i === book.chapters.length - 1" @click="order(i, 1)">下移</button>
+            </div>
+          </div>
+        </template>
+
+        <BatchArchive
+          v-if="workPage === '按章归档' && book"
+          :book-id="book.id"
+          :chapters="book.chapters"
+          @refresh="refresh"
+          @notice="notice"
+        />
+      </section>
+    </div>
+  </main>
+</template>

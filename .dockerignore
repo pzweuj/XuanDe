@@ -1,0 +1,10 @@
+node_modules
+dist
+.npm-cache
+.git
+data
+.env
+**/.pi
+*.tar
+*.tar.gz
+

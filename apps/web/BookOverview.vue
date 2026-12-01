@@ -1,0 +1,850 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { api, computeWordBudget, states, type Book, type Chapter } from './client'
+import UiIcon, { type IconName } from './UiIcon.vue'
+
+const props = withDefaults(
+  defineProps<{ book: Book; current?: Chapter; modelReady?: boolean }>(),
+  { modelReady: true },
+)
+const emit = defineEmits<{
+  chapter: [id: string]
+  outline: [id: string]
+  create: []
+  import: []
+  order: []
+  archive: []
+  search: []
+  organize: []
+  note: [key: string]
+  openSettings: [tab: 'agents' | 'models']
+  refresh: []
+  deletedBook: []
+  notice: [msg: string]
+}>()
+
+const editingMeta = ref(false)
+const metaTitle = ref('')
+const metaGenre = ref('')
+const metaSynopsis = ref('')
+const metaTarget = ref(0)
+const metaChapterTarget = ref(0)
+const metaChapterTolerance = ref(20)
+const savingMeta = ref(false)
+
+const bookChapterBudget = computed(() => computeWordBudget(props.book.meta, null))
+const draftChapterBudget = computed(() =>
+  computeWordBudget(
+    {
+      synopsis: '',
+      genre: '',
+      targetWords: 0,
+      chapterTargetWords: Number(metaChapterTarget.value) || 0,
+      chapterWordTolerance: Number(metaChapterTolerance.value) || 20,
+    },
+    null,
+  ),
+)
+
+const volumes = computed(() => {
+  const metaList = props.book.volumes ?? []
+  const metaMap = new Map(metaList.map((v) => [v.name, v.summary]))
+  const groups = new Map<string, { summary: string; chapters: Chapter[] }>()
+  for (const v of metaList) {
+    groups.set(v.name, { summary: v.summary, chapters: [] })
+  }
+  for (const ch of props.book.chapters) {
+    if (!groups.has(ch.volume)) groups.set(ch.volume, { summary: metaMap.get(ch.volume) ?? '', chapters: [] })
+    groups.get(ch.volume)!.chapters.push(ch)
+  }
+  return [...groups].filter(([, g]) => g.chapters.length > 0)
+})
+
+const sorting = ref(false)
+async function autoSort() {
+  if (sorting.value) return
+  sorting.value = true
+  try {
+    const res = await api<{ volumeCount: number; chapterCount: number; movedChapters: number }>(
+      `/books/${props.book.id}/sort`,
+      'POST',
+    )
+    emit('refresh')
+    emit(
+      'notice',
+      `已按卷号与章号自动排序（${res.volumeCount} 卷 · ${res.chapterCount} 章，调整 ${res.movedChapters} 章）`,
+    )
+  } finally {
+    sorting.value = false
+  }
+}
+
+const finished = computed(() => props.book.chapters.filter((ch) => ch.revision).length)
+const totalWords = computed(
+  () => props.book.stats?.totalWords ?? props.book.chapters.reduce((s, c) => s + (c.wordCount ?? 0), 0),
+)
+const targetPct = computed(() => {
+  const t = props.book.meta?.targetWords ?? 0
+  if (!t) return 0
+  return Math.min(100, Math.round((totalWords.value / t) * 100))
+})
+
+interface NextActionItem {
+  id: string
+  tone: 'warn' | 'info' | 'ready'
+  icon: IconName
+  title: string
+  desc: string
+  cta: string
+  run: () => void
+}
+
+const nextActions = computed<NextActionItem[]>(() => {
+  const items: NextActionItem[] = []
+  if (props.modelReady === false) {
+    items.push({
+      id: 'model',
+      tone: 'warn',
+      icon: 'layers',
+      title: '尚未配置 AI 模型',
+      desc: '先添加网关与模型，即可启用主编调度、策划分场、执笔起草与审稿。',
+      cta: '去配置模型',
+      run: () => emit('openSettings', 'models'),
+    })
+  }
+  if (!props.book.chapters.length) {
+    items.push({
+      id: 'first-chapter',
+      tone: 'info',
+      icon: 'plus',
+      title: '建立第一章，开启创作',
+      desc: '可新建空白章节逐步规划，或直接按章导入已有的 Markdown / TXT 手稿。',
+      cta: '立即新建章节',
+      run: () => emit('create'),
+    })
+  } else {
+    const stale = props.book.stats?.staleCount ?? 0
+    if (stale > 0) {
+      items.push({
+        id: 'stale',
+        tone: 'warn',
+        icon: 'archive',
+        title: `${stale} 章正史受前文改动影响`,
+        desc: '建议按章节顺序一键重建归档，避免后续分场记忆失真。',
+        cta: '去按章重建',
+        run: () => emit('archive'),
+      })
+    }
+    const pendingProposals = props.book.stats?.pendingProposals ?? 0
+    const pendingFacts = props.book.stats?.pendingFacts ?? 0
+    if (pendingProposals > 0) {
+      items.push({
+        id: 'proposals',
+        tone: 'info',
+        icon: 'spark',
+        title: `${pendingProposals} 条人物/词条提案待审核`,
+        desc: '审核并一键采纳入库，下次写稿即可自动生效。',
+        cta: '审核提案',
+        run: () => emit('note', 'proposals'),
+      })
+    } else if (pendingFacts > 0) {
+      items.push({
+        id: 'facts',
+        tone: 'info',
+        icon: 'clock',
+        title: `${pendingFacts} 条正史变更待核对`,
+        desc: '确认或排除推断型状态记录，保持全书设定一致。',
+        cta: '去核对变更',
+        run: () => emit('note', 'canon'),
+      })
+    }
+    if (!items.length && props.current) {
+      const ch = props.current
+      items.push({
+        id: 'continue',
+        tone: 'ready',
+        icon: 'write',
+        title: `推荐继续：《${ch.title}》`,
+        desc: `${ch.volume} · ${(ch.wordCount ?? 0).toLocaleString()} 字${
+          ch.sceneCount ? ` · 已规划 ${ch.sceneCount} 个分场` : ' · 尚未分场'
+        }${ch.hasOutline ? ' · 已有小纲' : ''}`,
+        cta: '进入手稿',
+        run: () => emit('chapter', ch.id),
+      })
+    }
+  }
+  return items.slice(0, 2)
+})
+
+const resources = [
+  { key: 'world', name: '世界观', icon: 'compass' as const },
+  { key: 'outline', name: '全书大纲', icon: 'plan' as const },
+  { key: 'characters', name: '人物设定', icon: 'user' as const },
+  { key: 'lore', name: '词条百科', icon: 'bookmark' as const },
+  { key: 'proposals', name: '资产提案', icon: 'spark' as const },
+  { key: 'canon', name: '正史台账', icon: 'archive' as const },
+  { key: 'timeline', name: '故事时间轴', icon: 'clock' as const },
+  { key: 'notes', name: '作者笔记', icon: 'write' as const },
+  { key: 'style', name: '作品文风', icon: 'text' as const },
+]
+
+function resourceSummary(key: string) {
+  if (key === 'characters') return `${props.book.characters.length} 位人物档案`
+  if (key === 'lore') return `${props.book.lore?.length ?? 0} 条世界/势力/道具词条`
+  if (key === 'proposals') {
+    const n = props.book.stats?.pendingProposals ?? 0
+    return n ? `${n} 条待审核的人物/词条提案` : 'AI 提炼的资产草案收件箱'
+  }
+  if (key === 'canon') {
+    const a = props.book.stats?.acceptedFacts ?? 0
+    const p = props.book.stats?.pendingFacts ?? 0
+    return p ? `${a} 条已确认 · ${p} 条待核对` : `${a} 条已确认正史`
+  }
+  if (key === 'timeline') return `${props.book.stats?.readyCount ?? 0} 章已建立时间脉络`
+  return props.book.notes[key as keyof Book['notes']]?.trim().slice(0, 80) || '尚未填写'
+}
+
+function startEditMeta() {
+  metaTitle.value = props.book.title
+  metaGenre.value = props.book.meta?.genre ?? ''
+  metaSynopsis.value = props.book.meta?.synopsis ?? ''
+  metaTarget.value = props.book.meta?.targetWords ?? 0
+  metaChapterTarget.value = props.book.meta?.chapterTargetWords ?? 0
+  metaChapterTolerance.value = props.book.meta?.chapterWordTolerance ?? 20
+  editingMeta.value = true
+}
+
+async function saveMeta() {
+  if (!metaTitle.value.trim() || savingMeta.value) return
+  savingMeta.value = true
+  try {
+    const chTarget = Number(metaChapterTarget.value) || 0
+    await api(`/books/${props.book.id}`, 'PUT', {
+      title: metaTitle.value.trim(),
+      genre: metaGenre.value.trim(),
+      synopsis: metaSynopsis.value,
+      targetWords: Number(metaTarget.value) || 0,
+      chapterTargetWords: chTarget,
+      chapterWordTolerance: Math.min(50, Math.max(5, Number(metaChapterTolerance.value) || 20)),
+    })
+    editingMeta.value = false
+    emit('refresh')
+    emit('notice', '作品信息已更新')
+  } finally {
+    savingMeta.value = false
+  }
+}
+
+async function removeChapter(ch: Chapter) {
+  if (!window.confirm(`确定删除章节「${ch.title}」及其全部草稿与历史版本？此操作不可撤销。`)) return
+  await api(`/books/${props.book.id}/chapters/${ch.id}`, 'DELETE')
+  emit('refresh')
+  emit('notice', `已删除章节「${ch.title}」`)
+}
+
+async function removeBook() {
+  if (!window.confirm(`确定彻底删除整部作品《${props.book.title}》？所有手稿与正史将不可恢复。`)) return
+  await api(`/books/${props.book.id}`, 'DELETE')
+  emit('deletedBook')
+}
+</script>
+<template>
+  <section class="book-overview" aria-label="作品总览">
+    <header class="book-cover">
+      <div class="cover-top">
+        <span v-if="book.meta?.genre" class="genre-pill">{{ book.meta.genre }}</span>
+        <div class="cover-utils">
+          <button class="ghost-btn" @click="startEditMeta"><UiIcon name="write" />编辑作品信息</button>
+          <span class="cover-util-sep" aria-hidden="true"></span>
+          <a class="ghost-btn" :href="`/api/books/${book.id}/export?format=md`" download><UiIcon name="download" />导出 MD</a>
+          <a class="ghost-btn" :href="`/api/books/${book.id}/export?format=txt`" download>TXT</a>
+        </div>
+      </div>
+      <h1>{{ book.title }}</h1>
+      <p v-if="book.meta?.synopsis" class="book-synopsis">{{ book.meta.synopsis }}</p>
+      <p class="book-counts">
+        {{ volumes.length }} 卷<span>／</span>{{ book.chapters.length }} 章<span>／</span>{{ finished }} 章已定稿<span>／</span>{{ totalWords.toLocaleString() }} 字
+        <template v-if="bookChapterBudget">
+          <span>／</span>每章基准 {{ bookChapterBudget.target.toLocaleString() }} 字（±{{ bookChapterBudget.tolerancePct }}%，{{ bookChapterBudget.min.toLocaleString() }}–{{ bookChapterBudget.max.toLocaleString() }}）
+        </template>
+      </p>
+      <div v-if="book.meta?.targetWords" class="target-bar">
+        <div class="target-track"><div class="target-fill" :style="{ width: targetPct + '%' }"></div></div>
+        <small>目标进度 {{ targetPct }}%（{{ totalWords.toLocaleString() }} / {{ book.meta.targetWords.toLocaleString() }} 字）</small>
+      </div>
+      <div class="cover-actions">
+        <button v-if="current" class="primary" @click="emit('chapter', current.id)">
+          <UiIcon name="write" />继续写作
+        </button>
+        <button v-else class="primary" @click="emit('create')">
+          <UiIcon name="plus" />新建章节
+        </button>
+        <button v-if="current" class="ghost-btn solid" @click="emit('create')">
+          <UiIcon name="plus" />新建章节
+        </button>
+        <button class="ghost-btn solid" @click="emit('import')">
+          <UiIcon name="folder" />导入手稿
+        </button>
+        <button class="ghost-btn solid" @click="emit('search')">
+          <UiIcon name="search" />全书检索
+        </button>
+        <small v-if="current" class="cover-current-hint">{{ current.volume }} · {{ current.title }}</small>
+      </div>
+    </header>
+
+    <section v-if="nextActions.length" class="next-step-strip" aria-label="下一步建议">
+      <div
+        v-for="item in nextActions"
+        :key="item.id"
+        class="next-step-card"
+        :data-tone="item.tone"
+      >
+        <span class="next-step-icon"><UiIcon :name="item.icon" /></span>
+        <div class="next-step-copy">
+          <strong>{{ item.title }}</strong>
+          <small>{{ item.desc }}</small>
+        </div>
+        <button type="button" :class="item.tone === 'warn' ? 'primary' : ''" @click="item.run">
+          {{ item.cta }}<UiIcon name="arrow-right" />
+        </button>
+      </div>
+    </section>
+
+    <form v-if="editingMeta" class="entry-editor meta-editor" @submit.prevent="saveMeta">
+      <h2>作品档案信息</h2>
+      <fieldset :disabled="savingMeta">
+        <label>书名<input v-model.trim="metaTitle" required maxlength="240" /></label>
+        <label>题材 / 类型<input v-model="metaGenre" maxlength="120" placeholder="例如：历史悬疑 / 奇幻长篇 / 现实主义" /></label>
+        <label>目标总字数<input type="number" min="0" step="10000" v-model.number="metaTarget" placeholder="例如：300000" /></label>
+        <label>
+          单章基准字数（0 表示不限）
+          <input type="number" min="0" max="50000" step="500" v-model.number="metaChapterTarget" placeholder="例如：3000" />
+        </label>
+        <label>
+          允许上下浮动幅度（%）
+          <input type="number" min="5" max="50" step="5" v-model.number="metaChapterTolerance" />
+          <small v-if="draftChapterBudget" class="muted">
+            单章允许区间：{{ draftChapterBudget.min.toLocaleString() }} ～ {{ draftChapterBudget.max.toLocaleString() }} 字（自动下发给策划分场与执笔）
+          </small>
+          <small v-else class="muted">设置单章基准字数后，系统将按浮动区间自动约束分场与执笔篇幅。</small>
+        </label>
+        <label class="wide">一句话梗概 / 作品简介<textarea v-model="metaSynopsis" rows="3" maxlength="4000"></textarea></label>
+        <div class="actions">
+          <button class="primary">保存信息</button>
+          <button type="button" @click="editingMeta = false">取消</button>
+          <button type="button" class="danger-btn" @click="removeBook"><UiIcon name="trash" />删除整部作品</button>
+        </div>
+      </fieldset>
+    </form>
+
+    <section class="asset-kpi-strip" aria-label="文学资产概览">
+      <button class="kpi-card" @click="emit('note', 'characters')">
+        <span class="kpi-icon"><UiIcon name="user" /></span>
+        <div>
+          <strong>{{ book.characters.length }}</strong>
+          <span>人物档案</span>
+        </div>
+      </button>
+      <button class="kpi-card" @click="emit('note', 'lore')">
+        <span class="kpi-icon"><UiIcon name="bookmark" /></span>
+        <div>
+          <strong>{{ book.lore?.length ?? 0 }}</strong>
+          <span>词条百科</span>
+        </div>
+      </button>
+      <button class="kpi-card" @click="emit('note', 'canon')">
+        <span class="kpi-icon"><UiIcon name="archive" /></span>
+        <div>
+          <strong>{{ book.stats?.acceptedFacts ?? 0 }}</strong>
+          <span>已确认正史</span>
+        </div>
+      </button>
+      <button class="kpi-card" :class="{ alert: (book.stats?.pendingProposals ?? 0) > 0 }" @click="emit('note', 'proposals')">
+        <span class="kpi-icon"><UiIcon name="spark" /></span>
+        <div>
+          <strong>{{ book.stats?.pendingProposals ?? 0 }}</strong>
+          <span>待审资产提案</span>
+        </div>
+      </button>
+      <button class="kpi-card" :class="{ alert: (book.stats?.pendingFacts ?? 0) > 0 }" @click="emit('note', 'canon')">
+        <span class="kpi-icon"><UiIcon name="clock" /></span>
+        <div>
+          <strong>{{ book.stats?.pendingFacts ?? 0 }}</strong>
+          <span>待核对变更</span>
+        </div>
+      </button>
+    </section>
+
+    <div class="overview-columns">
+      <section class="contents">
+        <header class="section-bar">
+          <h2>卷章目录</h2>
+          <div class="actions">
+            <button @click="emit('note', 'structure')">
+              卷章结构板
+              <template v-if="(book.volumes?.length ?? 0) > volumes.length">
+                （含 {{ (book.volumes?.length ?? 0) - volumes.length }} 空卷）
+              </template>
+            </button>
+            <button @click="emit('import')">导入手稿</button>
+            <button v-if="current" @click="emit('create')"><UiIcon name="plus" />新建章节</button>
+          </div>
+        </header>
+        <p v-if="!volumes.length" class="empty-contents">建好第一章，或导入已有的 Markdown、TXT 手稿。</p>
+        <details v-for="[name, group] in volumes" :key="name" open class="volume-group">
+          <summary>
+            <span>{{ name }}</span>
+            <small>
+              {{ group.chapters.length }} 章 ·
+              {{ group.chapters.reduce((s, c) => s + (c.wordCount ?? 0), 0).toLocaleString() }} 字
+            </small>
+            <em v-if="group.summary" class="vol-desc">{{ group.summary.slice(0, 60) }}</em>
+          </summary>
+          <div v-for="ch in group.chapters" :key="ch.id" class="chapter-line">
+            <button class="contents-row" @click="emit('chapter', ch.id)">
+              <UiIcon name="text" />
+              <div class="ch-main">
+                <strong>{{ ch.title }}</strong>
+                <span class="ch-sub">
+                  {{ (ch.wordCount ?? 0).toLocaleString() }} 字
+                  <template v-if="ch.targetWords"> · 目标 {{ ch.targetWords.toLocaleString() }} 字</template>
+                  <template v-if="ch.sceneCount"> · {{ ch.sceneCount }} 场</template>
+                  <template v-if="ch.hasOutline"> · 有小纲</template>
+                  <template v-if="ch.pendingFactCount"> · {{ ch.pendingFactCount }} 待核对</template>
+                </span>
+              </div>
+              <small class="state-chip" :data-state="ch.archive">{{ states[ch.archive] }}</small>
+            </button>
+            <button class="outline-link" :aria-label="ch.title + '的小纲'" @click="emit('outline', ch.id)">小纲</button>
+            <button class="del-link" title="删除章节" :aria-label="'删除' + ch.title" @click="removeChapter(ch)">
+              <UiIcon name="trash" />
+            </button>
+          </div>
+        </details>
+        <footer v-if="book.chapters.length" class="actions">
+          <button :disabled="sorting" @click="autoSort">
+            {{ sorting ? '排序中…' : '按卷章号排序' }}
+          </button>
+          <button @click="emit('order')">调整章序</button>
+          <button :disabled="!finished" @click="emit('archive')">按章归档</button>
+        </footer>
+      </section>
+
+      <section class="resources">
+        <header class="section-bar">
+          <h2>文学资产与设定</h2>
+          <button @click="emit('organize')"><UiIcon name="spark" />主编收件箱（批量导入）</button>
+        </header>
+        <button v-for="item in resources" :key="item.key" @click="emit('note', item.key)">
+          <span class="resource-icon"><UiIcon :name="item.icon" /></span>
+          <span class="resource-copy">
+            <strong>{{ item.name }}</strong>
+            <small>{{ resourceSummary(item.key) }}</small>
+          </span>
+          <span aria-hidden="true">›</span>
+        </button>
+      </section>
+    </div>
+  </section>
+</template>
+<style scoped>
+.book-overview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(16px, 2.6vw, 38px);
+  border-top: 1px solid var(--line);
+}
+.book-cover,
+.meta-editor,
+.next-step-strip,
+.asset-kpi-strip,
+.overview-columns {
+  max-width: 1480px;
+  margin-inline: auto;
+}
+.cover-util-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(35, 62, 82, 0.18);
+  margin: 0 2px;
+}
+.cover-current-hint {
+  margin-left: auto;
+}
+.next-step-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.next-step-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 15px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--sheet, #fff);
+}
+.next-step-card[data-tone='warn'] {
+  border-color: #dfb975;
+  background: #fefaf0;
+}
+.next-step-card[data-tone='info'] {
+  border-color: #c2d4e0;
+  background: #f5f9fc;
+}
+.next-step-card[data-tone='ready'] {
+  border-color: #c2dfd0;
+  background: #f4faf6;
+}
+.next-step-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--field);
+  color: var(--accent);
+}
+.next-step-card[data-tone='warn'] .next-step-icon {
+  background: #f9e9c5;
+  color: #8a5a14;
+}
+.next-step-card[data-tone='ready'] .next-step-icon {
+  background: #e2f0e8;
+  color: #1f5c41;
+}
+.next-step-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.next-step-copy strong {
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.next-step-copy small {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.next-step-card button {
+  flex: none;
+  font-size: 12.5px;
+  padding: 5px 11px;
+  white-space: nowrap;
+}
+.book-cover {
+  padding: clamp(22px, 3vw, 44px);
+  border: 1px solid #d4cab8;
+  border-radius: 14px;
+  background:
+    linear-gradient(100deg, rgba(247, 243, 234, 0.94) 0%, rgba(242, 237, 227, 0.8) 54%, rgba(235, 229, 218, 0.35) 100%),
+    url('./art/book-pages.jpg') center right / cover no-repeat;
+  color: #1f2d38;
+}
+.cover-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.genre-pill {
+  font-size: 12px;
+  padding: 2px 10px;
+  border-radius: 99px;
+  background: rgba(35, 62, 82, 0.12);
+  color: #233e52;
+  font-weight: 600;
+}
+.cover-utils {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  text-decoration: none;
+  color: #233e52;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(35, 62, 82, 0.2);
+}
+.ghost-btn:hover {
+  background: rgba(255, 255, 255, 0.94);
+}
+.ghost-btn.solid {
+  font-size: 0.89rem;
+  padding: 0.38rem 0.74rem;
+}
+.book-cover h1 {
+  max-width: 75%;
+  overflow-wrap: anywhere;
+  margin: 0;
+  font: 650 clamp(30px, 3.4vw, 50px) / 1.25 'STIX Two Text', 'Songti SC', SimSun, serif;
+}
+.book-synopsis {
+  max-width: 700px;
+  margin: 10px 0 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: #424f5a;
+}
+.book-counts {
+  margin: 10px 0 18px;
+  font-size: 13px;
+  color: #41515e;
+}
+.book-counts span {
+  margin: 0 8px;
+  opacity: 0.45;
+}
+.target-bar {
+  max-width: 380px;
+  margin-bottom: 16px;
+  display: grid;
+  gap: 4px;
+}
+.target-track {
+  height: 6px;
+  background: rgba(35, 62, 82, 0.14);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.target-fill {
+  height: 100%;
+  background: #233e52;
+}
+.cover-actions,
+.section-bar,
+.contents-row,
+.resources button {
+  display: flex;
+  align-items: center;
+}
+.cover-actions {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.cover-actions .primary {
+  background: #213c50;
+  border-color: #213c50;
+}
+.cover-actions small {
+  color: #3a4f5e;
+  overflow-wrap: anywhere;
+}
+.meta-editor {
+  margin-top: 16px;
+}
+.danger-btn {
+  margin-left: auto;
+  color: #933126;
+  border-color: #e4bdb8;
+  background: #fdf4f3;
+}
+.asset-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+.kpi-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  background: var(--sheet, #fff);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  text-align: left;
+}
+.kpi-card:hover {
+  border-color: var(--accent);
+  background: #faf7f1;
+}
+.kpi-card.alert {
+  border-color: #dfb975;
+  background: #fefaf0;
+}
+.kpi-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--field);
+  color: var(--accent);
+  flex: none;
+}
+.kpi-card.alert .kpi-icon {
+  background: #f9e9c5;
+  color: #8a5a14;
+}
+.kpi-card strong {
+  display: block;
+  font-size: 20px;
+  line-height: 1.2;
+}
+.kpi-card span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.overview-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(240px, 1fr);
+  align-items: start;
+  gap: clamp(16px, 2vw, 28px);
+  margin-top: 18px;
+}
+.contents,
+.resources {
+  background: var(--sheet, #fff);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  min-width: 0;
+}
+.section-bar {
+  min-height: 60px;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.section-bar h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.section-bar button,
+.contents footer button {
+  font-size: 12px;
+}
+.empty-contents {
+  padding: 24px 18px;
+  color: var(--muted);
+}
+.volume-group summary {
+  padding: 10px 18px;
+  background: var(--paper);
+  color: #3f474e;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.volume-group summary small {
+  margin-left: 10px;
+  font-weight: 400;
+}
+.vol-desc {
+  display: block;
+  margin-top: 3px;
+  font-style: normal;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.contents-row,
+.resources button {
+  border: 0;
+  border-radius: 0;
+  width: 100%;
+  background: transparent;
+  text-align: left;
+  gap: 12px;
+  padding: 13px 18px;
+}
+.contents-row:hover,
+.resources button:hover {
+  background: #f7f4ed;
+}
+.chapter-line {
+  display: flex;
+  align-items: center;
+  padding-right: 12px;
+  gap: 6px;
+}
+.chapter-line .contents-row {
+  min-width: 0;
+  flex: 1;
+}
+.ch-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.ch-main strong {
+  overflow-wrap: anywhere;
+  font-weight: 550;
+}
+.ch-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.outline-link {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+.del-link {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px;
+}
+.del-link:hover {
+  color: #933126;
+  background: #fae8e6;
+}
+.chapter-line + .chapter-line,
+.resources button + button {
+  border-top: 1px solid #eeeae1;
+}
+.contents-row .ui-icon,
+.resources button > span:last-child {
+  color: #7c776e;
+}
+.contents footer {
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+}
+.resource-icon {
+  padding: 8px;
+  border-radius: 8px;
+  display: grid;
+  background: var(--field);
+  color: var(--accent);
+}
+.resource-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.resource-copy small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@media (max-width: 900px) {
+  .overview-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .book-cover h1 {
+    max-width: 100%;
+  }
+}
+</style>

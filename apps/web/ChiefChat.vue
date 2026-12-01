@@ -1,0 +1,429 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from 'vue'
+import {
+  api,
+  decisionCategoryNames,
+  decisionScopeNames,
+  workflowKindNames,
+  type ChiefMessage,
+  type EditorialDecision,
+  type WorkflowGraph,
+} from './client'
+import UiIcon from './UiIcon.vue'
+import WorkflowTraceCard from './WorkflowTraceCard.vue'
+
+const props = defineProps<{
+  bookId: string
+  chapterId?: string
+  chapterTitle?: string
+  activeGraphId?: string
+}>()
+
+const emit = defineEmits<{
+  graphDispatched: [graphId: string]
+  workflowDone: [graph: WorkflowGraph]
+  bookChanged: []
+}>()
+
+const scope = ref<'chapter' | 'book'>(props.chapterId ? 'chapter' : 'book')
+const messages = ref<ChiefMessage[]>([])
+const decisions = ref<EditorialDecision[]>([])
+const recentGraphs = ref<WorkflowGraph[]>([])
+const selectedGraphId = ref('')
+const showDecisions = ref(false)
+const input = ref('')
+const inputEl = ref<HTMLTextAreaElement>()
+const sending = ref(false)
+const streamingText = ref('')
+const liveTools = ref<string[]>([])
+const errorMsg = ref('')
+const listEl = ref<HTMLDivElement>()
+
+const quickPrompts = [
+  { label: '查前文伏笔', text: '帮我查一下前几章留下的关键伏笔和道具流转，有没有遗漏未回收的线索？' },
+  { label: '记长期规则', text: '记住一条全书长期规范：对话尽量克制留白，减少心理独白与 AI 腔。' },
+  { label: '优化本章分镜', text: '结合前文正史与本章小纲，帮我检查并补充本章的细节分镜卡片。' },
+  { label: '派发 AI 复审', text: '请立即对当前章节正文派发一次连续性与文学 AI 复审，把问题挂载到批注轨道。' },
+]
+
+// Manual decision composer
+const newDecScope = ref<'book' | 'volume' | 'chapter'>('book')
+const newDecCategory = ref<EditorialDecision['category']>('constraint')
+const newDecContent = ref('')
+
+const scopeId = computed(() => (scope.value === 'chapter' ? props.chapterId || '' : ''))
+const activeDecisions = computed(() => decisions.value.filter((d) => d.status === 'active'))
+const displayedGraphId = computed(
+  () => props.activeGraphId || selectedGraphId.value || recentGraphs.value[0]?.id || '',
+)
+
+async function scrollBottom() {
+  await nextTick()
+  if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight
+}
+
+async function loadMessages() {
+  if (!props.bookId) return
+  try {
+    const qs = new URLSearchParams({ scope: scope.value, scopeId: scopeId.value })
+    messages.value = await api<ChiefMessage[]>(`/books/${props.bookId}/chief/messages?${qs}`)
+    await scrollBottom()
+  } catch {
+    // ignore load errors
+  }
+}
+
+async function loadDecisions() {
+  if (!props.bookId) return
+  try {
+    decisions.value = await api<EditorialDecision[]>(`/books/${props.bookId}/decisions`)
+  } catch {
+    // ignore
+  }
+}
+
+async function loadRecentGraphs() {
+  if (!props.bookId) return
+  try {
+    const qs = props.chapterId ? `?chapter=${encodeURIComponent(props.chapterId)}` : ''
+    recentGraphs.value = await api<WorkflowGraph[]>(`/books/${props.bookId}/workflows${qs}`)
+    if (!props.activeGraphId && recentGraphs.value.length) {
+      if (!selectedGraphId.value || !recentGraphs.value.some((g) => g.id === selectedGraphId.value)) {
+        selectedGraphId.value = recentGraphs.value[0].id
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+watch(
+  () => props.activeGraphId,
+  (gid) => {
+    if (gid) {
+      selectedGraphId.value = gid
+      void loadRecentGraphs()
+    }
+  },
+)
+
+watch(
+  () => [props.bookId, props.chapterId, scope.value],
+  () => {
+    if (!props.chapterId && scope.value === 'chapter') scope.value = 'book'
+    selectedGraphId.value = ''
+    void loadMessages()
+    void loadDecisions()
+    void loadRecentGraphs()
+  },
+  { immediate: true },
+)
+
+function useQuickPrompt(text: string) {
+  input.value = text
+}
+
+function handleWorkflowDone(g: WorkflowGraph) {
+  void loadRecentGraphs()
+  emit('workflowDone', g)
+}
+
+async function sendMessage() {
+  const msg = input.value.trim()
+  if (!msg || sending.value || !props.bookId) return
+  errorMsg.value = ''
+  sending.value = true
+  input.value = ''
+  streamingText.value = ''
+  liveTools.value = []
+
+  // Optimistic local author bubble
+  const tempId = 'temp_' + Date.now()
+  messages.value.push({
+    id: tempId,
+    scope: scope.value,
+    scopeId: scopeId.value,
+    role: 'author',
+    content: msg,
+    workflowId: '',
+    actions: [],
+    created: Date.now(),
+  })
+  await scrollBottom()
+
+  try {
+    const resp = await fetch(`/api/books/${props.bookId}/chief/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        scope: scope.value,
+        scopeId: scopeId.value,
+        message: msg,
+        stream: true,
+      }),
+    })
+    if (!resp.ok || !resp.body) {
+      const errData = await resp.json().catch(() => ({}))
+      throw new Error(errData.error || '主编对话请求失败')
+    }
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const lines = buf.split('\n\n')
+      buf = lines.pop() ?? ''
+      for (const block of lines) {
+        const dataLine = block
+          .split('\n')
+          .find((l) => l.startsWith('data: '))
+        if (!dataLine) continue
+        const evt = JSON.parse(dataLine.slice(6))
+        if (evt.type === 'delta') {
+          streamingText.value += evt.delta
+          void scrollBottom()
+        } else if (evt.type === 'tool') {
+          liveTools.value.push(evt.tool)
+        } else if (evt.type === 'done') {
+          messages.value = messages.value.filter((m) => m.id !== tempId)
+          if (evt.authorMessage) messages.value.push(evt.authorMessage)
+          if (evt.chiefMessage) messages.value.push(evt.chiefMessage)
+          streamingText.value = ''
+          if (evt.workflowId) emit('graphDispatched', evt.workflowId)
+          if (Array.isArray(evt.actions) && evt.actions.length) {
+            void loadDecisions()
+            emit('bookChanged')
+          }
+          await scrollBottom()
+        } else if (evt.type === 'error') {
+          throw new Error(evt.error || '主编回复失败')
+        }
+      }
+    }
+  } catch (e: any) {
+    errorMsg.value = e?.message || '主编回复失败'
+  } finally {
+    sending.value = false
+    streamingText.value = ''
+    liveTools.value = []
+  }
+}
+
+async function addDecision() {
+  if (!newDecContent.value.trim()) return
+  try {
+    await api(`/books/${props.bookId}/decisions`, 'POST', {
+      scope: newDecScope.value,
+      scopeId: newDecScope.value === 'chapter' ? props.chapterId || '' : '',
+      category: newDecCategory.value,
+      content: newDecContent.value.trim(),
+    })
+    newDecContent.value = ''
+    await loadDecisions()
+  } catch (e: any) {
+    errorMsg.value = e?.message || '保存决议失败'
+  }
+}
+
+async function toggleDecisionStatus(d: EditorialDecision) {
+  await api(`/books/${props.bookId}/decisions/${d.id}`, 'PATCH', {
+    status: d.status === 'active' ? 'superseded' : 'active',
+  })
+  await loadDecisions()
+}
+
+async function deleteDecision(d: EditorialDecision) {
+  await api(`/books/${props.bookId}/decisions/${d.id}`, 'DELETE')
+  await loadDecisions()
+}
+
+function prefillPrompt(text: string, targetScope?: 'chapter' | 'book') {
+  if (targetScope === 'chapter' && props.chapterId) scope.value = 'chapter'
+  else if (targetScope === 'book') scope.value = 'book'
+  input.value = text
+  void nextTick(() => {
+    inputEl.value?.focus()
+  })
+}
+
+function refresh() {
+  void loadMessages()
+  void loadDecisions()
+  void loadRecentGraphs()
+}
+
+defineExpose({ prefillPrompt, refresh })
+</script>
+
+<template>
+  <section class="v2-chief-chat" aria-label="主编全书对话副驾">
+    <header class="v2-chief-head">
+      <div class="v2-scope-switch">
+        <button
+          v-if="chapterId"
+          type="button"
+          :class="{ active: scope === 'chapter' }"
+          @click="scope = 'chapter'"
+        >
+          本章对话
+        </button>
+        <button type="button" :class="{ active: scope === 'book' }" @click="scope = 'book'">
+          全书对话
+        </button>
+      </div>
+      <button type="button" class="v2-mini-btn" @click="showDecisions = !showDecisions">
+        <UiIcon name="bookmark" />决议账本 ({{ activeDecisions.length }})
+      </button>
+    </header>
+
+    <!-- Collapsible Editorial Decisions Drawer -->
+    <div v-if="showDecisions" class="v2-decisions-drawer">
+      <div class="v2-dec-head">
+        <strong>编辑部决议账本（跨轮自动生效）</strong>
+        <button type="button" class="v2-icon-btn" @click="showDecisions = false">
+          <UiIcon name="x" />
+        </button>
+      </div>
+      <form class="v2-dec-form" @submit.prevent="addDecision">
+        <select v-model="newDecScope" aria-label="决议作用域">
+          <option value="book">全书</option>
+          <option v-if="chapterId" value="chapter">本章</option>
+        </select>
+        <select v-model="newDecCategory" aria-label="决议类型">
+          <option value="tone">文风基调</option>
+          <option value="plot_lock">剧情锁定</option>
+          <option value="constraint">创作约束</option>
+          <option value="character_rule">人物规范</option>
+        </select>
+        <input
+          v-model="newDecContent"
+          type="text"
+          placeholder="输入长期规则，如：主角对话冷硬、少用反问句…"
+          aria-label="新增决议内容"
+        />
+        <button type="submit" class="primary v2-mini-btn">记录</button>
+      </form>
+      <div v-if="!decisions.length" class="v2-muted">
+        暂无决议。对话中定下的长期规范也会由主编自动记入此处。
+      </div>
+      <ul v-else class="v2-dec-list">
+        <li v-for="d in decisions" :key="d.id" :class="{ superseded: d.status === 'superseded' }">
+          <span class="v2-dec-tag">{{ decisionScopeNames[d.scope] }} · {{ decisionCategoryNames[d.category] }}</span>
+          <span class="v2-dec-text">{{ d.content }}</span>
+          <div class="v2-dec-ops">
+            <button type="button" class="v2-mini-btn" @click="toggleDecisionStatus(d)">
+              {{ d.status === 'active' ? '作废' : '恢复' }}
+            </button>
+            <button type="button" class="v2-icon-btn" title="删除" @click="deleteDecision(d)">
+              <UiIcon name="trash" />
+            </button>
+          </div>
+        </li>
+      </ul>
+    </div>
+
+    <!-- Active / Latest DAG Workflow Trace Card pinned at top -->
+    <div v-if="recentGraphs.length > 1" class="v2-wf-picker">
+      <span>编辑部协作树</span>
+      <select v-model="selectedGraphId" aria-label="切换本章协作记录">
+        <option v-for="g in recentGraphs.slice(0, 12)" :key="g.id" :value="g.id">
+          {{ workflowKindNames[g.kind] ?? g.kind }} · {{ g.status === 'done' ? '已完成' : g.status === 'running' ? '执行中' : g.status }}
+        </option>
+      </select>
+    </div>
+    <WorkflowTraceCard
+      v-if="displayedGraphId"
+      :book-id="bookId"
+      :graph-id="displayedGraphId"
+      :compact="!activeGraphId"
+      @done="handleWorkflowDone"
+    />
+
+    <div v-if="errorMsg" class="v2-banner v2-banner-err">{{ errorMsg }}</div>
+
+    <!-- Multi-turn Chat Feed -->
+    <div ref="listEl" class="v2-chat-feed">
+      <div v-if="!messages.length && !sending" class="v2-chat-welcome">
+        <p><strong>主编指挥台 · 全书大脑已就绪</strong></p>
+        <p class="v2-muted">
+          直接用自然语言指挥编辑部：查证前文伏笔、修改某章小纲/分镜、沉淀全书长期规则，或召回 AI 复审。
+        </p>
+        <div class="v2-chief-quick-chips">
+          <button
+            v-for="qp in quickPrompts"
+            :key="qp.label"
+            type="button"
+            class="v2-chief-quick-chip"
+            @click="useQuickPrompt(qp.text)"
+          >
+            {{ qp.label }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-for="m in messages"
+        :key="m.id"
+        class="v2-chat-msg"
+        :class="'role-' + m.role"
+      >
+        <div class="v2-chat-bubble">
+          <div class="v2-chat-text">{{ m.content }}</div>
+          <div v-if="m.actions && m.actions.length" class="v2-chat-actions">
+            <span v-for="(act, idx) in m.actions" :key="idx" class="v2-action-pill">
+              {{
+                act.type === 'decision'
+                  ? `✓ 已记入决议：${act.content}`
+                  : act.type === 'storyboard_updated'
+                    ? `✓ 已同步分镜（${act.chapterTitle}）`
+                    : act.type === 'outline_updated'
+                      ? `✓ 已更新小纲（${act.chapterTitle}）`
+                      : `✓ 已派发协作任务`
+              }}
+            </span>
+          </div>
+          <WorkflowTraceCard
+            v-if="m.workflowId && m.workflowId !== activeGraphId"
+            :book-id="bookId"
+            :graph-id="m.workflowId"
+            compact
+            @done="(g) => emit('workflowDone', g)"
+          />
+        </div>
+      </div>
+
+      <div v-if="sending" class="v2-chat-msg role-chief">
+        <div class="v2-chat-bubble">
+          <div v-if="liveTools.length" class="v2-live-tools">
+            <span v-for="(t, i) in liveTools" :key="i" class="v2-tool-pill">⚙ {{ t }}</span>
+          </div>
+          <div class="v2-chat-text">{{ streamingText || '主编正在思考与查证…' }}</div>
+        </div>
+      </div>
+    </div>
+
+    <form class="v2-chat-composer" @submit.prevent="sendMessage">
+      <textarea
+        ref="inputEl"
+        v-model="input"
+        rows="2"
+        :placeholder="
+          scope === 'chapter'
+            ? `向主编发指令（当前：${chapterTitle || '本章'}）… Ctrl+Enter 发送`
+            : '向主编发全书级指令（查伏笔、改纲、定长期规则）… Ctrl+Enter 发送'
+        "
+        aria-label="主编对话输入"
+        @keydown.ctrl.enter.prevent="sendMessage"
+        @keydown.meta.enter.prevent="sendMessage"
+      />
+      <button type="submit" class="primary" :disabled="sending || !input.trim()">
+        <UiIcon name="send" />发送
+      </button>
+    </form>
+  </section>
+</template>

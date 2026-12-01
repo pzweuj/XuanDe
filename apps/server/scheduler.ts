@@ -1,0 +1,757 @@
+import { EventEmitter } from 'node:events'
+import { DEFAULT_GATEWAY_CONCURRENCY } from './settings.js'
+import type { Book } from './storage.js'
+import { fail, id, uid } from './util.js'
+
+export type WorkflowNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
+export type WorkflowGraphStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+
+export interface WorkflowNodeRecord {
+  id: string
+  graphId: string
+  nodeKey: string
+  role: string
+  label: string
+  dependsOn: string[]
+  status: WorkflowNodeStatus
+  inputSummary: string
+  result: Record<string, unknown>
+  error: string
+  callIds: number[]
+  startedAt: number | null
+  finishedAt: number | null
+  liveActivity?: string
+}
+
+export interface WorkflowGraphRecord {
+  id: string
+  bookId: string
+  chapter: string
+  kind: string
+  status: WorkflowGraphStatus
+  input: Record<string, unknown>
+  summary: Record<string, unknown>
+  created: number
+  updated: number
+  nodes: WorkflowNodeRecord[]
+}
+
+export interface NodeContext {
+  graphId: string
+  nodeKey: string
+  signal: AbortSignal
+  results: ReadonlyMap<string, Record<string, unknown>>
+  setInputSummary: (text: string) => void
+  setActivity: (text: string) => void
+  recordCallId: (callId: number) => void
+  skipNode: (nodeKey: string, reason?: string) => void
+  withGatewaySlot: <T>(
+    gatewayId: string,
+    maxConcurrency: number | undefined,
+    fn: () => Promise<T>,
+  ) => Promise<T>
+}
+
+export interface WorkflowNodeSpec {
+  nodeKey: string
+  role: string
+  label: string
+  dependsOn?: string[]
+  inputSummary?: string
+  /** Optional condition evaluated right before execution; return false to skip node cleanly. */
+  shouldRun?: (ctx: { results: ReadonlyMap<string, Record<string, unknown>> }) => boolean | string
+  run: (ctx: NodeContext) => Promise<Record<string, unknown> | void>
+}
+
+export interface WorkflowGraphSpec {
+  kind: string
+  chapter?: string
+  input?: Record<string, unknown>
+  /** Acquire exclusive chapter write lock during graph execution (chapter:write:<bookId>:<cid>). */
+  chapterWriteLock?: string
+  nodes: WorkflowNodeSpec[]
+  onComplete?: (
+    results: ReadonlyMap<string, Record<string, unknown>>,
+    nodes: WorkflowNodeRecord[],
+  ) => Record<string, unknown> | void
+}
+
+interface SemaphoreBucket {
+  active: number
+  limit: number
+  waiters: Array<{
+    resolve: (release: () => void) => void
+    reject: (err: unknown) => void
+    signal?: AbortSignal
+    onAbort?: () => void
+  }>
+}
+
+/**
+ * Per-gateway concurrency semaphore so parallel review/draft/rewrite nodes
+ * never trigger upstream API rate limits (429).
+ */
+export class GatewaySemaphorePool {
+  private buckets = new Map<string, SemaphoreBucket>()
+
+  async acquire(
+    gatewayKey: string,
+    maxConcurrency = DEFAULT_GATEWAY_CONCURRENCY,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    signal?.throwIfAborted()
+    const key = gatewayKey || 'default'
+    const limit = Math.max(1, Math.min(32, Math.round(maxConcurrency || DEFAULT_GATEWAY_CONCURRENCY)))
+    let bucket = this.buckets.get(key)
+    if (!bucket) {
+      bucket = { active: 0, limit, waiters: [] }
+      this.buckets.set(key, bucket)
+    } else {
+      bucket.limit = limit
+    }
+
+    const makeRelease = (b: SemaphoreBucket) => {
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        b.active = Math.max(0, b.active - 1)
+        this.pump(key, b)
+      }
+    }
+
+    if (bucket.active < bucket.limit) {
+      bucket.active++
+      return makeRelease(bucket)
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: SemaphoreBucket['waiters'][number] = {
+        resolve,
+        reject,
+        signal,
+      }
+      if (signal) {
+        const onAbort = () => {
+          const idx = bucket!.waiters.indexOf(waiter)
+          if (idx >= 0) bucket!.waiters.splice(idx, 1)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        waiter.onAbort = onAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      bucket!.waiters.push(waiter)
+    })
+  }
+
+  private pump(key: string, bucket: SemaphoreBucket) {
+    while (bucket.active < bucket.limit && bucket.waiters.length > 0) {
+      const next = bucket.waiters.shift()!
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener('abort', next.onAbort)
+      }
+      if (next.signal?.aborted) continue
+      bucket.active++
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        bucket.active = Math.max(0, bucket.active - 1)
+        this.pump(key, bucket)
+      }
+      next.resolve(release)
+    }
+    if (bucket.active === 0 && bucket.waiters.length === 0) {
+      this.buckets.delete(key)
+    }
+  }
+
+  async run<T>(
+    gatewayKey: string,
+    maxConcurrency: number | undefined,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const release = await this.acquire(gatewayKey, maxConcurrency, signal)
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+
+  activeCount(gatewayKey: string) {
+    return this.buckets.get(gatewayKey || 'default')?.active ?? 0
+  }
+}
+
+/**
+ * Fine-grained resource lock (replaces global `this.tail` lock).
+ * Allows different chapters and independent operations to execute concurrently,
+ * while ensuring exclusive write access per resource key (e.g. `chapter:write:<bookId>:<cid>`).
+ */
+export class ResourceLockManager {
+  private queues = new Map<string, Promise<void>>()
+
+  async acquire(key: string, signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted()
+    const prev = this.queues.get(key) ?? Promise.resolve()
+    let releaseFn!: () => void
+    const current = new Promise<void>((resolve) => {
+      releaseFn = resolve
+    })
+    const chained = prev.then(() => current)
+    this.queues.set(key, chained)
+
+    const cleanup = () => {
+      releaseFn()
+      if (this.queues.get(key) === chained) {
+        this.queues.delete(key)
+      }
+    }
+
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          cleanup()
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        const onAbort = () => {
+          cleanup()
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        prev.then(() => {
+          signal.removeEventListener('abort', onAbort)
+          if (signal.aborted) {
+            cleanup()
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          } else {
+            resolve()
+          }
+        })
+      })
+    } else {
+      await prev
+    }
+
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      cleanup()
+    }
+  }
+
+  async withLock<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const release = await this.acquire(key, signal)
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+}
+
+interface ActiveGraphHandle {
+  bookId: string
+  controller: AbortController
+  promise: Promise<void>
+  liveActivities: Map<string, string>
+}
+
+export class WorkflowScheduler {
+  readonly events = new EventEmitter()
+  readonly gatewayPool = new GatewaySemaphorePool()
+  readonly locks = new ResourceLockManager()
+  private activeGraphs = new Map<string, ActiveGraphHandle>()
+  private activeBooks = new Map<string, number>()
+  private archivePromises = new Map<string, Promise<void>>()
+
+  constructor() {
+    this.events.setMaxListeners(100)
+  }
+
+  isBookBusy(bookId: string): boolean {
+    return (this.activeBooks.get(bookId) ?? 0) > 0
+  }
+
+  private archiveKey(bookId: string, cid: string) {
+    return `${bookId}:${cid}`
+  }
+
+  /** Register an in-flight background archive promise for a chapter. */
+  registerArchive(bookId: string, cid: string, promise: Promise<void>) {
+    const key = this.archiveKey(bookId, cid)
+    const wrapped = promise.catch(() => undefined).finally(() => {
+      if (this.archivePromises.get(key) === wrapped) {
+        this.archivePromises.delete(key)
+      }
+    })
+    this.archivePromises.set(key, wrapped)
+    return wrapped
+  }
+
+  /** Check whether a chapter currently has an in-flight background archive. */
+  isArchiveRunning(bookId: string, cid: string): boolean {
+    return this.archivePromises.has(this.archiveKey(bookId, cid))
+  }
+
+  /**
+   * Wait smoothly for any in-flight archives of earlier chapters (< target position) to finish.
+   * Does not block editing storyboards or unrelated chapters; only awaited by draft generation or formal archive.
+   */
+  async waitForEarlierArchives(
+    book: Book,
+    cid: string,
+    signal?: AbortSignal,
+    onWait?: (waitingChapters: string[]) => void,
+  ): Promise<string[]> {
+    signal?.throwIfAborted()
+    const earlier = book.earlier(cid)
+    const waiting: Array<{ title: string; promise: Promise<void> }> = []
+    for (const ch of earlier) {
+      const p = this.archivePromises.get(this.archiveKey(book.bookId, ch.id))
+      if (p) waiting.push({ title: ch.title, promise: p })
+    }
+    if (!waiting.length) return []
+    const titles = waiting.map((w) => w.title)
+    onWait?.(titles)
+    if (signal) {
+      await Promise.race([
+        Promise.all(waiting.map((w) => w.promise)),
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          signal.addEventListener(
+            'abort',
+            () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          )
+        }),
+      ])
+    } else {
+      await Promise.all(waiting.map((w) => w.promise))
+    }
+    return titles
+  }
+
+  /** Validate acyclic DAG dependencies before scheduling. */
+  private validateDag(nodes: WorkflowNodeSpec[]) {
+    const keys = new Set<string>()
+    for (const n of nodes) {
+      if (keys.has(n.nodeKey)) fail(400, `DAG 节点标识重复：${n.nodeKey}`)
+      keys.add(n.nodeKey)
+    }
+    for (const n of nodes) {
+      for (const dep of n.dependsOn ?? []) {
+        if (!keys.has(dep)) fail(400, `DAG 节点 ${n.nodeKey} 依赖不存在的前置节点 ${dep}`)
+      }
+    }
+    // Kahn's cycle check
+    const inDegree = new Map<string, number>()
+    const adj = new Map<string, string[]>()
+    for (const n of nodes) {
+      inDegree.set(n.nodeKey, (n.dependsOn ?? []).length)
+      for (const dep of n.dependsOn ?? []) {
+        const list = adj.get(dep) ?? []
+        list.push(n.nodeKey)
+        adj.set(dep, list)
+      }
+    }
+    const queue = [...inDegree.entries()].filter(([, d]) => d === 0).map(([k]) => k)
+    let visited = 0
+    while (queue.length) {
+      const cur = queue.shift()!
+      visited++
+      for (const nxt of adj.get(cur) ?? []) {
+        const nextDeg = (inDegree.get(nxt) ?? 1) - 1
+        inDegree.set(nxt, nextDeg)
+        if (nextDeg === 0) queue.push(nxt)
+      }
+    }
+    if (visited !== nodes.length) fail(400, 'DAG 存在循环依赖')
+  }
+
+  startGraph(book: Book, spec: WorkflowGraphSpec): { graphId: string; done: Promise<void> } {
+    this.validateDag(spec.nodes)
+    const graphId = id()
+    const now = Date.now()
+    book.db
+      .prepare(
+        `INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated)
+         VALUES(?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        graphId,
+        book.bookId,
+        spec.chapter ?? '',
+        spec.kind,
+        'queued',
+        JSON.stringify(spec.input ?? {}),
+        '{}',
+        now,
+        now,
+      )
+    for (const node of spec.nodes) {
+      book.db
+        .prepare(
+          `INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json)
+           VALUES(?,?,?,?,?,?,'pending',?,'{}','','[]')`,
+        )
+        .run(
+          id(),
+          graphId,
+          node.nodeKey,
+          node.role,
+          node.label,
+          JSON.stringify(node.dependsOn ?? []),
+          node.inputSummary ?? '',
+        )
+    }
+
+    const done = this.executeGraph(book, graphId, spec, new Map())
+    return { graphId, done }
+  }
+
+  /**
+   * Retry a failed or cancelled graph, preserving already-'done' node results
+   * and re-running failed/pending/downstream nodes.
+   */
+  retryGraph(
+    book: Book,
+    graphId: string,
+    spec: WorkflowGraphSpec,
+    fromNodeKey?: string,
+  ): { graphId: string; done: Promise<void> } {
+    uid.parse(graphId)
+    if (this.activeGraphs.has(graphId)) fail(409, '工作流仍在运行中')
+    const existing = this.getGraph(book, graphId)
+    this.validateDag(spec.nodes)
+
+    // Determine which nodes need to re-run
+    const resetSet = new Set<string>()
+    for (const n of existing.nodes) {
+      if (
+        n.status === 'failed' ||
+        n.status === 'pending' ||
+        n.status === 'running' ||
+        (fromNodeKey && n.nodeKey === fromNodeKey)
+      ) {
+        resetSet.add(n.nodeKey)
+      }
+    }
+    // Propagate reset to downstream dependents
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const n of spec.nodes) {
+        if (resetSet.has(n.nodeKey)) continue
+        if ((n.dependsOn ?? []).some((d) => resetSet.has(d))) {
+          resetSet.add(n.nodeKey)
+          changed = true
+        }
+      }
+    }
+
+    const preservedResults = new Map<string, Record<string, unknown>>()
+    for (const n of existing.nodes) {
+      if (!resetSet.has(n.nodeKey) && n.status === 'done') {
+        preservedResults.set(n.nodeKey, n.result)
+      } else if (resetSet.has(n.nodeKey)) {
+        book.db
+          .prepare(
+            "UPDATE workflow_nodes SET status='pending',result_json='{}',error='',started_at=NULL,finished_at=NULL WHERE graph_id=? AND node_key=?",
+          )
+          .run(graphId, n.nodeKey)
+      }
+    }
+    book.db
+      .prepare("UPDATE workflow_graphs SET status='queued',updated=? WHERE id=?")
+      .run(Date.now(), graphId)
+
+    const done = this.executeGraph(book, graphId, spec, preservedResults)
+    return { graphId, done }
+  }
+
+  private executeGraph(
+    book: Book,
+    graphId: string,
+    spec: WorkflowGraphSpec,
+    preservedResults: Map<string, Record<string, unknown>>,
+  ): Promise<void> {
+    const controller = new AbortController()
+    const liveActivities = new Map<string, string>()
+    this.activeBooks.set(book.bookId, (this.activeBooks.get(book.bookId) ?? 0) + 1)
+
+    const emitUpdate = () => {
+      this.events.emit('graph:' + graphId, graphId)
+    }
+
+    const runBody = async () => {
+      const executeInner = async () => {
+        controller.signal.throwIfAborted()
+        book.db
+          .prepare("UPDATE workflow_graphs SET status='running',updated=? WHERE id=?")
+          .run(Date.now(), graphId)
+        emitUpdate()
+
+        const results = new Map<string, Record<string, unknown>>(preservedResults)
+        const statuses = new Map<string, WorkflowNodeStatus>()
+        const existingNodes = this.getGraph(book, graphId).nodes
+        for (const n of existingNodes) {
+          statuses.set(n.nodeKey, n.status)
+        }
+        const specByKey = new Map(spec.nodes.map((n) => [n.nodeKey, n]))
+
+        const markSkipped = (key: string, reason = '已跳过') => {
+          const cur = statuses.get(key)
+          if (cur === 'done' || cur === 'running' || cur === 'failed') return
+          statuses.set(key, 'skipped')
+          const now = Date.now()
+          book.db
+            .prepare(
+              "UPDATE workflow_nodes SET status='skipped',result_json=?,started_at=COALESCE(started_at,?),finished_at=? WHERE graph_id=? AND node_key=?",
+            )
+            .run(JSON.stringify({ skipped: true, reason }), now, now, graphId, key)
+          emitUpdate()
+        }
+
+        const inFlight = new Map<string, Promise<void>>()
+        let firstError: Error | null = null
+
+        const scheduleReady = (): boolean => {
+          let startedAny = false
+          for (const nodeSpec of spec.nodes) {
+            const st = statuses.get(nodeSpec.nodeKey)
+            if (st !== 'pending') continue
+            const deps = nodeSpec.dependsOn ?? []
+            const allDepsSettled = deps.every((d) => {
+              const ds = statuses.get(d)
+              return ds === 'done' || ds === 'skipped'
+            })
+            if (!allDepsSettled) continue
+
+            if (nodeSpec.shouldRun) {
+              const check = nodeSpec.shouldRun({ results })
+              if (check === false || typeof check === 'string') {
+                markSkipped(nodeSpec.nodeKey, typeof check === 'string' ? check : '无需执行')
+                startedAny = true
+                continue
+              }
+            }
+
+            if (firstError || controller.signal.aborted) continue
+
+            statuses.set(nodeSpec.nodeKey, 'running')
+            const startedAt = Date.now()
+            book.db
+              .prepare(
+                "UPDATE workflow_nodes SET status='running',started_at=?,error='' WHERE graph_id=? AND node_key=?",
+              )
+              .run(startedAt, graphId, nodeSpec.nodeKey)
+            emitUpdate()
+
+            const callIds: number[] = []
+            const ctx: NodeContext = {
+              graphId,
+              nodeKey: nodeSpec.nodeKey,
+              signal: controller.signal,
+              results,
+              setInputSummary: (text: string) => {
+                book.db
+                  .prepare('UPDATE workflow_nodes SET input_summary=? WHERE graph_id=? AND node_key=?')
+                  .run(text, graphId, nodeSpec.nodeKey)
+                emitUpdate()
+              },
+              setActivity: (text: string) => {
+                liveActivities.set(nodeSpec.nodeKey, text)
+                emitUpdate()
+              },
+              recordCallId: (callId: number) => {
+                callIds.push(callId)
+                book.db
+                  .prepare('UPDATE workflow_nodes SET call_ids_json=? WHERE graph_id=? AND node_key=?')
+                  .run(JSON.stringify(callIds), graphId, nodeSpec.nodeKey)
+              },
+              skipNode: (targetKey: string, reason?: string) => {
+                if (specByKey.has(targetKey)) markSkipped(targetKey, reason)
+              },
+              withGatewaySlot: (gatewayId, maxConcurrency, fn) =>
+                this.gatewayPool.run(gatewayId, maxConcurrency, fn, controller.signal),
+            }
+
+            const p = (async () => {
+              try {
+                const res = (await nodeSpec.run(ctx)) ?? {}
+                controller.signal.throwIfAborted()
+                results.set(nodeSpec.nodeKey, res)
+                statuses.set(nodeSpec.nodeKey, 'done')
+                liveActivities.delete(nodeSpec.nodeKey)
+                book.db
+                  .prepare(
+                    "UPDATE workflow_nodes SET status='done',result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
+                  )
+                  .run(JSON.stringify(res), Date.now(), graphId, nodeSpec.nodeKey)
+                emitUpdate()
+              } catch (err) {
+                const errObj = err instanceof Error ? err : new Error(String(err))
+                if (!firstError) firstError = errObj
+                statuses.set(nodeSpec.nodeKey, 'failed')
+                liveActivities.delete(nodeSpec.nodeKey)
+                book.db
+                  .prepare(
+                    "UPDATE workflow_nodes SET status='failed',error=?,finished_at=? WHERE graph_id=? AND node_key=?",
+                  )
+                  .run(errObj.message, Date.now(), graphId, nodeSpec.nodeKey)
+                emitUpdate()
+              } finally {
+                inFlight.delete(nodeSpec.nodeKey)
+              }
+            })()
+
+            inFlight.set(nodeSpec.nodeKey, p)
+            startedAny = true
+          }
+          return startedAny
+        }
+
+        while (true) {
+          scheduleReady()
+          if (inFlight.size === 0) {
+            // Re-check in case a synchronous skip unlocked more skips/nodes
+            if (!scheduleReady() && inFlight.size === 0) break
+          }
+          if (inFlight.size > 0) {
+            await Promise.race(inFlight.values())
+          }
+        }
+
+        if (controller.signal.aborted) {
+          book.db
+            .prepare("UPDATE workflow_graphs SET status='cancelled',updated=? WHERE id=?")
+            .run(Date.now(), graphId)
+          emitUpdate()
+          return
+        }
+
+        if (firstError) {
+          book.db
+            .prepare("UPDATE workflow_graphs SET status='failed',summary_json=?,updated=? WHERE id=?")
+            .run(JSON.stringify({ error: (firstError as Error).message }), Date.now(), graphId)
+          emitUpdate()
+          return
+        }
+
+        const finalNodes = this.getGraph(book, graphId).nodes
+        const summary = spec.onComplete?.(results, finalNodes) ?? {}
+        book.db
+          .prepare("UPDATE workflow_graphs SET status='done',summary_json=?,updated=? WHERE id=?")
+          .run(JSON.stringify(summary), Date.now(), graphId)
+        emitUpdate()
+      }
+
+      try {
+        if (spec.chapterWriteLock) {
+          const lockKey = `chapter:write:${book.bookId}:${spec.chapterWriteLock}`
+          await this.locks.withLock(lockKey, executeInner, controller.signal)
+        } else {
+          await executeInner()
+        }
+      } catch (err) {
+        const status: WorkflowGraphStatus = controller.signal.aborted ? 'cancelled' : 'failed'
+        const msg = err instanceof Error ? err.message : String(err)
+        book.db
+          .prepare('UPDATE workflow_graphs SET status=?,summary_json=?,updated=? WHERE id=?')
+          .run(status, JSON.stringify({ error: msg }), Date.now(), graphId)
+        emitUpdate()
+      } finally {
+        this.activeGraphs.delete(graphId)
+        const count = (this.activeBooks.get(book.bookId) ?? 1) - 1
+        if (count <= 0) this.activeBooks.delete(book.bookId)
+        else this.activeBooks.set(book.bookId, count)
+        emitUpdate()
+      }
+    }
+
+    const promise = runBody()
+    this.activeGraphs.set(graphId, {
+      bookId: book.bookId,
+      controller,
+      promise,
+      liveActivities,
+    })
+    return promise
+  }
+
+  cancelGraph(graphId: string): boolean {
+    const handle = this.activeGraphs.get(graphId)
+    if (!handle) return false
+    handle.controller.abort(new Error('作者已取消工作流'))
+    return true
+  }
+
+  getGraph(book: Book, graphId: string): WorkflowGraphRecord {
+    const g = book.db.prepare('SELECT * FROM workflow_graphs WHERE id=?').get(uid.parse(graphId))
+    if (!g) fail(404, '工作流不存在')
+    const handle = this.activeGraphs.get(graphId)
+    const nodes = book.db
+      .prepare('SELECT * FROM workflow_nodes WHERE graph_id=? ORDER BY rowid ASC')
+      .all(graphId)
+      .map((r) => ({
+        id: String(r.id),
+        graphId: String(r.graph_id),
+        nodeKey: String(r.node_key),
+        role: String(r.role),
+        label: String(r.label),
+        dependsOn: JSON.parse(String(r.depends_on_json || '[]')) as string[],
+        status: String(r.status) as WorkflowNodeStatus,
+        inputSummary: String(r.input_summary || ''),
+        result: JSON.parse(String(r.result_json || '{}')) as Record<string, unknown>,
+        error: String(r.error || ''),
+        callIds: JSON.parse(String(r.call_ids_json || '[]')) as number[],
+        startedAt: r.started_at === null ? null : Number(r.started_at),
+        finishedAt: r.finished_at === null ? null : Number(r.finished_at),
+        liveActivity: handle?.liveActivities.get(String(r.node_key)),
+      }))
+    return {
+      id: String(g.id),
+      bookId: String(g.book_id),
+      chapter: String(g.chapter),
+      kind: String(g.kind),
+      status: String(g.status) as WorkflowGraphStatus,
+      input: JSON.parse(String(g.input_json || '{}')),
+      summary: JSON.parse(String(g.summary_json || '{}')),
+      created: Number(g.created),
+      updated: Number(g.updated),
+      nodes,
+    }
+  }
+
+  listGraphs(book: Book, chapter?: string, limit = 30): WorkflowGraphRecord[] {
+    const rows = chapter
+      ? book.db
+          .prepare('SELECT id FROM workflow_graphs WHERE chapter=? ORDER BY created DESC, rowid DESC LIMIT ?')
+          .all(uid.parse(chapter), limit)
+      : book.db
+          .prepare('SELECT id FROM workflow_graphs ORDER BY created DESC, rowid DESC LIMIT ?')
+          .all(limit)
+    return rows.map((r) => this.getGraph(book, String(r.id)))
+  }
+
+  async waitGraph(graphId: string): Promise<void> {
+    const h = this.activeGraphs.get(graphId)
+    if (h) await h.promise
+  }
+
+  async close() {
+    for (const handle of this.activeGraphs.values()) {
+      handle.controller.abort(new Error('服务关闭'))
+    }
+    await Promise.allSettled([...this.activeGraphs.values()].map((h) => h.promise))
+    await Promise.allSettled([...this.archivePromises.values()])
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "XuanDe · 玄德小说工作台",
+  "short_name": "玄德",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay"],
+  "theme_color": "#ede9e0",
+  "background_color": "#ede9e0",
+  "icons": [
+    { "src": "/xuande-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/xuande-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

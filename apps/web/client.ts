@@ -1,0 +1,612 @@
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, msg: string) {
+    super(msg)
+    this.status = status
+  }
+}
+export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const r = await fetch('/api' + path, {
+    method,
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const data = await r.json()
+  if (!r.ok) {
+    if (r.status === 401 && path !== '/login') window.dispatchEvent(new Event('signed-out'))
+    throw new ApiError(r.status, data.error || '操作失败')
+  }
+  return data
+}
+export function countWords(text: string) {
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code <= 32) {
+      if (code === 32 || (code >= 9 && code <= 13)) continue
+      count++
+      continue
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) i++
+      }
+      count++
+      continue
+    }
+    if (
+      code === 0xa0 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000 ||
+      code === 0xfeff
+    ) {
+      continue
+    }
+    count++
+  }
+  return count
+}
+export function formatDay(day: number | null | undefined) {
+  if (day === null || day === undefined) return '时间未定'
+  if (day > 10000) {
+    const d = new Date(day * 86400000)
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+  }
+  return day === 0 ? '开篇日 (第 0 天)' : `第 ${day} 天`
+}
+export interface Scene {
+  id: string
+  pov: string
+  time: string
+  goal: string
+  characters: string[]
+  topics: string[]
+  visible: string[]
+  callbacks?: string[]
+  targetWords?: number | null
+  tone?: string
+  beatIds?: string[]
+  dependsOn?: string[]
+}
+export interface StoryboardBeat {
+  id: string
+  title: string
+  detail: string
+  priority: 'must_hit' | 'optional'
+  povHint?: string
+  secretNote?: string
+}
+export interface ChapterStoryboard {
+  chapterIntent: string
+  storyboards: StoryboardBeat[]
+  updatedAt: number
+}
+export interface AssetMeta {
+  manualFields?: string[]
+  autoCreatedChapter?: string
+  lastAutoUpdatedChapter?: string
+  lastAutoUpdatedAt?: number
+}
+export interface Chapter {
+  id: string
+  title: string
+  position: number
+  volume: string
+  revision: string
+  archive: string
+  endDay?: number | null
+  targetWords?: number | null
+  wordCount?: number
+  hasOutline?: boolean
+  hasStoryboard?: boolean
+  openAnnotationCount?: number
+  sceneCount?: number
+  factCount?: number
+  pendingFactCount?: number
+}
+export interface VolumeMeta {
+  name: string
+  summary: string
+  position: number
+}
+export interface BookMeta {
+  synopsis: string
+  genre: string
+  targetWords: number
+  chapterTargetWords?: number
+  chapterWordTolerance?: number
+}
+export interface WordBudget {
+  target: number
+  tolerancePct: number
+  min: number
+  max: number
+  source: 'chapter' | 'book'
+}
+export function computeWordBudget(
+  meta?: BookMeta | null,
+  chapterTarget?: number | null,
+): WordBudget | null {
+  const target =
+    chapterTarget && chapterTarget > 0
+      ? Math.round(chapterTarget)
+      : meta?.chapterTargetWords && meta.chapterTargetWords > 0
+        ? Math.round(meta.chapterTargetWords)
+        : 0
+  if (!target) return null
+  const rawTol = Number(meta?.chapterWordTolerance)
+  const tolerancePct =
+    Number.isFinite(rawTol) && rawTol >= 5 && rawTol <= 50 ? Math.round(rawTol) : 20
+  return {
+    target,
+    tolerancePct,
+    min: Math.max(100, Math.round((target * (100 - tolerancePct)) / 100)),
+    max: Math.round((target * (100 + tolerancePct)) / 100),
+    source: chapterTarget && chapterTarget > 0 ? 'chapter' : 'book',
+  }
+}
+export interface BookStats {
+  totalWords: number
+  chapterCount: number
+  finalizedCount: number
+  readyCount: number
+  staleCount: number
+  characterCount: number
+  loreCount: number
+  acceptedFacts: number
+  pendingFacts: number
+  activeThreads: number
+  pendingProposals?: number
+}
+export interface AssetProposal {
+  id: string
+  kind: 'character' | 'lore'
+  mode: 'create' | 'update'
+  targetId: string
+  chapter: string
+  chapterTitle?: string
+  reason: string
+  evidence: string
+  status: 'pending' | 'accepted' | 'dismissed'
+  data: Record<string, any>
+  created: number
+}
+export interface ToolTraceItem {
+  toolName: string
+  args: any
+  summary: string
+  isError: boolean
+  durationMs?: number
+}
+export interface BookSummary {
+  id: string
+  title: string
+  synopsis?: string
+  genre?: string
+  targetWords?: number
+  chapterTargetWords?: number
+  chapterWordTolerance?: number
+  chapterCount?: number
+  finalizedCount?: number
+  totalWords?: number
+  characterCount?: number
+  loreCount?: number
+  pendingFacts?: number
+}
+export interface Draft {
+  base: string
+  version: string
+  text: string
+}
+export interface Detail extends Chapter {
+  outline: string
+  storyboard?: ChapterStoryboard
+  scenes: Scene[]
+  draft: Draft
+  text: string
+  history: { id: string; created: number; origin: string }[]
+}
+export interface Notes {
+  world: string
+  outline: string
+  characters: string
+  notes: string
+  style: string
+}
+export type CharacterRole = 'protagonist' | 'major' | 'supporting' | 'antagonist' | 'other'
+export type CharacterStatus = 'active' | 'inactive' | 'deceased' | 'unknown'
+export interface CharacterCard {
+  id: string
+  version: string
+  name: string
+  aliases: string[]
+  role: CharacterRole
+  faction: string
+  status: CharacterStatus
+  tags: string[]
+  identity: string
+  appearance: string
+  personality: string
+  motivation: string
+  relationships: string
+  background: string
+  _meta?: AssetMeta
+}
+export type LoreCategory = 'location' | 'faction' | 'item' | 'rule' | 'term' | 'plot' | 'other'
+export interface LoreEntry {
+  id: string
+  version: string
+  title: string
+  category: LoreCategory
+  aliases: string[]
+  tags: string[]
+  summary: string
+  content: string
+  relatedCharacters: string[]
+  visibility: 'public' | 'secret'
+  _meta?: AssetMeta
+}
+export type FactKind =
+  | 'temporary'
+  | 'condition'
+  | 'possession'
+  | 'knowledge'
+  | 'disclosure'
+  | 'event'
+  | 'open_action'
+export interface CanonFact {
+  id: string
+  chapter: string
+  chapterTitle?: string
+  revision: string
+  scene: string
+  kind: FactKind
+  subject: string
+  key: string
+  value: string
+  evidence: string
+  topics: string[]
+  certainty: 'explicit' | 'uncertain' | 'inferred'
+  audience: 'visible' | 'private'
+  action: 'set' | 'end'
+  windowDays: number | null
+  day: number | null
+  status: 'accepted' | 'pending' | 'rejected'
+  manual?: boolean
+}
+export interface TimelineChapter {
+  chapterId: string
+  title: string
+  volume: string
+  position: number
+  archive: string
+  revision: string
+  endDay: number | null
+  wordCount: number
+  spans: { id: string; pov: string; time: string; day: number | null; start: number; end: number }[]
+  plannedCount: number
+  facts: CanonFact[]
+}
+export interface SearchHit {
+  type: 'chapter' | 'outline' | 'character' | 'lore' | 'fact' | 'note'
+  id: string
+  title: string
+  subtitle: string
+  snippet: string
+  matchText: string
+  chapterId?: string
+  section?: string
+}
+export interface Book {
+  id: string
+  title: string
+  meta: BookMeta
+  chapters: Chapter[]
+  volumes: VolumeMeta[]
+  notes: Notes
+  characters: CharacterCard[]
+  lore: LoreEntry[]
+  stats: BookStats
+}
+export type GatewayProtocol = 'chat' | 'responses'
+export const protocolNames = { chat: 'Chat Completions', responses: 'Responses' }
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high'
+export const thinkingLevelNames: Record<ThinkingLevel, string> = {
+  high: '高（深度推理，默认）',
+  medium: '中（均衡思考）',
+  low: '低（轻度思考）',
+  minimal: '极低（快速响应）',
+  off: '关闭（不传推理参数）',
+}
+export interface GatewayEntry {
+  id: string
+  name: string
+  url: string
+  protocol: GatewayProtocol
+  maxConcurrency?: number
+}
+export interface ModelEntry {
+  id: string
+  gateway: string
+  name: string
+  model: string
+  protocol: GatewayProtocol | null
+  prompt: string
+  timeoutSec?: number
+  maxTokens?: number | null
+}
+export interface PiActivityLogItem {
+  at: number
+  kind: 'start' | 'thinking' | 'tool' | 'streaming' | 'repair' | 'retry' | 'done' | 'error'
+  text: string
+}
+export interface PiActivityState {
+  startedAt: number
+  finishedAt?: number
+  phase:
+    | 'queued'
+    | 'connecting'
+    | 'thinking'
+    | 'tool'
+    | 'streaming'
+    | 'repairing'
+    | 'done'
+    | 'failed'
+    | 'cancelled'
+  role: string
+  model: string
+  protocol: string
+  timeoutSec: number
+  thinkingLevel?: ThinkingLevel
+  thinkingChars: number
+  outputChars: number
+  thinkingPreview: string
+  events: PiActivityLogItem[]
+}
+export const roleNames = {
+  chief: '主编',
+  planner: '策划',
+  writer: '执笔',
+  continuity: '连续性审稿',
+  editor: '文学审稿',
+  archivist: '归档',
+  organizer: '收件箱整理',
+}
+export interface RunSummary {
+  id: string
+  kind: string
+  status: string
+  stage: string
+  error: string
+  created: number
+  instruction?: string
+  issueCount?: number
+  delegatedKind?: string
+  continuityCount?: number
+  editorCount?: number
+  lengthMode?: string
+  beforeWords?: number
+  afterWords?: number
+}
+export interface ReviewIssue {
+  source: 'continuity' | 'editor'
+  quote: string
+  severity?: 'critical' | 'major' | 'minor'
+  type?: string
+  issue: string
+  evidence?: string
+  suggestion: string
+  edit?: string
+}
+export const kindNames: Record<string, string> = {
+  coordinate: '主编协作',
+  discuss: '策划讨论',
+  plan: '分场计划',
+  write: '章节候选稿',
+  rewrite: '选区改写',
+  revise: '整章修订',
+  adjust_length: '字数扩精',
+  review: '双重审稿',
+  archive: '定稿归档',
+  curate: '提炼资产草案',
+}
+export const toolNames: Record<string, string> = {
+  search_book: '检索全书',
+  get_character: '查阅人物档案',
+  get_lore: '查阅词条百科',
+  get_chapter_excerpt: '查阅章节原文',
+  query_facts: '核查历史正史',
+  propose_character: '提交人物提案',
+  propose_lore: '提交词条提案',
+  read_inbox_file: '读取沙箱文件',
+  run_python: '沙箱执行 Python 脚本',
+  upsert_decision: '写入编辑部决议',
+  get_storyboards: '查阅章节分镜',
+  sync_storyboard: '同步章节分镜',
+  update_chapter_outline: '更新章节小纲',
+  dispatch_review: '派发 AI 复审',
+  dispatch_blueprint: '派发批量小纲重排',
+  dispatch_draft: '派发初稿生成工作流',
+}
+export type AnnotationSource = 'author' | 'continuity' | 'editor' | 'storyboard'
+export type AnnotationStatus = 'open' | 'accepted' | 'dismissed' | 'resolved'
+export interface AnnotationItem {
+  id: string
+  chapter: string
+  draftHash: string
+  source: AnnotationSource
+  quote: string
+  startOffset: number
+  endOffset: number
+  severity: 'critical' | 'major' | 'minor'
+  type: string
+  issue: string
+  evidence: string
+  suggestion: string
+  authorNote: string
+  status: AnnotationStatus
+  runId: string
+  created: number
+  updated: number
+  stale?: boolean
+}
+export interface EditorialDecision {
+  id: string
+  scope: 'book' | 'volume' | 'chapter'
+  scopeId: string
+  category: 'tone' | 'plot_lock' | 'constraint' | 'character_rule'
+  content: string
+  status: 'active' | 'superseded'
+  sourceRun: string
+  created: number
+  updated: number
+}
+export interface ChiefMessage {
+  id: string
+  scope: 'book' | 'chapter'
+  scopeId: string
+  role: 'author' | 'chief'
+  content: string
+  workflowId: string
+  actions: Record<string, any>[]
+  created: number
+}
+export type WorkflowNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
+export type WorkflowGraphStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+export interface WorkflowNode {
+  id: string
+  graphId: string
+  nodeKey: string
+  role: string
+  label: string
+  dependsOn: string[]
+  status: WorkflowNodeStatus
+  inputSummary: string
+  result: Record<string, any>
+  error: string
+  callIds: number[]
+  startedAt: number | null
+  finishedAt: number | null
+  liveActivity?: string
+}
+export interface WorkflowGraph {
+  id: string
+  bookId: string
+  chapter: string
+  kind: string
+  status: WorkflowGraphStatus
+  input: Record<string, any>
+  summary: Record<string, any>
+  created: number
+  updated: number
+  nodes: WorkflowNode[]
+}
+export interface AssetAuditLog {
+  id: string
+  chapter: string
+  chapterTitle?: string
+  revision: string
+  assetKind: 'character' | 'lore' | 'fact'
+  assetId: string
+  action: 'create' | 'update'
+  before: Record<string, any> | null
+  after: Record<string, any> | null
+  reverted: boolean
+  created: number
+}
+export interface RevisionPlanResult {
+  recommendedMode: 'local' | 'chapter'
+  reason: string
+  totalAnnotations: number
+  localBlockCount: number
+  unanchoredCount: number
+  crossSceneImpact: boolean
+  blocks: Array<{
+    blockId: string
+    startOffset: number
+    endOffset: number
+    preview: string
+    annotationCount: number
+    hasAuthorPriority: boolean
+    annotationIds: string[]
+  }>
+}
+export const decisionCategoryNames: Record<EditorialDecision['category'], string> = {
+  tone: '文风基调',
+  plot_lock: '剧情锁定',
+  constraint: '创作约束',
+  character_rule: '人物规范',
+}
+export const decisionScopeNames: Record<EditorialDecision['scope'], string> = {
+  book: '全书',
+  volume: '本卷',
+  chapter: '本章',
+}
+export const workflowKindNames: Record<string, string> = {
+  blueprint: '立项蓝图生成',
+  blueprint_outlines: '批量小纲生成',
+  draft_generate: '初稿方式B闭环',
+  annotations_review: 'AI 复审挂载批注',
+  revise_local: '局部并行修订',
+  revise_chapter: '整章统筹修订',
+  complete_archive: '完章静默归档入库',
+}
+export const factKindNames: Record<FactKind, string> = {
+  temporary: '短期状态',
+  condition: '持续状态',
+  possession: '物品归属',
+  knowledge: '人物认知',
+  disclosure: '读者披露',
+  event: '关键事件',
+  open_action: '未完动作',
+}
+export const characterRoleNames: Record<CharacterRole, string> = {
+  protagonist: '主角',
+  major: '核心配角',
+  supporting: '配角',
+  antagonist: '对立/反派',
+  other: '其他',
+}
+export const characterStatusNames: Record<CharacterStatus, string> = {
+  active: '在场/活跃',
+  inactive: '暂离/退场',
+  deceased: '已故',
+  unknown: '下落不明',
+}
+export const loreCategoryNames: Record<LoreCategory, string> = {
+  location: '地点地理',
+  faction: '势力组织',
+  item: '重要道具',
+  rule: '世界规则',
+  term: '专有名词',
+  plot: '伏笔与暗线',
+  other: '其他词条',
+}
+export const states: Record<string, string> = {
+  empty: '草稿',
+  pending: '待归档',
+  stale: '待重建',
+  ready: '已归档',
+  done: '已完成',
+  running: '进行中',
+  queued: '排队中',
+  failed: '失败',
+  interrupted: '已中断',
+  cancelled: '已取消',
+}
+
+// getRandomValues also works on an HTTP-only LAN origin.
+export function clientId() {
+  if (crypto.randomUUID) return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const s = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-')
+}

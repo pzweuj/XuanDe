@@ -1,0 +1,255 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, reactive, watch } from 'vue'
+import { api, roleNames, thinkingLevelNames, type GatewayEntry, type ModelEntry, type ThinkingLevel } from './client'
+import GatewayCard from './GatewayCard.vue'
+import ModelCard from './ModelCard.vue'
+import UiIcon from './UiIcon.vue'
+const emit = defineEmits<{
+  notice: [message: string]
+  changed: [hasModels: boolean]
+  switchTab: [tab: 'agents' | 'models']
+}>()
+const data = ref<{
+  gateways: GatewayEntry[]
+  models: ModelEntry[]
+  bindings: Partial<Record<keyof typeof roleNames, string>>
+  agents?: Record<keyof typeof roleNames, { prompt: string; defaultPrompt: string; thinkingLevel: ThinkingLevel }>
+}>({ gateways: [], models: [], bindings: {} })
+const props = defineProps<{ tab: 'agents' | 'models'; initialRole?: keyof typeof roleNames }>()
+const roleInfo = {
+  chief: { icon: 'agents', description: '理解本章意图，协调策划、执笔与审稿。' },
+  planner: { icon: 'plan', description: '拆分场景，安排视角、时间与本场可以揭示的信息。' },
+  writer: { icon: 'write', description: '依据本场材料起草正文，或改写作者选中的段落。' },
+  continuity: { icon: 'review', description: '核对人物认知、时间线与物品状态，定位正文中的矛盾。' },
+  editor: { icon: 'text', description: '审读叙述节奏、重复解释与视角变化，提出局部修改建议。' },
+  archivist: { icon: 'archive', description: '从定稿中提取有正文证据的变化，更新作品记录。' },
+  organizer: { icon: 'spark', description: '阅读上传的零碎大纲、设定、笔记与章节草稿，分门别类整理并匹配到当前作品。' },
+} as const
+const pageTitles = { agents: 'Agent 设置', models: '模型设置' }
+
+const selected = ref<keyof typeof roleNames>(props.initialRole ?? 'chief')
+watch(
+  () => props.initialRole,
+  (role) => {
+    if (role && role in roleNames) selected.value = role
+  },
+)
+const prompts=reactive<Record<string,string>>({})
+const gatewaysSection = ref<HTMLElement>()
+const newGatewayCard = ref<InstanceType<typeof GatewayCard>>()
+const gatewayMap = computed(() => new Map(data.value.gateways.map((g) => [g.id, g])))
+const modelGroups = computed(() => {
+  const groups = new Map<string, { id: string; name: string; models: ModelEntry[] }>()
+  for (const g of data.value.gateways) {
+    groups.set(g.id, { id: g.id, name: g.name, models: [] })
+  }
+  for (const m of data.value.models) {
+    if (!groups.has(m.gateway)) {
+      groups.set(m.gateway, { id: m.gateway, name: '未命名网关', models: [] })
+    }
+    groups.get(m.gateway)!.models.push(m)
+  }
+  return [...groups.values()].filter((g) => g.models.length > 0)
+})
+const selectedModel = computed(() => {
+  const mid = data.value.bindings[selected.value]
+  return mid ? data.value.models.find((m) => m.id === mid) : undefined
+})
+function modelOptionLabel(m: ModelEntry) {
+  const gw = gatewayMap.value.get(m.gateway)?.name
+  return gw ? `[${gw}] ${m.name} · ${m.model}` : `${m.name} · ${m.model}`
+}
+async function refresh() {
+  data.value = await api('/settings')
+  emit('changed', data.value.models.length > 0)
+}
+onMounted(async () => {
+  await refresh()
+  for (const role of Object.keys(roleNames) as (keyof typeof roleNames)[])
+    prompts[role] = data.value.agents![role].prompt
+})
+async function savePrompt(reset=false){
+  const role=selected.value
+  await api('/settings/agents/'+role,'PUT',{prompt:reset?null:prompts[role]})
+  await refresh()
+  prompts[role]=data.value.agents![role].prompt
+  emit('notice', reset?'已恢复内置提示词':'角色提示词已保存')
+}
+async function bind(role: string, event: Event) {
+  await api('/settings/bindings', 'POST', {
+    role,
+    model: (event.target as HTMLSelectElement).value,
+  })
+  await refresh()
+  emit('notice', '角色模型已更新')
+}
+async function setThinking(role: string, event: Event) {
+  await api('/settings/agents/' + role, 'PUT', {
+    thinkingLevel: (event.target as HTMLSelectElement).value,
+  })
+  await refresh()
+  emit('notice', '角色思考强度已更新')
+}
+async function openNewGateway() {
+  gatewaysSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  await newGatewayCard.value?.edit()
+}
+</script>
+<template>
+  <section class="settings-page">
+    <header class="page-head">
+      <div class="heading-group">
+        <h1>{{ pageTitles[tab] }}</h1>
+        <span class="count" v-if="data.agents">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
+      </div>
+      <div class="actions" v-if="tab === 'agents' && data.agents">
+        <span class="change-state" v-if="prompts[selected] !== data.agents[selected].prompt">有未保存修改</span>
+        <button @click="savePrompt(true)"><UiIcon name="reset" />恢复内置提示词</button>
+        <button class="primary" :disabled="!prompts[selected]?.trim() || prompts[selected] === data.agents[selected].prompt" @click="savePrompt()"><UiIcon name="save" />保存角色提示词</button>
+      </div>
+    </header>
+    <div v-if="data.agents" v-show="tab === 'models'" class="models-sections">
+      <section ref="gatewaysSection" class="config-section" aria-labelledby="gateways-heading">
+        <header class="config-section-head">
+          <div class="config-section-title">
+            <h2 id="gateways-heading">网关配置</h2>
+            <span class="count">{{ data.gateways.length }} 个网关</span>
+          </div>
+          <p>配置 API 服务地址、默认协议与密钥，可供下方多个模型复用。</p>
+        </header>
+        <div class="config-grid" role="region" aria-label="网关列表">
+          <GatewayCard v-for="g in data.gateways" :key="g.id" :entry="g"
+            :refresh="refresh" @notice="emit('notice', $event)" />
+          <GatewayCard ref="newGatewayCard" :refresh="refresh" @notice="emit('notice', $event)" />
+        </div>
+      </section>
+      <section class="config-section" aria-labelledby="models-heading">
+        <header class="config-section-head">
+          <div class="config-section-title">
+            <h2 id="models-heading">模型配置</h2>
+            <span class="count">{{ data.models.length }} 个模型配置</span>
+          </div>
+          <p>选择所属网关并填写实际模型 ID；模型专属系统提示词按 Pi 的 <code>APPEND_SYSTEM.md</code> 层级注入，与 Agent 角色提示词叠加生效、互不覆盖。</p>
+        </header>
+        <div class="config-grid" role="region" aria-label="模型列表">
+          <ModelCard v-for="m in data.models" :key="m.id" :entry="m" :gateways="data.gateways"
+            :refresh="refresh" @notice="emit('notice', $event)" />
+          <ModelCard :gateways="data.gateways" :refresh="refresh"
+            @add-gateway="openNewGateway" @notice="emit('notice', $event)" />
+        </div>
+      </section>
+    </div>
+    <div v-if="tab === 'agents' && data.agents && !data.models.length" class="setup-banner">
+      <div class="setup-banner-copy">
+        <UiIcon name="layers" />
+        <div>
+          <strong>尚未添加任何 AI 模型</strong>
+          <p>请先前往「模型设置」完成 1. 新增网关 → 2. 新增模型，首个模型会自动绑定全部协作角色。</p>
+        </div>
+      </div>
+      <button type="button" class="primary" @click="emit('switchTab', 'models')">
+        前往模型设置<UiIcon name="arrow-right" />
+      </button>
+    </div>
+    <div class="role-workspace" v-if="tab === 'agents' && data.agents">
+      <nav aria-label="选择角色" class="role-list">
+        <h2>协作角色</h2>
+        <button v-for="(name, role) in roleNames" :key="role" :aria-label="name"
+          :aria-pressed="selected === role" @click="selected = role">
+          <UiIcon :name="roleInfo[role].icon"/>{{ name }}
+        </button>
+      </nav>
+      <section class="role-editor">
+        <header class="role-head"><h2>{{ roleNames[selected] }}</h2><p>{{ roleInfo[selected].description }}</p></header>
+        <div class="config-card">
+          <header class="card-head"><h3>执行配置</h3><p>选择此角色使用的模型与思考强度；角色系统提示词对应 Pi 的项目级 <code>AGENTS.md</code>，衔接在模型 <code>APPEND_SYSTEM.md</code> 之后。</p></header>
+          <div class="card-fields">
+            <label>角色使用的模型
+              <select id="role-model" :aria-label="roleNames[selected]" :value="data.bindings[selected] ?? ''"
+                :disabled="!data.models.length" @change="bind(selected, $event)">
+                <option v-if="!data.models.length" value="">请先配置网关和模型</option>
+                <optgroup v-for="group in modelGroups" :key="group.id" :label="group.name">
+                  <option v-for="m in group.models" :key="m.id" :value="m.id">{{ modelOptionLabel(m) }}</option>
+                </optgroup>
+              </select>
+              <span v-if="selectedModel" class="field-hint">
+                所属网关：{{ gatewayMap.get(selectedModel.gateway)?.name ?? '未知网关' }}<template v-if="selectedModel.maxTokens"> · 输出上限 {{ selectedModel.maxTokens.toLocaleString() }} tok</template><template v-if="selectedModel.prompt?.trim()"> · 已启用模型 <code>APPEND_SYSTEM.md</code>（{{ selectedModel.prompt.trim().length }} 字）</template><template v-else> · 未配置模型 <code>APPEND_SYSTEM.md</code></template>
+              </span>
+            </label>
+            <label>思考强度
+              <select id="role-thinking" aria-label="思考强度"
+                :value="data.agents[selected].thinkingLevel ?? 'high'"
+                @change="setThinking(selected, $event)">
+                <option v-for="(label, level) in thinkingLevelNames" :key="level" :value="level">{{ label }}</option>
+              </select>
+              <span class="field-hint">归档与连续性审稿默认低强度，文学审稿默认中强度，其余角色默认高强度；若所选网关或模型不支持推理参数，运行中会自动降级，不影响调用。</span>
+            </label>
+            <label>角色系统提示词（Pi AGENTS.md）
+              <textarea id="role-prompt" v-model="prompts[selected]" rows="12"></textarea>
+              <span class="field-hint">
+                生效层级：1. 所绑模型的 <code>APPEND_SYSTEM.md</code>（若有） → 2. 本角色 <code>AGENTS.md</code> → 3. 本书文风 <code>style.md</code>（执笔/文学审稿）。
+              </span>
+            </label>
+          </div>
+        </div>
+      </section>
+      <nav class="section-index" aria-label="本页定位">
+        <h2>本页</h2>
+        <button @click="$el.querySelector('#role-model').scrollIntoView({ block: 'center' })">角色模型</button>
+        <button @click="$el.querySelector('#role-thinking').scrollIntoView({ block: 'center' })">思考强度</button>
+        <button @click="$el.querySelector('#role-prompt').focus()">系统提示词</button>
+      </nav>
+    </div>
+  </section>
+</template>
+<style scoped>
+.settings-page { overflow:auto; flex:1; padding:clamp(16px,2.3vw,44px) clamp(20px,3vw,60px) 48px; }
+.page-head,.role-workspace,.models-sections,.setup-banner { max-width:1480px; margin-inline:auto; }
+.setup-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:12px 16px; margin-bottom:20px; border:1px solid #dfb975; border-radius:11px; background:#fefaf0; }
+.setup-banner-copy { display:flex; align-items:flex-start; gap:10px; min-width:0; flex:1 1 260px; }
+.setup-banner-copy .ui-icon { margin-top:2px; color:#8a5a14; }
+.setup-banner-copy strong { display:block; font-size:14px; color:#6b460f; }
+.setup-banner-copy p { margin:2px 0 0; font-size:12.5px; color:#7c5e2c; }
+.page-head,.heading-group,.config-section-title { display:flex; align-items:center; gap:14px; }
+.page-head { border-bottom:1px solid var(--line); justify-content:space-between; padding-bottom:16px; margin-bottom:24px; }
+.page-head h1 { font-size:22px; margin:0; }
+.count,.change-state,.card-head p,.role-head p,.config-section-head p { font-size:13px; color:var(--muted); }
+.models-sections { display:grid; gap:32px; }
+.config-section + .config-section { padding-top:28px; border-top:1px solid var(--line); }
+.config-section-head { margin:0 0 16px; }
+.config-section-head h2 { margin:0; font-size:17px; }
+.config-section-head p { margin:4px 0 0; }
+.change-state { color:#865c1f; }
+.role-workspace { display:grid; grid-template-columns:clamp(142px,12vw,212px) minmax(0,1fr); gap:clamp(18px,1.7vw,32px); }
+.role-list,.section-index { display:flex; flex-direction:column; align-self:start; gap:4px; }
+.role-list h2,.section-index h2 { margin:0 10px 6px; font-size:12px; font-weight:500; color:var(--muted); }
+.role-list button,.section-index button { text-align:left; border:0; background:transparent; padding:9px 12px; color:var(--muted); }
+.role-list button:hover,.section-index button:hover,.role-list button[aria-pressed=true] { background:var(--selection); color:var(--ink); }
+.role-head { margin:0 0 18px; }
+.role-head h2,.card-head h2,.card-head h3 { margin:0; }
+.role-head h2 { font-size:18px; }
+.card-head p,.role-head p { margin:3px 0 0; }
+.config-card { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--paper); }
+.card-head { padding:16px 20px; border-bottom:1px solid var(--line); }
+.card-head h2,.card-head h3 { font-size:15px; }
+.card-fields { display:grid; gap:20px; padding:20px; }
+.card-fields label { margin:0; }
+.card-fields select { max-width:100%; }
+.field-hint { display:block; margin-top:6px; font-size:12px; color:var(--muted); font-weight:400; }
+.card-fields textarea { min-height:clamp(290px,37vh,510px); line-height:1.85; font-size:15px; padding:12px 14px; }
+.section-index { display:none; }
+.config-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr)); gap:16px; align-items:stretch; }
+@media(min-width:1600px) {
+  .role-workspace { grid-template-columns:210px minmax(0,1fr) 170px; }
+  .section-index { display:flex; border-left:1px solid var(--line); padding-left:12px; }
+}
+@media(max-width:850px) {
+  .settings-page { padding:20px 16px 32px; }
+  .page-head { align-items:flex-start; flex-wrap:wrap; margin-bottom:18px; }
+  .role-workspace { grid-template-columns:minmax(0,1fr); }
+  .role-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; }
+  .role-list h2 { grid-column:1/-1; }
+  .role-list button { padding:7px 5px; font-size:13px; justify-content:center; gap:4px; }
+  .card-fields { padding:14px; }
+}
+</style>

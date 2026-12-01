@@ -1,0 +1,15 @@
+services:
+  xuande:
+    build: .
+    ports:
+      - "${XUANDE_BIND:-127.0.0.1}:${XUANDE_PORT:-3000}:3000"
+    environment:
+      XUANDE_PASSWORD: ${XUANDE_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    volumes:
+      - xuande-data:/data
+    mem_limit: 512m
+    restart: unless-stopped
+volumes:
+  xuande-data:
+

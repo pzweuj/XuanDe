@@ -1,0 +1,300 @@
+import {
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+  createCipheriv,
+  createDecipheriv,
+} from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { z } from 'zod'
+import { atomic, fail, hash, id, label, migrate, openDb, transaction, uid } from './util.js'
+
+export const roles = [
+  'chief',
+  'planner',
+  'writer',
+  'continuity',
+  'editor',
+  'archivist',
+  'organizer',
+] as const
+export type Role = (typeof roles)[number]
+export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high'] as const
+export type ThinkingLevel = (typeof thinkingLevels)[number]
+export const DEFAULT_TIMEOUT_SEC = 1200
+export const MIN_MAX_TOKENS = 256
+export const MAX_MAX_TOKENS = 1_048_576
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'high'
+export const defaultRoleThinking: Record<Role, ThinkingLevel> = {
+  chief: 'high',
+  planner: 'high',
+  writer: 'high',
+  continuity: 'low',
+  editor: 'medium',
+  archivist: 'low',
+  organizer: 'high',
+}
+export function capThinkingLevel(level: ThinkingLevel, maxLevel: ThinkingLevel): ThinkingLevel {
+  const curIdx = thinkingLevels.indexOf(level)
+  const maxIdx = thinkingLevels.indexOf(maxLevel)
+  if (curIdx < 0 || maxIdx < 0) return level
+  return curIdx <= maxIdx ? level : maxLevel
+}
+const protocol = z.enum(['responses', 'chat'])
+export const DEFAULT_GATEWAY_CONCURRENCY = 3
+export const gatewaySchema = z.object({
+  id: uid.optional(),
+  name: label,
+  url: z
+    .url()
+    .refine(
+      (v) =>
+        /^https?:\/\//.test(v) &&
+        !new URL(v).search &&
+        !new URL(v).hash &&
+        !new URL(v).username &&
+        !new URL(v).password,
+      '请填写 HTTP(S) API 前缀',
+    ),
+  protocol,
+  key: z.string().max(8192).optional(),
+  maxConcurrency: z.number().int().min(1).max(16).optional().default(DEFAULT_GATEWAY_CONCURRENCY),
+})
+export const modelSchema = z.object({
+  id: uid.optional(),
+  gateway: uid,
+  name: label,
+  model: label,
+  prompt: z.string().max(20000).default(''),
+  protocol: protocol.nullable().default(null),
+  timeoutSec: z.number().int().min(30).max(3600).default(DEFAULT_TIMEOUT_SEC),
+  maxTokens: z
+    .preprocess(
+      (v) => (v === '' || v === undefined ? null : v),
+      z.number().int().min(MIN_MAX_TOKENS).max(MAX_MAX_TOKENS).nullable(),
+    )
+    .default(null),
+})
+export type ModelConfig = {
+  id: string
+  gatewayId?: string
+  maxConcurrency?: number
+  name: string
+  model: string
+  prompt: string
+  protocol: 'chat' | 'responses'
+  url: string
+  key: string
+  timeoutSec?: number
+  maxTokens?: number | null
+}
+export class Settings {
+  db
+  private secret: Buffer
+  constructor(root: string, password?: string) {
+    this.db = openDb(join(root, 'app.sqlite'))
+    migrate(this.db, [
+      `
+      CREATE TABLE author(salt TEXT NOT NULL,digest TEXT NOT NULL);
+      CREATE TABLE sessions(token TEXT PRIMARY KEY,expires INTEGER NOT NULL);
+      CREATE TABLE gateways(id TEXT PRIMARY KEY,name TEXT NOT NULL,url TEXT NOT NULL,protocol TEXT NOT NULL,secret TEXT NOT NULL);
+      CREATE TABLE profiles(id TEXT PRIMARY KEY,gateway TEXT NOT NULL REFERENCES gateways(id),name TEXT NOT NULL,model TEXT NOT NULL,prompt TEXT NOT NULL,protocol TEXT);
+      CREATE TABLE bindings(role TEXT PRIMARY KEY,profile TEXT NOT NULL REFERENCES profiles(id));
+    `,
+      `CREATE TABLE role_prompts(role TEXT PRIMARY KEY, prompt TEXT NOT NULL);
+       INSERT OR IGNORE INTO bindings SELECT 'chief',profile FROM bindings WHERE role='planner';`,
+      `ALTER TABLE profiles ADD COLUMN timeoutSec INTEGER NOT NULL DEFAULT 600;
+       INSERT OR IGNORE INTO bindings SELECT 'organizer',profile FROM bindings WHERE role='chief';
+       INSERT OR IGNORE INTO bindings SELECT 'organizer',profile FROM bindings WHERE role='archivist';
+       INSERT OR IGNORE INTO bindings SELECT 'organizer',id FROM profiles LIMIT 1;`,
+      `CREATE TABLE role_thinking(role TEXT PRIMARY KEY, level TEXT NOT NULL);
+       UPDATE profiles SET timeoutSec=1200 WHERE timeoutSec=600;`,
+      `ALTER TABLE profiles ADD COLUMN maxTokens INTEGER;`,
+      `ALTER TABLE gateways ADD COLUMN maxConcurrency INTEGER NOT NULL DEFAULT 3;`,
+    ])
+    const file = join(root, 'secrets', 'gateway.key')
+    if (!existsSync(file)) {
+      if (this.db.prepare('SELECT id FROM gateways LIMIT 1').get())
+        fail(500, '请从备份恢复网关加密密钥')
+      atomic(file, randomBytes(32))
+    }
+    this.secret = readFileSync(file)
+    if (!this.db.prepare('SELECT salt FROM author').get()) {
+      if (!password || password.length < 8)
+        fail(400, '首次启动请设置至少八位的 XUANDE_PASSWORD 或 XUANDE_PASSWORD_FILE')
+      const salt = randomBytes(16).toString('hex')
+      this.db
+        .prepare('INSERT INTO author VALUES(?,?)')
+        .run(salt, scryptSync(password, salt, 64).toString('hex'))
+    }
+    this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now())
+  }
+  login(password: string) {
+    const user = this.db.prepare('SELECT * FROM author').get()!
+    if (
+      !timingSafeEqual(
+        scryptSync(password, String(user.salt), 64),
+        Buffer.from(String(user.digest), 'hex'),
+      )
+    )
+      fail(401, '密码不正确')
+    const now = Date.now()
+    this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(now)
+    const token = randomBytes(32).toString('base64url')
+    this.db.prepare('INSERT INTO sessions VALUES(?,?)').run(hash(token), now + 7 * 86400000)
+    return token
+  }
+  authenticated(token: string) {
+    return Boolean(
+      this.db
+        .prepare('SELECT token FROM sessions WHERE token=? AND expires>?')
+        .get(hash(token), Date.now()),
+    )
+  }
+  logout(token: string) {
+    this.db.prepare('DELETE FROM sessions WHERE token=?').run(hash(token))
+  }
+  private encrypt(key: string) {
+    const iv = randomBytes(12),
+      cipher = createCipheriv('aes-256-gcm', this.secret, iv)
+    const value = Buffer.concat([cipher.update(key, 'utf8'), cipher.final()])
+    return [iv, cipher.getAuthTag(), value].map((b) => b.toString('base64')).join('.')
+  }
+  private decrypt(value: string) {
+    const [iv, tag, data] = value.split('.').map((s) => Buffer.from(s, 'base64'))
+    const cipher = createDecipheriv('aes-256-gcm', this.secret, iv)
+    cipher.setAuthTag(tag)
+    return Buffer.concat([cipher.update(data), cipher.final()]).toString()
+  }
+  gateway(input: Omit<z.infer<typeof gatewaySchema>, 'maxConcurrency'> & { maxConcurrency?: number }) {
+    const gid = input.id ?? id()
+    const old = this.db.prepare('SELECT secret,maxConcurrency FROM gateways WHERE id=?').get(gid)
+    const secret = input.key ? this.encrypt(input.key) : String(old?.secret ?? this.encrypt(''))
+    const maxConcurrency =
+      input.maxConcurrency !== undefined && Number.isFinite(input.maxConcurrency)
+        ? Math.max(1, Math.min(16, Math.round(input.maxConcurrency)))
+        : Number(old?.maxConcurrency ?? DEFAULT_GATEWAY_CONCURRENCY)
+    this.db
+      .prepare(
+        'INSERT INTO gateways(id,name,url,protocol,secret,maxConcurrency) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,protocol=excluded.protocol,secret=excluded.secret,maxConcurrency=excluded.maxConcurrency',
+      )
+      .run(gid, input.name, input.url.replace(/\/+$/, ''), input.protocol, secret, maxConcurrency)
+    return gid
+  }
+  deleteGateway(gid: string) {
+    uid.parse(gid)
+    const exists = this.db.prepare('SELECT id FROM gateways WHERE id=?').get(gid)
+    if (!exists) fail(404, '网关不存在')
+    const inUse = this.db.prepare('SELECT name FROM profiles WHERE gateway=? LIMIT 1').get(gid)
+    if (inUse) fail(409, '该网关仍被模型“' + String(inUse.name) + '”使用，请先移除或切换关联模型')
+    this.db.prepare('DELETE FROM gateways WHERE id=?').run(gid)
+  }
+  model(
+    input: Omit<z.infer<typeof modelSchema>, 'timeoutSec' | 'maxTokens'> & {
+      timeoutSec?: number
+      maxTokens?: number | null
+    },
+  ) {
+    if (!this.db.prepare('SELECT id FROM gateways WHERE id=?').get(input.gateway))
+      fail(400, '网关不存在')
+    const mid = input.id ?? id()
+    const timeoutSec =
+      input.timeoutSec && Number.isFinite(input.timeoutSec)
+        ? Math.max(30, Math.min(3600, Math.round(input.timeoutSec)))
+        : DEFAULT_TIMEOUT_SEC
+    const maxTokens =
+      input.maxTokens !== undefined && input.maxTokens !== null && Number.isFinite(input.maxTokens)
+        ? Math.max(MIN_MAX_TOKENS, Math.min(MAX_MAX_TOKENS, Math.round(input.maxTokens)))
+        : null
+    transaction(this.db, () => {
+      this.db
+        .prepare(
+          'INSERT INTO profiles(id,gateway,name,model,prompt,protocol,timeoutSec,maxTokens) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET gateway=excluded.gateway,name=excluded.name,model=excluded.model,prompt=excluded.prompt,protocol=excluded.protocol,timeoutSec=excluded.timeoutSec,maxTokens=excluded.maxTokens',
+        )
+        .run(
+          mid,
+          input.gateway,
+          input.name,
+          input.model,
+          input.prompt,
+          input.protocol,
+          timeoutSec,
+          maxTokens,
+        )
+      for (const role of roles)
+        this.db.prepare('INSERT OR IGNORE INTO bindings VALUES(?,?)').run(role, mid)
+    })
+    return mid
+  }
+  deleteModel(mid: string) {
+    uid.parse(mid)
+    const exists = this.db.prepare('SELECT id FROM profiles WHERE id=?').get(mid)
+    if (!exists) fail(404, '模型配置不存在')
+    transaction(this.db, () => {
+      const fallback = this.db
+        .prepare('SELECT id FROM profiles WHERE id<>? LIMIT 1')
+        .get(mid) as { id: string } | undefined
+      if (fallback) {
+        this.db.prepare('UPDATE bindings SET profile=? WHERE profile=?').run(fallback.id, mid)
+      } else {
+        this.db.prepare('DELETE FROM bindings WHERE profile=?').run(mid)
+      }
+      this.db.prepare('DELETE FROM profiles WHERE id=?').run(mid)
+    })
+  }
+  bind(role: Role, mid: string) {
+    this.resolve(mid)
+    this.db.prepare('INSERT OR REPLACE INTO bindings VALUES(?,?)').run(role, mid)
+  }
+  profile(role: Role) {
+    const row = this.db.prepare('SELECT profile FROM bindings WHERE role=?').get(role)
+    if (!row) fail(400, '请先在模型设置里配置网关和模型')
+    return this.resolve(String(row.profile))
+  }
+  resolve(mid: string): ModelConfig {
+    const row = this.db
+      .prepare(
+        'SELECT p.id,p.gateway AS gatewayId,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
+      )
+      .get(mid)
+    if (!row) fail(404, '模型配置不存在')
+    const { secret, maxTokens, maxConcurrency, ...rest } = row
+    return {
+      ...rest,
+      maxTokens: maxTokens == null ? null : Number(maxTokens),
+      maxConcurrency: maxConcurrency == null ? DEFAULT_GATEWAY_CONCURRENCY : Number(maxConcurrency),
+      key: this.decrypt(String(secret)),
+    } as ModelConfig
+  }
+  rolePrompt(role: Role) {
+    const row = this.db.prepare('SELECT prompt FROM role_prompts WHERE role=?').get(role)
+    return row ? String(row.prompt) : undefined
+  }
+  setRolePrompt(role: Role, prompt: string | null) {
+    if (prompt === null) this.db.prepare('DELETE FROM role_prompts WHERE role=?').run(role)
+    else this.db.prepare('INSERT OR REPLACE INTO role_prompts VALUES(?,?)').run(role,prompt)
+  }
+  roleThinking(role: Role): ThinkingLevel {
+    const row = this.db.prepare('SELECT level FROM role_thinking WHERE role=?').get(role)
+    const val = row ? String(row.level) : ''
+    return (thinkingLevels as readonly string[]).includes(val)
+      ? (val as ThinkingLevel)
+      : (defaultRoleThinking[role] ?? DEFAULT_THINKING_LEVEL)
+  }
+  setRoleThinking(role: Role, level: ThinkingLevel) {
+    this.db.prepare('INSERT OR REPLACE INTO role_thinking VALUES(?,?)').run(role, level)
+  }
+  list() {
+    return {
+      gateways: this.db.prepare('SELECT id,name,url,protocol,maxConcurrency FROM gateways').all(),
+      models: this.db.prepare('SELECT * FROM profiles').all(),
+      bindings: Object.fromEntries(
+        this.db
+          .prepare('SELECT * FROM bindings')
+          .all()
+          .map((r) => [r.role, r.profile]),
+      ),
+    }
+  }
+}
