@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, computeWordBudget, states, type Book, type Chapter } from './client'
 import UiIcon, { type IconName } from './UiIcon.vue'
 
@@ -24,6 +24,31 @@ const emit = defineEmits<{
 }>()
 
 const editingMeta = ref(false)
+const exportMenuOpen = ref(false)
+const exportMenuRef = ref<HTMLElement>()
+
+function onDocumentClick(e: MouseEvent) {
+  if (!exportMenuOpen.value) return
+  if (exportMenuRef.value && !exportMenuRef.value.contains(e.target as Node)) {
+    exportMenuOpen.value = false
+  }
+}
+
+function onDocumentKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && exportMenuOpen.value) {
+    exportMenuOpen.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocumentClick)
+  document.addEventListener('keydown', onDocumentKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocumentClick)
+  document.removeEventListener('keydown', onDocumentKeydown)
+})
 const metaTitle = ref('')
 const metaGenre = ref('')
 const metaSynopsis = ref('')
@@ -244,8 +269,39 @@ async function removeBook() {
         <div class="cover-utils">
           <button class="ghost-btn" @click="startEditMeta"><UiIcon name="write" />编辑作品信息</button>
           <span class="cover-util-sep" aria-hidden="true"></span>
-          <a class="ghost-btn" :href="`/api/books/${book.id}/export?format=md`" download><UiIcon name="download" />导出 MD</a>
-          <a class="ghost-btn" :href="`/api/books/${book.id}/export?format=txt`" download>TXT</a>
+          <div ref="exportMenuRef" class="v2-dropdown-wrap">
+            <button
+              type="button"
+              class="ghost-btn export-trigger"
+              aria-haspopup="menu"
+              :aria-expanded="exportMenuOpen"
+              @click="exportMenuOpen = !exportMenuOpen"
+            >
+              <UiIcon name="download" />导出<UiIcon name="chevron-down" class="export-caret" :class="{ open: exportMenuOpen }" />
+            </button>
+            <div v-if="exportMenuOpen" class="v2-dropdown-menu v2-dropdown-right export-menu" role="menu" aria-label="选择导出格式">
+              <a
+                class="export-menu-item"
+                role="menuitem"
+                :href="`/api/books/${book.id}/export?format=md`"
+                download
+                @click="exportMenuOpen = false"
+              >
+                <UiIcon name="text" />
+                <span>Markdown (.md)</span>
+              </a>
+              <a
+                class="export-menu-item"
+                role="menuitem"
+                :href="`/api/books/${book.id}/export?format=txt`"
+                download
+                @click="exportMenuOpen = false"
+              >
+                <UiIcon name="book" />
+                <span>TXT (.txt)</span>
+              </a>
+            </div>
+          </div>
         </div>
       </div>
       <h1>{{ book.title }}</h1>
@@ -568,6 +624,33 @@ async function removeBook() {
 .ghost-btn.solid {
   font-size: 0.89rem;
   padding: 0.38rem 0.74rem;
+}
+.export-caret {
+  width: 13px;
+  height: 13px;
+  opacity: 0.72;
+  transition: transform 0.16s ease;
+}
+.export-caret.open {
+  transform: rotate(180deg);
+}
+.export-menu {
+  min-width: 152px;
+}
+.export-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.export-menu-item:hover {
+  background: var(--field);
 }
 .book-cover h1 {
   max-width: 75%;
