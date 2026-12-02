@@ -218,10 +218,16 @@ function formatRelativeTime(ts?: number) {
   if (!ts) return ''
   const diffSec = Math.max(0, Math.floor((now.value - ts) / 1000))
   if (diffSec < 60) return '刚刚'
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}时前`
   const d = new Date(ts)
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function formatCompactNum(n: number) {
+  if (n >= 10000) return `${(n / 10000).toFixed(1)}w`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(n)
 }
 
 function phaseText(item: AgentRuntimeItem) {
@@ -251,6 +257,25 @@ function phaseText(item: AgentRuntimeItem) {
   return '运行中'
 }
 
+function compactPhaseText(item: AgentRuntimeItem) {
+  const p = item.phase
+  if (p === 'queued') return '排队等待'
+  if (p === 'connecting') return '等待响应'
+  if (p === 'thinking') {
+    return item.thinkingChars ? `思考 ${formatCompactNum(item.thinkingChars)}字` : '思考中'
+  }
+  if (p === 'tool') return item.toolDesc ? item.toolDesc : '调用工具'
+  if (p === 'streaming') {
+    return item.outputChars ? `生成 ${formatCompactNum(item.outputChars)}字` : '生成中'
+  }
+  if (p === 'repairing') return '自修复中'
+  if (p === 'done') return '已完成'
+  if (p === 'cancelled') return '已中止'
+  if (p === 'interrupted') return '已中断'
+  if (p === 'failed') return '异常'
+  return '运行中'
+}
+
 function statusBadgeLabel(status: AgentRuntimeItem['status']) {
   if (status === 'running') return '运行中'
   if (status === 'queued') return '排队中'
@@ -270,6 +295,14 @@ function locationSubLabel(item: AgentRuntimeItem) {
   }
   if (item.source === 'chief_chat') return '全书 · 主编对话'
   return '全书级任务'
+}
+
+function compactChapterLabel(item: AgentRuntimeItem) {
+  if (item.chapterTitle) return item.chapterTitle
+  if (item.source === 'organizer') return '收件箱'
+  if (item.workflowKind === 'blueprint' || item.workflowKind === 'blueprint_outlines') return '立项蓝图'
+  if (item.source === 'chief_chat') return '主编对话'
+  return '全书'
 }
 
 function protocolLabel(p: string) {
@@ -293,7 +326,7 @@ function usageSummary(item: AgentRuntimeItem) {
           <h1>Agent 运行状态</h1>
           <span class="as-conn-pill" :data-live="connected ? 'true' : 'false'">
             <span class="as-conn-dot"></span>
-            {{ connected ? '实时同步' : '重连中' }}
+            <span class="as-conn-text">{{ connected ? '实时同步' : '重连中' }}</span>
           </span>
         </div>
         <p class="muted as-subtitle">
@@ -301,24 +334,24 @@ function usageSummary(item: AgentRuntimeItem) {
         </p>
       </div>
       <div class="as-head-actions">
-        <button type="button" @click="refresh" :disabled="loading">
-          <UiIcon name="reset" />刷新
+        <button type="button" class="as-head-btn" title="刷新" @click="refresh" :disabled="loading">
+          <UiIcon name="reset" /><span class="as-btn-label">刷新</span>
         </button>
-        <button type="button" @click="emit('back')">
-          <UiIcon name="chevron-left" />返回工作台
+        <button type="button" class="as-head-btn" title="返回工作台" @click="emit('back')">
+          <UiIcon name="chevron-left" /><span class="as-btn-label">返回工作台</span>
         </button>
       </div>
     </header>
 
-    <!-- Summary KPI Strip -->
+    <!-- Summary KPI Strip (4-card grid on desktop, single compact 4-col bar on mobile) -->
     <section class="as-kpi-grid" aria-label="运行汇总">
       <article class="as-kpi-card" :data-highlight="summary.runningCount > 0 ? 'active' : ''">
-        <span class="as-kpi-label">运行中 Agent</span>
+        <span class="as-kpi-label">运行中</span>
         <strong class="as-kpi-value">{{ summary.runningCount }}</strong>
         <small class="muted">正在思考、查书或生成</small>
       </article>
       <article class="as-kpi-card" :data-highlight="summary.queuedCount > 0 ? 'warn' : ''">
-        <span class="as-kpi-label">排队等待</span>
+        <span class="as-kpi-label">排队</span>
         <strong class="as-kpi-value">{{ summary.queuedCount }}</strong>
         <small class="muted">等待网关并发槽位</small>
       </article>
@@ -330,17 +363,18 @@ function usageSummary(item: AgentRuntimeItem) {
       <article class="as-kpi-card" :data-highlight="summary.recentFailedCount > 0 ? 'error' : ''">
         <span class="as-kpi-label">近期异常</span>
         <strong class="as-kpi-value">{{ summary.recentFailedCount }}</strong>
-        <small class="muted">最近 50 条记录中的失败/中断</small>
+        <small class="muted">最近 50 条中的失败/中断</small>
       </article>
     </section>
 
-    <!-- Gateway Concurrency Pool Strip -->
+    <!-- Gateway Concurrency Pool Strip (cards on desktop, compact inline pills on mobile) -->
     <section v-if="gateways.length" class="as-gateways" aria-label="网关并发槽位">
-      <div class="as-section-head">
+      <div class="as-section-head as-gw-head">
         <h2>网关并发槽位</h2>
         <span class="muted as-section-hint">同一网关并发满载时，新任务会自动排队避免触发上游限流</span>
       </div>
       <div class="as-gw-grid">
+        <span class="as-gw-mobile-label">网关</span>
         <article
           v-for="gw in gateways"
           :key="gw.id"
@@ -351,8 +385,8 @@ function usageSummary(item: AgentRuntimeItem) {
           <div class="as-gw-top">
             <strong class="as-gw-name">{{ gw.name }}</strong>
             <span class="as-gw-nums">
-              <code>{{ gw.active }} / {{ gw.limit }}</code>
-              <span v-if="gw.queued > 0" class="as-gw-queue">排队 {{ gw.queued }}</span>
+              <code>{{ gw.active }}/{{ gw.limit }}</code>
+              <span v-if="gw.queued > 0" class="as-gw-queue">排{{ gw.queued }}</span>
             </span>
           </div>
           <div class="as-gw-bar" role="progressbar" :aria-valuenow="gw.active" :aria-valuemax="gw.limit">
@@ -380,14 +414,14 @@ function usageSummary(item: AgentRuntimeItem) {
             :class="{ active: viewMode === 'flat' }"
             @click="viewMode = 'flat'"
           >
-            按时间平铺
+            平铺
           </button>
           <button
             type="button"
             :class="{ active: viewMode === 'book' }"
             @click="viewMode = 'book'"
           >
-            按作品分组
+            按作品
           </button>
         </div>
       </div>
@@ -396,51 +430,99 @@ function usageSummary(item: AgentRuntimeItem) {
         当前所有 Agent 均处于空闲状态。启动章节起草、双审稿、后台归档、立项蓝图、收件箱整理或主编对话后，这里会实时显示每个 Agent 的位置与进度。
       </div>
 
-      <!-- Flat List -->
-      <div v-else-if="viewMode === 'flat'" class="as-card-list">
+      <!-- Flat List (cards on desktop, dense 3-col table on mobile) -->
+      <div v-else-if="viewMode === 'flat'" class="as-card-list as-table-wrap">
+        <div class="as-table-head" aria-hidden="true">
+          <span>作品 / 章节</span>
+          <span>角色 · 阶段</span>
+          <span class="as-th-right">耗时</span>
+        </div>
         <article
           v-for="item in activeItems"
           :key="item.id"
           class="as-agent-card"
           :data-status="item.status"
           :data-phase="item.phase"
+          :data-expanded="expandedIds.has(item.id) ? 'true' : 'false'"
         >
-          <div class="as-card-main">
-            <div class="as-card-left">
+          <div class="as-card-main" @click="toggleExpand(item.id)">
+            <!-- Col 1: Status dot + Book / Chapter -->
+            <div class="as-col-loc">
               <span class="as-live-dot" :data-phase="item.phase"></span>
-              <div class="as-card-info">
-                <div class="as-card-loc-row">
+              <div class="as-loc-text">
+                <div class="as-loc-primary">
                   <button
                     type="button"
                     class="as-loc-link"
                     title="一键跳转到对应作品与章节"
-                    @click="emit('jump', item)"
+                    @click.stop="emit('jump', item)"
                   >
                     <strong class="as-book-name">《{{ item.bookTitle }}》</strong>
-                    <span class="as-loc-sep">›</span>
-                    <span class="as-ch-name">{{ locationSubLabel(item) }}</span>
+                    <span class="as-loc-sep as-desktop-only">›</span>
+                    <span class="as-ch-name as-desktop-only">{{ locationSubLabel(item) }}</span>
                   </button>
-                  <span class="as-role-chip">{{ item.roleLabel }}</span>
-                  <span class="as-wf-chip">{{ item.workflowLabel }}</span>
-                  <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
-                    {{ item.taskLabel }}
-                  </span>
                 </div>
-                <div class="as-card-phase-row">
-                  <span class="as-phase-text">{{ phaseText(item) }}</span>
-                  <span class="as-meta-sep">·</span>
-                  <span class="as-meta-item">{{ item.model }}</span>
-                  <span v-if="item.gatewayName" class="as-meta-item muted">{{ item.gatewayName }}</span>
-                </div>
+                <span class="as-mobile-sub-loc">{{ compactChapterLabel(item) }}</span>
               </div>
             </div>
-            <div class="as-card-right">
+
+            <!-- Col 2: Role + Workflow + Live Phase -->
+            <div class="as-col-state">
+              <div class="as-state-top">
+                <span class="as-role-chip">{{ item.roleLabel }}</span>
+                <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                <span
+                  v-if="item.taskLabel && item.taskLabel !== item.workflowLabel"
+                  class="as-task-label as-desktop-only"
+                >
+                  {{ item.taskLabel }}
+                </span>
+              </div>
+              <div class="as-state-bottom">
+                <span class="as-phase-text as-desktop-only">{{ phaseText(item) }}</span>
+                <span class="as-phase-text as-mobile-only">{{ compactPhaseText(item) }}</span>
+                <span class="as-meta-sep as-desktop-only">·</span>
+                <span class="as-meta-item as-desktop-only">{{ item.model }}</span>
+                <span v-if="item.gatewayName" class="as-meta-item muted as-desktop-only">{{ item.gatewayName }}</span>
+              </div>
+            </div>
+
+            <!-- Col 3: Timer + Actions -->
+            <div class="as-col-meta" @click.stop>
               <span class="as-timer" title="已运行时间">{{ elapsedFor(item) }}</span>
-              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+              <button
+                type="button"
+                class="as-btn-sm as-desktop-only"
+                @click="emit('jump', item)"
+              >
                 <UiIcon name="arrow-right" />直达
               </button>
-              <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
+              <button
+                type="button"
+                class="as-btn-sm as-desktop-only"
+                @click="toggleExpand(item.id)"
+              >
                 {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+              </button>
+              <button
+                v-if="item.canCancel"
+                type="button"
+                class="as-btn-sm as-btn-danger as-row-action-btn"
+                :title="item.multiNodeWorkflow ? '中止工作流' : '中止'"
+                :aria-label="item.multiNodeWorkflow ? '中止工作流' : '中止'"
+                :disabled="busyCancel.has(item.id)"
+                @click="cancelItem(item)"
+              >
+                <UiIcon name="stop" /><span class="as-desktop-only">{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Expanded PiMonitor-style Details -->
+          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+            <div class="as-detail-mobile-actions as-mobile-only">
+              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                <UiIcon name="arrow-right" />直达《{{ item.bookTitle }}》· {{ compactChapterLabel(item) }}
               </button>
               <button
                 v-if="item.canCancel"
@@ -452,11 +534,9 @@ function usageSummary(item: AgentRuntimeItem) {
                 <UiIcon name="stop" />{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}
               </button>
             </div>
-          </div>
 
-          <!-- Expanded PiMonitor-style Details -->
-          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
             <div class="as-detail-meta">
+              <span><strong>当前阶段：</strong>{{ phaseText(item) }}</span>
               <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
               <span><strong>使用模型：</strong>{{ item.model || '未知' }}</span>
               <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
@@ -504,50 +584,87 @@ function usageSummary(item: AgentRuntimeItem) {
         <section v-for="group in groupedActive" :key="group.bookId" class="as-book-group">
           <header class="as-group-head">
             <strong>《{{ group.bookTitle }}》</strong>
-            <span class="as-count-pill" data-active="true">{{ group.items.length }} 个 Agent</span>
+            <span class="as-count-pill" data-active="true">{{ group.items.length }} 个</span>
           </header>
-          <div class="as-card-list">
+          <div class="as-card-list as-table-wrap">
+            <div class="as-table-head" aria-hidden="true">
+              <span>章节 / 范围</span>
+              <span>角色 · 阶段</span>
+              <span class="as-th-right">耗时</span>
+            </div>
             <article
               v-for="item in group.items"
               :key="item.id"
               class="as-agent-card"
               :data-status="item.status"
               :data-phase="item.phase"
+              :data-expanded="expandedIds.has(item.id) ? 'true' : 'false'"
             >
-              <div class="as-card-main">
-                <div class="as-card-left">
+              <div class="as-card-main" @click="toggleExpand(item.id)">
+                <div class="as-col-loc">
                   <span class="as-live-dot" :data-phase="item.phase"></span>
-                  <div class="as-card-info">
-                    <div class="as-card-loc-row">
+                  <div class="as-loc-text">
+                    <div class="as-loc-primary">
                       <button
                         type="button"
                         class="as-loc-link"
                         title="一键跳转到对应章节"
-                        @click="emit('jump', item)"
+                        @click.stop="emit('jump', item)"
                       >
-                        <span class="as-ch-name as-ch-strong">{{ locationSubLabel(item) }}</span>
+                        <span class="as-ch-name as-ch-strong as-desktop-only">{{ locationSubLabel(item) }}</span>
+                        <span class="as-ch-name as-ch-strong as-mobile-only">{{ compactChapterLabel(item) }}</span>
                       </button>
-                      <span class="as-role-chip">{{ item.roleLabel }}</span>
-                      <span class="as-wf-chip">{{ item.workflowLabel }}</span>
-                      <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
-                        {{ item.taskLabel }}
-                      </span>
                     </div>
-                    <div class="as-card-phase-row">
-                      <span class="as-phase-text">{{ phaseText(item) }}</span>
-                      <span class="as-meta-sep">·</span>
-                      <span class="as-meta-item">{{ item.model }}</span>
-                      <span v-if="item.gatewayName" class="as-meta-item muted">{{ item.gatewayName }}</span>
-                    </div>
+                    <span v-if="item.volumeName" class="as-mobile-sub-loc">{{ item.volumeName }}</span>
                   </div>
                 </div>
-                <div class="as-card-right">
+
+                <div class="as-col-state">
+                  <div class="as-state-top">
+                    <span class="as-role-chip">{{ item.roleLabel }}</span>
+                    <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                    <span
+                      v-if="item.taskLabel && item.taskLabel !== item.workflowLabel"
+                      class="as-task-label as-desktop-only"
+                    >
+                      {{ item.taskLabel }}
+                    </span>
+                  </div>
+                  <div class="as-state-bottom">
+                    <span class="as-phase-text as-desktop-only">{{ phaseText(item) }}</span>
+                    <span class="as-phase-text as-mobile-only">{{ compactPhaseText(item) }}</span>
+                    <span class="as-meta-sep as-desktop-only">·</span>
+                    <span class="as-meta-item as-desktop-only">{{ item.model }}</span>
+                    <span v-if="item.gatewayName" class="as-meta-item muted as-desktop-only">{{ item.gatewayName }}</span>
+                  </div>
+                </div>
+
+                <div class="as-col-meta" @click.stop>
                   <span class="as-timer">{{ elapsedFor(item) }}</span>
-                  <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                  <button type="button" class="as-btn-sm as-desktop-only" @click="emit('jump', item)">
                     <UiIcon name="arrow-right" />直达
                   </button>
-                  <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
+                  <button type="button" class="as-btn-sm as-desktop-only" @click="toggleExpand(item.id)">
                     {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+                  </button>
+                  <button
+                    v-if="item.canCancel"
+                    type="button"
+                    class="as-btn-sm as-btn-danger as-row-action-btn"
+                    :title="item.multiNodeWorkflow ? '中止工作流' : '中止'"
+                    :aria-label="item.multiNodeWorkflow ? '中止工作流' : '中止'"
+                    :disabled="busyCancel.has(item.id)"
+                    @click="cancelItem(item)"
+                  >
+                    <UiIcon name="stop" /><span class="as-desktop-only">{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+                <div class="as-detail-mobile-actions as-mobile-only">
+                  <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                    <UiIcon name="arrow-right" />直达 {{ compactChapterLabel(item) }}
                   </button>
                   <button
                     v-if="item.canCancel"
@@ -559,10 +676,8 @@ function usageSummary(item: AgentRuntimeItem) {
                     <UiIcon name="stop" />{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}
                   </button>
                 </div>
-              </div>
-
-              <div v-if="expandedIds.has(item.id)" class="as-card-detail">
                 <div class="as-detail-meta">
+                  <span><strong>当前阶段：</strong>{{ phaseText(item) }}</span>
                   <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
                   <span><strong>使用模型：</strong>{{ item.model || '未知' }}</span>
                   <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
@@ -599,7 +714,7 @@ function usageSummary(item: AgentRuntimeItem) {
           <span class="as-count-pill">{{ filteredRecent.length }}</span>
         </div>
         <div class="as-history-controls">
-          <div class="pill-tabs">
+          <div class="pill-tabs as-filter-pills">
             <button
               type="button"
               :class="{ active: historyFilter === 'all' }"
@@ -619,14 +734,14 @@ function usageSummary(item: AgentRuntimeItem) {
               :class="{ active: historyFilter === 'done' }"
               @click="historyFilter = 'done'"
             >
-              已完成 <span>{{ historyCounts.done }}</span>
+              完成 <span>{{ historyCounts.done }}</span>
             </button>
             <button
               type="button"
               :class="{ active: historyFilter === 'cancelled' }"
               @click="historyFilter = 'cancelled'"
             >
-              已中止 <span>{{ historyCounts.cancelled }}</span>
+              中止 <span>{{ historyCounts.cancelled }}</span>
             </button>
           </div>
           <select
@@ -645,49 +760,99 @@ function usageSummary(item: AgentRuntimeItem) {
         暂无符合条件的近期运行记录。
       </div>
 
-      <div v-else class="as-card-list as-history-list">
+      <div v-else class="as-card-list as-history-list as-table-wrap">
+        <div class="as-table-head" aria-hidden="true">
+          <span>作品 / 章节</span>
+          <span>角色 · 结果</span>
+          <span class="as-th-right">耗时</span>
+        </div>
         <article
           v-for="item in filteredRecent"
           :key="item.id"
           class="as-agent-card as-history-card"
           :data-status="item.status"
+          :data-expanded="expandedIds.has(item.id) ? 'true' : 'false'"
         >
-          <div class="as-card-main">
-            <div class="as-card-left">
-              <span class="state-chip" :data-state="item.status">{{ statusBadgeLabel(item.status) }}</span>
-              <div class="as-card-info">
-                <div class="as-card-loc-row">
+          <div class="as-card-main" @click="toggleExpand(item.id)">
+            <!-- Col 1: Status dot/chip + Book / Chapter -->
+            <div class="as-col-loc">
+              <span class="state-chip as-desktop-only" :data-state="item.status">
+                {{ statusBadgeLabel(item.status) }}
+              </span>
+              <span class="as-static-dot as-mobile-only" :data-state="item.status"></span>
+              <div class="as-loc-text">
+                <div class="as-loc-primary">
                   <button
                     type="button"
                     class="as-loc-link"
                     title="一键跳转到对应作品与章节"
-                    @click="emit('jump', item)"
+                    @click.stop="emit('jump', item)"
                   >
                     <strong class="as-book-name">《{{ item.bookTitle }}》</strong>
-                    <span class="as-loc-sep">›</span>
-                    <span class="as-ch-name">{{ locationSubLabel(item) }}</span>
+                    <span class="as-loc-sep as-desktop-only">›</span>
+                    <span class="as-ch-name as-desktop-only">{{ locationSubLabel(item) }}</span>
                   </button>
-                  <span class="as-role-chip">{{ item.roleLabel }}</span>
-                  <span class="as-wf-chip">{{ item.workflowLabel }}</span>
-                  <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
-                    {{ item.taskLabel }}
-                  </span>
                 </div>
-                <div class="as-card-phase-row">
-                  <span v-if="item.error" class="as-err-inline">{{ item.error }}</span>
-                  <span v-else class="muted">
-                    {{ item.model || '未记录模型' }}
-                    <template v-if="usageSummary(item)"> · {{ usageSummary(item) }}</template>
-                  </span>
-                </div>
+                <span class="as-mobile-sub-loc">{{ compactChapterLabel(item) }}</span>
               </div>
             </div>
-            <div class="as-card-right">
-              <span class="as-meta-time" :title="item.finishedAt ? new Date(item.finishedAt).toLocaleString() : ''">
-                耗时 {{ elapsedFor(item) }} · {{ formatRelativeTime(item.finishedAt ?? item.updatedAt) }}
+
+            <!-- Col 2: Role + Workflow + Result/Error -->
+            <div class="as-col-state">
+              <div class="as-state-top">
+                <span class="as-role-chip">{{ item.roleLabel }}</span>
+                <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                <span
+                  v-if="item.taskLabel && item.taskLabel !== item.workflowLabel"
+                  class="as-task-label as-desktop-only"
+                >
+                  {{ item.taskLabel }}
+                </span>
+              </div>
+              <div class="as-state-bottom">
+                <span v-if="item.error" class="as-err-inline">{{ item.error }}</span>
+                <span v-else class="muted as-history-sub">
+                  {{ item.model || statusBadgeLabel(item.status) }}
+                  <template v-if="usageSummary(item)">
+                    <span class="as-desktop-only"> · {{ usageSummary(item) }}</span>
+                  </template>
+                </span>
+              </div>
+            </div>
+
+            <!-- Col 3: Duration + Time + Actions -->
+            <div class="as-col-meta" @click.stop>
+              <span
+                class="as-meta-time"
+                :title="item.finishedAt ? new Date(item.finishedAt).toLocaleString() : ''"
+              >
+                <span class="as-time-dur">{{ elapsedFor(item) }}</span>
+                <span class="as-time-rel">{{ formatRelativeTime(item.finishedAt ?? item.updatedAt) }}</span>
               </span>
-              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+              <button type="button" class="as-btn-sm as-desktop-only" @click="emit('jump', item)">
                 <UiIcon name="arrow-right" />直达
+              </button>
+              <button
+                v-if="item.canRetry"
+                type="button"
+                class="as-btn-sm as-btn-retry as-row-action-btn"
+                title="重试工作流"
+                aria-label="重试工作流"
+                :disabled="busyRetry.has(item.id)"
+                @click="retryItem(item)"
+              >
+                <UiIcon name="reset" /><span class="as-desktop-only">重试</span>
+              </button>
+              <button type="button" class="as-btn-sm as-desktop-only" @click="toggleExpand(item.id)">
+                {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+            <div class="as-detail-mobile-actions as-mobile-only">
+              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                <UiIcon name="arrow-right" />直达《{{ item.bookTitle }}》· {{ compactChapterLabel(item) }}
               </button>
               <button
                 v-if="item.canRetry"
@@ -698,18 +863,13 @@ function usageSummary(item: AgentRuntimeItem) {
               >
                 <UiIcon name="reset" />重试
               </button>
-              <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
-                {{ expandedIds.has(item.id) ? '收起' : '详情' }}
-              </button>
             </div>
-          </div>
-
-          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
             <div v-if="item.error" class="as-error-box">
               <strong>异常信息：</strong>
               <p>{{ item.error }}</p>
             </div>
             <div class="as-detail-meta">
+              <span><strong>状态：</strong>{{ statusBadgeLabel(item.status) }}</span>
               <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
               <span v-if="item.model"><strong>使用模型：</strong>{{ item.model }}</span>
               <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
@@ -758,6 +918,12 @@ function usageSummary(item: AgentRuntimeItem) {
   width: 100%;
   margin: 0 auto;
   overflow: auto;
+}
+.as-mobile-only,
+.as-table-head,
+.as-mobile-sub-loc,
+.as-gw-mobile-label {
+  display: none;
 }
 .as-head {
   display: flex;
@@ -1034,25 +1200,33 @@ function usageSummary(item: AgentRuntimeItem) {
   border-color: #e4c0bc;
 }
 .as-card-main {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.3fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 11px 14px;
-  flex-wrap: wrap;
+  cursor: pointer;
 }
-.as-card-left {
+.as-card-main:hover {
+  background: rgba(36, 75, 102, 0.025);
+}
+.as-col-loc {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
-  flex: 1 1 320px;
+}
+.as-loc-text {
+  min-width: 0;
+  flex: 1;
+}
+.as-loc-primary {
+  min-width: 0;
 }
 .as-live-dot {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  margin-top: 6px;
   flex: none;
   background: var(--accent);
   box-shadow: 0 0 0 3px rgba(36, 75, 102, 0.16);
@@ -1061,6 +1235,23 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-live-dot[data-phase='queued'] {
   background: #b6761c;
   box-shadow: 0 0 0 3px rgba(182, 118, 28, 0.16);
+}
+.as-static-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: #9e9689;
+}
+.as-static-dot[data-state='done'] {
+  background: #2e6b54;
+}
+.as-static-dot[data-state='failed'],
+.as-static-dot[data-state='interrupted'] {
+  background: #c44134;
+}
+.as-static-dot[data-state='cancelled'] {
+  background: #a99f91;
 }
 @keyframes as-pulse {
   0%,
@@ -1073,20 +1264,6 @@ function usageSummary(item: AgentRuntimeItem) {
     transform: scale(0.84);
   }
 }
-.as-card-info {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.as-card-loc-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
 .as-loc-link {
   display: inline-flex;
   align-items: center;
@@ -1098,6 +1275,7 @@ function usageSummary(item: AgentRuntimeItem) {
   font-size: 13.5px;
   text-align: left;
   max-width: 100%;
+  min-width: 0;
 }
 .as-loc-link:hover {
   color: var(--accent);
@@ -1107,16 +1285,44 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-book-name {
   font-family: 'STIX Two Text', 'Songti SC', SimSun, serif;
   font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .as-loc-sep {
   color: var(--muted);
+  flex: none;
 }
 .as-ch-name {
   font-size: 13px;
   color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .as-ch-strong {
   font-weight: 600;
+}
+.as-col-state {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.as-state-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.as-state-bottom {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  min-width: 0;
 }
 .as-role-chip {
   font-size: 11px;
@@ -1125,6 +1331,7 @@ function usageSummary(item: AgentRuntimeItem) {
   border-radius: 5px;
   background: #e5eff6;
   color: var(--accent);
+  flex: none;
 }
 .as-wf-chip {
   font-size: 11px;
@@ -1132,21 +1339,26 @@ function usageSummary(item: AgentRuntimeItem) {
   border-radius: 5px;
   background: var(--field);
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .as-task-label {
   font-size: 12px;
   color: var(--muted);
 }
-.as-card-phase-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12.5px;
-}
 .as-phase-text {
   color: var(--ink);
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.as-history-sub {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .as-meta-sep {
   color: #b7afa2;
@@ -1159,17 +1371,16 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-err-inline {
   color: #9c362b;
   font-size: 12px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
+  max-width: 100%;
 }
-.as-card-right {
+.as-col-meta {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex-wrap: wrap;
   flex: none;
 }
 .as-timer {
@@ -1180,6 +1391,9 @@ function usageSummary(item: AgentRuntimeItem) {
   padding-right: 4px;
 }
 .as-meta-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11.5px;
   color: var(--muted);
   font-family: 'IBM Plex Mono', ui-monospace, monospace;
@@ -1336,21 +1550,360 @@ function usageSummary(item: AgentRuntimeItem) {
   background: var(--sheet);
 }
 
+/* Mobile Compact Summary Bar + High-Density Table Layout */
 @media (max-width: 820px) {
   .agent-status-page {
-    padding: 14px 14px 32px;
-    gap: 16px;
+    padding: 10px 10px 24px;
+    gap: 10px;
   }
-  .as-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .as-desktop-only {
+    display: none !important;
+  }
+  .as-mobile-only {
+    display: inline-flex;
+  }
+  .as-head {
+    align-items: center;
     gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .as-head-main {
+    min-width: 0;
+    flex: 1;
+  }
+  .as-title-row {
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+  .as-title-row h1 {
+    font-size: 1.05rem;
+    white-space: nowrap;
+  }
+  .as-subtitle {
+    display: none;
+  }
+  .as-conn-pill {
+    padding: 1px 6px;
+    font-size: 10.5px;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .as-conn-dot {
+    width: 6px;
+    height: 6px;
+  }
+  .as-head-actions {
+    gap: 5px;
+    flex: none;
+  }
+  .as-head-btn {
+    padding: 5px 8px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .as-head-btn .as-btn-label {
+    display: none;
+  }
+
+  /* Single compact 4-column KPI strip (~44px tall total) */
+  .as-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--sheet);
+    overflow: hidden;
+  }
+  .as-kpi-card {
+    padding: 6px 4px;
+    border: 0;
+    border-right: 1px solid var(--line);
+    border-radius: 0;
+    align-items: center;
+    text-align: center;
+    gap: 1px;
+  }
+  .as-kpi-card:last-child {
+    border-right: 0;
+  }
+  .as-kpi-label {
+    font-size: 10.5px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .as-kpi-value {
+    font-size: 1.08rem;
+    line-height: 1.2;
+  }
+  .as-kpi-card small {
+    display: none;
+  }
+
+  /* Compact single-row gateway pills */
+  .as-gw-head {
+    display: none;
+  }
+  .as-gw-grid {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 1px;
+    scrollbar-width: none;
+  }
+  .as-gw-grid::-webkit-scrollbar {
+    display: none;
+  }
+  .as-gw-mobile-label {
+    display: inline-block;
+    flex: none;
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .as-gw-card {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    padding: 3px 8px;
+    border-radius: 99px;
+    gap: 5px;
+  }
+  .as-gw-top {
+    gap: 5px;
+    font-size: 11px;
+  }
+  .as-gw-name {
+    max-width: 92px;
+    font-weight: 500;
+  }
+  .as-gw-nums {
+    gap: 4px;
+  }
+  .as-gw-nums code {
+    font-size: 11px;
+  }
+  .as-gw-queue {
+    font-size: 10px;
+    padding: 0 5px;
+  }
+  .as-gw-bar {
+    display: none;
+  }
+
+  /* Section heads */
+  .as-section {
+    gap: 6px;
+  }
+  .as-section-head {
+    gap: 6px;
+  }
+  .as-section-head h2 {
+    font-size: 0.9rem;
+  }
+  .as-view-switch button {
+    padding: 2px 8px;
+    font-size: 11px;
+  }
+  .as-empty {
+    padding: 12px;
+    font-size: 12px;
+  }
+
+  /* Dense 3-column table container */
+  .as-table-wrap {
+    gap: 0;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--sheet);
+    overflow: hidden;
+  }
+  .as-table-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) 74px;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    background: var(--paper);
+    border-bottom: 1px solid var(--line);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .as-th-right {
+    text-align: right;
+  }
+  .as-agent-card {
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .as-table-head + .as-agent-card {
+    border-top: 0;
   }
   .as-card-main {
-    padding: 10px 12px;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) 74px;
+    gap: 6px;
+    padding: 7px 9px;
+    align-items: center;
   }
-  .as-card-right {
+  .as-col-loc {
+    gap: 6px;
+  }
+  .as-live-dot {
+    width: 7px;
+    height: 7px;
+    box-shadow: 0 0 0 2px rgba(36, 75, 102, 0.16);
+  }
+  .as-loc-link {
+    font-size: 12px;
+    line-height: 1.25;
+  }
+  .as-book-name {
+    font-size: 12px;
+  }
+  .as-ch-strong {
+    font-size: 12px;
+    display: block;
+  }
+  .as-mobile-sub-loc {
+    display: block;
+    font-size: 10.5px;
+    line-height: 1.25;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .as-col-state {
+    gap: 2px;
+  }
+  .as-state-top {
+    flex-wrap: nowrap;
+    gap: 3px;
+  }
+  .as-role-chip {
+    font-size: 10px;
+    padding: 0 4px;
+    line-height: 1.45;
+  }
+  .as-wf-chip {
+    font-size: 10px;
+    padding: 0 4px;
+    line-height: 1.45;
+  }
+  .as-state-bottom {
+    font-size: 10.5px;
+    line-height: 1.25;
+    flex-wrap: nowrap;
+  }
+  .as-phase-text,
+  .as-history-sub,
+  .as-err-inline {
+    font-size: 10.5px;
+    display: block;
+    min-width: 0;
+    flex: 1;
+  }
+  .as-col-meta {
+    gap: 4px;
+  }
+  .as-timer {
+    font-size: 11px;
+    padding-right: 0;
+  }
+  .as-meta-time {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0;
+    padding-right: 0;
+    font-size: 10px;
+    line-height: 1.2;
+  }
+  .as-time-dur {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .as-time-rel {
+    font-size: 9.5px;
+    color: var(--muted);
+  }
+  .as-row-action-btn {
+    padding: 3px 5px;
+    min-width: 24px;
+    height: 24px;
+    justify-content: center;
+  }
+  .as-row-action-btn .ui-icon {
+    width: 12px;
+    height: 12px;
+  }
+
+  /* Mobile book groups */
+  .as-book-groups {
+    gap: 8px;
+  }
+  .as-book-group {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    gap: 4px;
+  }
+  .as-group-head {
+    font-size: 12.5px;
+    padding: 0 2px;
+  }
+
+  /* Compact detail panel on mobile */
+  .as-card-detail {
+    padding: 9px 10px;
+    gap: 8px;
+  }
+  .as-detail-mobile-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .as-detail-mobile-actions .as-btn-sm {
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+  .as-detail-meta {
+    gap: 4px 10px;
+    font-size: 11px;
+  }
+
+  /* Recent filter bar */
+  .as-history-head {
+    align-items: stretch;
+  }
+  .as-history-controls {
     width: 100%;
-    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .as-history-controls::-webkit-scrollbar {
+    display: none;
+  }
+  .as-filter-pills {
+    flex-wrap: nowrap;
+    flex: none;
+    gap: 4px;
+  }
+  .as-filter-pills button {
+    padding: 2px 8px;
+    font-size: 11px;
+  }
+  .as-book-select {
+    flex: none;
+    min-width: 96px;
+    max-width: 130px;
+    height: 24px;
+    font-size: 11px;
+    padding: 2px 20px 2px 6px;
   }
 }
 </style>
