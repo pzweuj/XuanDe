@@ -149,6 +149,14 @@ function titleOf(p: AssetProposal) {
     : String(p.data.title ?? '未命名词条')
 }
 
+function onProposalCardClick(p: AssetProposal, e: MouseEvent) {
+  if (p.status !== 'pending' || editingId.value === p.id) return
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, a, input, select, textarea, label')) return
+  if (window.getSelection?.()?.toString().trim()) return
+  startEdit(p)
+}
+
 function startEdit(p: AssetProposal) {
   editingId.value = p.id
   const copy = JSON.parse(JSON.stringify(p.data))
@@ -355,9 +363,13 @@ async function runCurate() {
         v-for="p in filtered"
         :key="p.id"
         class="proposal-card"
-        :class="{ selected: p.status === 'pending' && selectedSet.has(p.id) }"
+        :class="{
+          selected: p.status === 'pending' && selectedSet.has(p.id),
+          'is-clickable': p.status === 'pending' && editingId !== p.id,
+        }"
         :data-status="p.status"
         :aria-label="titleOf(p)"
+        @click="onProposalCardClick(p, $event)"
       >
         <header class="prop-top">
           <div class="prop-badges">
@@ -529,6 +541,14 @@ async function runCurate() {
   padding: 16px 18px;
   display: grid;
   gap: 8px;
+}
+.proposal-card.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.proposal-card.is-clickable:hover {
+  border-color: #b7cad7;
+  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
 }
 .proposal-card[data-status='accepted'] {
   border-left-color: #2e6b54;

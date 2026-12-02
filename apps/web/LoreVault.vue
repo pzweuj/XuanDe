@@ -109,6 +109,13 @@ async function save() {
   }
 }
 
+function onCardClick(entry: LoreEntry, e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, a, input, select, textarea, label')) return
+  if (window.getSelection?.()?.toString().trim()) return
+  void edit(entry)
+}
+
 async function remove(entry: LoreEntry) {
   if (!window.confirm(`确定删除词条「${entry.title}」？此操作不可撤销。`)) return
   await api(`/books/${props.bookId}/lore/${entry.id}`, 'DELETE')
@@ -210,7 +217,15 @@ async function remove(entry: LoreEntry) {
       <p v-else-if="!filtered.length" class="muted">没有符合当前筛选条件的词条。</p>
 
       <div v-else class="asset-grid">
-        <article v-for="entry in filtered" :key="entry.id" class="entry-card lore-card" :aria-label="entry.title">
+        <article
+          v-for="entry in filtered"
+          :key="entry.id"
+          class="entry-card lore-card is-clickable"
+          tabindex="0"
+          :aria-label="entry.title"
+          @click="onCardClick(entry, $event)"
+          @keydown.enter.self="edit(entry)"
+        >
           <header>
             <span class="cat-badge" :data-cat="entry.category">{{ loreCategoryNames[entry.category] }}</span>
             <span class="vis-badge" :data-vis="entry.visibility">
@@ -230,7 +245,7 @@ async function remove(entry: LoreEntry) {
             >
               🔒 {{ entry._meta.manualFields.length }}
             </span>
-            <div class="entry-tools">
+            <div class="entry-tools" @click.stop>
               <button title="编辑词条" :aria-label="'编辑' + entry.title" @click="edit(entry)"><UiIcon name="write" /></button>
               <button title="删除词条" :aria-label="'删除' + entry.title" @click="remove(entry)"><UiIcon name="trash" /></button>
             </div>
@@ -256,6 +271,14 @@ async function remove(entry: LoreEntry) {
   display: flex;
   flex-direction: column;
   padding-bottom: 14px;
+}
+.lore-card.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.lore-card.is-clickable:hover {
+  border-color: #b7cad7;
+  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
 }
 .lore-card header {
   padding: 12px 14px 6px 16px;

@@ -65,6 +65,14 @@ function toggleBatchMode() {
   selectedIds.value = new Set()
 }
 
+function onChapterCardClick(ch: Chapter, e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, a, input, select, textarea, label')) return
+  if (window.getSelection?.()?.toString().trim()) return
+  if (batchMode.value) toggleSelectChapter(ch.id)
+  else emit('openChapter', ch.id)
+}
+
 function toggleSelectChapter(id: string) {
   const next = new Set(selectedIds.value)
   if (next.has(id)) next.delete(id)
@@ -333,8 +341,11 @@ async function executeBatchDelete() {
           <div
             v-for="ch in group.chapters"
             :key="ch.id"
-            class="ch-card"
+            class="ch-card is-clickable"
             :class="{ selected: batchMode && selectedIds.has(ch.id) }"
+            tabindex="0"
+            @click="onChapterCardClick(ch, $event)"
+            @keydown.enter.self="batchMode ? toggleSelectChapter(ch.id) : emit('openChapter', ch.id)"
           >
             <div class="ch-card-top">
               <label v-if="batchMode" class="ch-select-label">
@@ -576,6 +587,14 @@ async function executeBatchDelete() {
   background: var(--paper);
   display: grid;
   gap: 8px;
+}
+.ch-card.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.ch-card.is-clickable:hover {
+  border-color: #b7cad7;
+  box-shadow: 0 5px 14px rgba(36, 75, 102, 0.08);
 }
 .ch-card.selected {
   border-color: var(--accent);

@@ -5,7 +5,6 @@ import {
   apiGetDedup,
   decisionCategoryNames,
   decisionScopeNames,
-  workflowKindNames,
   type ChiefMessage,
   type EditorialDecision,
   type WorkflowGraph,
@@ -34,7 +33,6 @@ const scope = ref<'chapter' | 'book'>(props.chapterId ? 'chapter' : 'book')
 const messages = ref<ChiefMessage[]>([])
 const decisions = ref<EditorialDecision[]>([])
 const recentGraphs = ref<WorkflowGraph[]>([])
-const selectedGraphId = ref('')
 const wfRefreshTick = ref(0)
 const showDecisions = ref(false)
 const input = ref('')
@@ -59,10 +57,31 @@ const newDecContent = ref('')
 
 const scopeId = computed(() => (scope.value === 'chapter' ? props.chapterId || '' : ''))
 const activeDecisions = computed(() => decisions.value.filter((d) => d.status === 'active'))
-const displayedGraphId = computed(
-  () => props.activeGraphId || selectedGraphId.value || recentGraphs.value[0]?.id || '',
+const chapterGraphs = computed(() =>
+  props.chapterId
+    ? recentGraphs.value.filter((g) => g.chapter === props.chapterId)
+    : recentGraphs.value,
 )
-const graphById = computed(() => new Map(recentGraphs.value.map((g) => [g.id, g])))
+const activeChapterGraph = computed(
+  () => chapterGraphs.value.find((g) => g.status === 'running' || g.status === 'queued') ?? null,
+)
+const graphById = computed(() => new Map(chapterGraphs.value.map((g) => [g.id, g])))
+const displayedGraphId = computed(() => {
+  if (activeChapterGraph.value) return activeChapterGraph.value.id
+  if (props.activeGraphId) {
+    const known = graphById.value.get(props.activeGraphId)
+    if (!known || !props.chapterId || known.chapter === props.chapterId) {
+      return props.activeGraphId
+    }
+  }
+  return chapterGraphs.value[0]?.id || ''
+})
+const isDisplayedGraphActive = computed(() => {
+  if (!displayedGraphId.value) return false
+  const g = graphById.value.get(displayedGraphId.value)
+  if (g) return g.status === 'running' || g.status === 'queued'
+  return displayedGraphId.value === props.activeGraphId
+})
 
 async function scrollBottom() {
   await nextTick()
@@ -91,19 +110,18 @@ async function loadDecisions() {
 
 async function loadRecentGraphs(force = false) {
   if (!props.bookId) return
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId ?? ''
   try {
-    const qs = props.chapterId ? `?chapter=${encodeURIComponent(props.chapterId)}&compact=1` : '?compact=1'
-    const path = `/books/${props.bookId}/workflows${qs}`
-    recentGraphs.value = force ? await api<WorkflowGraph[]>(path) : await apiGetDedup<WorkflowGraph[]>(path)
+    const qs = targetChapter ? `?chapter=${encodeURIComponent(targetChapter)}&compact=1` : '?compact=1'
+    const path = `/books/${targetBook}/workflows${qs}`
+    const list = force ? await api<WorkflowGraph[]>(path) : await apiGetDedup<WorkflowGraph[]>(path)
+    if (props.bookId !== targetBook || (props.chapterId ?? '') !== targetChapter) return
+    recentGraphs.value = targetChapter ? list.filter((g) => g.chapter === targetChapter) : list
     const fails = recentGraphs.value.filter(
       (g) => g.status === 'failed' || g.status === 'interrupted',
     ).length
     emit('failedCountChanged', fails)
-    if (!props.activeGraphId && recentGraphs.value.length) {
-      if (!selectedGraphId.value || !recentGraphs.value.some((g) => g.id === selectedGraphId.value)) {
-        selectedGraphId.value = recentGraphs.value[0].id
-      }
-    }
   } catch {
     // ignore
   }
@@ -113,7 +131,6 @@ watch(
   () => props.activeGraphId,
   (gid) => {
     if (gid) {
-      selectedGraphId.value = gid
       void loadRecentGraphs(true)
     }
   },
@@ -130,7 +147,7 @@ watch(
 watch(
   () => [props.bookId, props.chapterId],
   () => {
-    selectedGraphId.value = ''
+    recentGraphs.value = []
     void loadRecentGraphs()
   },
   { immediate: true },
@@ -168,7 +185,6 @@ function handleWorkflowFailed(g: WorkflowGraph) {
 }
 
 function handleWorkflowRetried(gid: string) {
-  selectedGraphId.value = gid
   emit('graphDispatched', gid)
   void loadRecentGraphs(true)
 }
@@ -375,21 +391,13 @@ defineExpose({ prefillPrompt, refresh })
       </ul>
     </div>
 
-    <!-- Active / Latest DAG Workflow Trace Card pinned at top -->
-    <div v-if="recentGraphs.length > 1" class="v2-wf-picker">
-      <span>编辑部协作树</span>
-      <select v-model="selectedGraphId" aria-label="切换本章协作记录">
-        <option v-for="g in recentGraphs.slice(0, 12)" :key="g.id" :value="g.id">
-          {{ workflowKindNames[g.kind] ?? g.kind }} · {{ g.status === 'done' ? '已完成' : g.status === 'running' ? '执行中' : g.status }}
-        </option>
-      </select>
-    </div>
+    <!-- Active / Latest Chapter DAG Workflow Trace Card pinned at top -->
     <WorkflowTraceCard
       v-if="displayedGraphId"
       :book-id="bookId"
       :graph-id="displayedGraphId"
       :initial-graph="graphById.get(displayedGraphId)"
-      :compact="!activeGraphId"
+      :compact="!isDisplayedGraphActive"
       :refresh-tick="wfRefreshTick"
       @done="handleWorkflowDone"
       @failed="handleWorkflowFailed"
@@ -442,7 +450,7 @@ defineExpose({ prefillPrompt, refresh })
             </span>
           </div>
           <WorkflowTraceCard
-            v-if="m.workflowId && m.workflowId !== activeGraphId"
+            v-if="m.workflowId && m.workflowId !== displayedGraphId"
             :book-id="bookId"
             :graph-id="m.workflowId"
             :initial-graph="graphById.get(m.workflowId)"

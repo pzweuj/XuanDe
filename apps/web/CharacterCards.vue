@@ -152,6 +152,13 @@ async function save() {
   }
 }
 
+function onCardClick(card: CharacterCard, e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, a, input, select, textarea, label')) return
+  if (window.getSelection?.()?.toString().trim()) return
+  inspecting.value = card
+}
+
 async function remove(card: CharacterCard) {
   if (!window.confirm(`确定删除人物卡「${card.name}」？已归档的正史记录不会被删除。`)) return
   await api(`/books/${props.bookId}/characters/${card.id}`, 'DELETE')
@@ -336,14 +343,22 @@ async function remove(card: CharacterCard) {
       </div>
 
       <div class="character-list">
-        <article v-for="card in filtered" :key="card.id" class="entry-card char-card" :aria-label="card.name">
+        <article
+          v-for="card in filtered"
+          :key="card.id"
+          class="entry-card char-card is-clickable"
+          tabindex="0"
+          :aria-label="card.name"
+          @click="onCardClick(card, $event)"
+          @keydown.enter.self="inspecting = card"
+        >
           <header>
             <UiIcon name="user" />
             <div class="char-title">
               <h2>{{ card.name }}</h2>
               <span v-if="card.aliases?.length" class="char-aliases">{{ card.aliases.join(' / ') }}</span>
             </div>
-            <div class="entry-tools">
+            <div class="entry-tools" @click.stop>
               <button title="查看动态档案" :aria-label="'查看' + card.name + '档案'" @click="inspecting = card">
                 <UiIcon name="eye" />
               </button>
@@ -404,6 +419,14 @@ async function remove(card: CharacterCard) {
   display: flex;
   flex-direction: column;
   padding-bottom: 12px;
+}
+.char-card.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+.char-card.is-clickable:hover {
+  border-color: #b7cad7;
+  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
 }
 .char-title {
   min-width: 0;

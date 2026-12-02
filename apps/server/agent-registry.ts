@@ -60,6 +60,8 @@ export interface AgentRuntimeItem {
   events: PiActivityLogItem[]
   toolTrace: ToolTraceItem[]
   startedAt: number
+  queuedAt?: number
+  runningAt?: number
   finishedAt?: number
   updatedAt: number
 }
@@ -297,6 +299,7 @@ export class AgentRegistry {
       ],
       toolTrace: [],
       startedAt: now,
+      ...(initialPhase === 'queued' ? { queuedAt: now } : { runningAt: now }),
       updatedAt: now,
     }
 
@@ -320,15 +323,17 @@ export class AgentRegistry {
       setPhase: (phase, patch) => {
         if (settled) return
         const prevPhase = item.phase
+        const nowTs = Date.now()
         item.phase = phase
         if (phase !== 'queued') {
           item.status = 'running'
+          if (!item.runningAt) item.runningAt = nowTs
         }
         if (patch?.taskLabel !== undefined) item.taskLabel = patch.taskLabel
         if (patch?.toolDesc !== undefined) item.toolDesc = patch.toolDesc
         if (patch?.model !== undefined) item.model = patch.model
         if (patch?.thinkingLevel !== undefined) item.thinkingLevel = patch.thinkingLevel
-        item.updatedAt = Date.now()
+        item.updatedAt = nowTs
         if (prevPhase === 'queued' && phase === 'connecting') {
           pushLog({
             at: item.updatedAt,
@@ -341,25 +346,31 @@ export class AgentRegistry {
       onActivity: (evt) => {
         if (settled) return
         const prevPhase = item.phase
+        const nowTs = Date.now()
         item.phase = evt.phase
         if (evt.phase !== 'queued' && item.status === 'queued') {
           item.status = 'running'
+        }
+        if (evt.phase !== 'queued' && !item.runningAt) {
+          item.runningAt = nowTs
         }
         if (evt.thinkingLevel !== undefined) item.thinkingLevel = evt.thinkingLevel
         if (evt.thinkingChars !== undefined) item.thinkingChars = evt.thinkingChars
         if (evt.outputChars !== undefined) item.outputChars = evt.outputChars
         if (evt.thinkingPreview !== undefined) item.thinkingPreview = evt.thinkingPreview
         if (evt.log) pushLog(evt.log)
-        item.updatedAt = Date.now()
+        item.updatedAt = nowTs
         const urgent = prevPhase !== evt.phase || Boolean(evt.log && evt.log.kind !== 'thinking')
         this.emitChange(urgent)
       },
       onToolStart: (toolName, _args, desc) => {
         if (settled) return
+        const nowTs = Date.now()
         item.status = 'running'
+        if (!item.runningAt) item.runningAt = nowTs
         item.phase = 'tool'
         item.toolDesc = desc || toolName
-        item.updatedAt = Date.now()
+        item.updatedAt = nowTs
         pushLog({
           at: item.updatedAt,
           kind: 'tool',

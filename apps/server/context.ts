@@ -939,12 +939,12 @@ export function findVerbatimEvidence(
     const head = findVerbatimEvidence(text, ellipsisParts[0], indexCache)
     if (head) {
       const headPos = text.indexOf(head)
-      const tailZone = text.slice(headPos + head.length, headPos + 240)
+      const tailZone = text.slice(headPos + head.length, headPos + 400)
       const tail = findVerbatimEvidence(tailZone, ellipsisParts[ellipsisParts.length - 1])
       if (tail) {
         const tailEnd = headPos + head.length + tailZone.indexOf(tail) + tail.length
         const span = text.slice(headPos, tailEnd)
-        if (span.length <= 240) return span
+        if (span.length <= 400) return span
       }
     }
   }
@@ -1109,6 +1109,53 @@ export function buildArchiveExtractionUnits(
   flushBucket()
 
   return units.length ? units : [parts]
+}
+
+/**
+ * Split an archive extraction unit into two smaller halves on scene or paragraph boundaries.
+ * Used as automatic self-healing fallback when a chunk triggers runaway thinking or timeout.
+ */
+export function splitArchiveUnitInHalf(unit: ArchivePart[]): ArchivePart[][] | null {
+  if (!unit.length) return null
+  if (unit.length >= 2) {
+    const mid = Math.ceil(unit.length / 2)
+    return [unit.slice(0, mid), unit.slice(mid)]
+  }
+  const only = unit[0]
+  const text = only.text
+  if (text.length < 800) return null
+  const ideal = Math.floor(text.length / 2)
+  const minPos = Math.floor(text.length * 0.3)
+  const maxPos = Math.ceil(text.length * 0.7)
+  const slice = text.slice(minPos, maxPos)
+
+  const pickNearest = (re: RegExp): number => {
+    let best = -1
+    let bestDist = Infinity
+    for (const m of slice.matchAll(re)) {
+      const pos = minPos + (m.index ?? 0) + m[0].length
+      if (pos <= minPos || pos >= maxPos) continue
+      const dist = Math.abs(pos - ideal)
+      if (dist < bestDist) {
+        bestDist = dist
+        best = pos
+      }
+    }
+    return best
+  }
+
+  let splitAt = pickNearest(/\n\s*\n/g)
+  if (splitAt < 0) splitAt = pickNearest(/\n/g)
+  if (splitAt < 0) splitAt = pickNearest(/[。！？!?…]+[”’」』）】》"']*/g)
+  if (splitAt < 0) splitAt = ideal
+
+  const left = text.slice(0, splitAt)
+  const right = text.slice(splitAt)
+  if (!left.trim() || !right.trim()) return null
+  return [
+    [{ scene: only.scene, text: left, day: only.day }],
+    [{ scene: only.scene, text: right, day: only.day }],
+  ]
 }
 
 export const SINGLE_PASS_ARCHIVE_MAX_CHARS = 4500

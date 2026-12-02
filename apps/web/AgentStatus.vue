@@ -34,7 +34,6 @@ let ticker: ReturnType<typeof setInterval> | undefined
 
 const activeItems = computed(() => snapshot.value?.active ?? [])
 const recentItems = computed(() => snapshot.value?.recent ?? [])
-const gateways = computed(() => snapshot.value?.gateways ?? [])
 const summary = computed(
   () =>
     snapshot.value?.summary ?? {
@@ -205,9 +204,25 @@ function formatDuration(totalSec: number) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
+function isQueued(item: AgentRuntimeItem) {
+  return item.status === 'queued' || item.phase === 'queued'
+}
+
 function elapsedFor(item: AgentRuntimeItem) {
+  if (isQueued(item)) {
+    const start = item.queuedAt ?? item.startedAt
+    return formatDuration((now.value - start) / 1000)
+  }
+  const start = item.runningAt ?? item.startedAt
   const end = item.finishedAt ?? now.value
-  return formatDuration((end - item.startedAt) / 1000)
+  return formatDuration((end - start) / 1000)
+}
+
+function queueWaitText(item: AgentRuntimeItem) {
+  if (!item.queuedAt || !item.runningAt) return ''
+  const sec = Math.floor((item.runningAt - item.queuedAt) / 1000)
+  if (sec < 1) return ''
+  return formatDuration(sec)
 }
 
 function formatOffset(item: AgentRuntimeItem, at: number) {
@@ -233,7 +248,7 @@ function formatCompactNum(n: number) {
 function phaseText(item: AgentRuntimeItem) {
   const p = item.phase
   if (p === 'queued') {
-    return item.gatewayName ? `排队中（等待 ${item.gatewayName} 并发槽位）` : '排队中（等待网关并发槽位）'
+    return '排队中（等待并发槽位，不计入执行超时）'
   }
   if (p === 'connecting') return '等待模型响应…'
   if (p === 'thinking') {
@@ -353,7 +368,7 @@ function usageSummary(item: AgentRuntimeItem) {
       <article class="as-kpi-card" :data-highlight="summary.queuedCount > 0 ? 'warn' : ''">
         <span class="as-kpi-label">排队</span>
         <strong class="as-kpi-value">{{ summary.queuedCount }}</strong>
-        <small class="muted">等待网关并发槽位</small>
+        <small class="muted">等待并发槽位（不计超时）</small>
       </article>
       <article class="as-kpi-card">
         <span class="as-kpi-label">活跃作品</span>
@@ -365,38 +380,6 @@ function usageSummary(item: AgentRuntimeItem) {
         <strong class="as-kpi-value">{{ summary.recentFailedCount }}</strong>
         <small class="muted">最近 50 条中的失败/中断</small>
       </article>
-    </section>
-
-    <!-- Gateway Concurrency Pool Strip (cards on desktop, compact inline pills on mobile) -->
-    <section v-if="gateways.length" class="as-gateways" aria-label="网关并发槽位">
-      <div class="as-section-head as-gw-head">
-        <h2>网关并发槽位</h2>
-        <span class="muted as-section-hint">同一网关并发满载时，新任务会自动排队避免触发上游限流</span>
-      </div>
-      <div class="as-gw-grid">
-        <span class="as-gw-mobile-label">网关</span>
-        <article
-          v-for="gw in gateways"
-          :key="gw.id"
-          class="as-gw-card"
-          :data-busy="gw.active > 0 || gw.queued > 0 ? 'true' : 'false'"
-          :data-full="gw.active >= gw.limit ? 'true' : 'false'"
-        >
-          <div class="as-gw-top">
-            <strong class="as-gw-name">{{ gw.name }}</strong>
-            <span class="as-gw-nums">
-              <code>{{ gw.active }}/{{ gw.limit }}</code>
-              <span v-if="gw.queued > 0" class="as-gw-queue">排{{ gw.queued }}</span>
-            </span>
-          </div>
-          <div class="as-gw-bar" role="progressbar" :aria-valuenow="gw.active" :aria-valuemax="gw.limit">
-            <span
-              class="as-gw-fill"
-              :style="{ width: Math.min(100, Math.round((gw.active / Math.max(1, gw.limit)) * 100)) + '%' }"
-            ></span>
-          </div>
-        </article>
-      </div>
     </section>
 
     <!-- Active Agents Section -->
@@ -489,7 +472,13 @@ function usageSummary(item: AgentRuntimeItem) {
 
             <!-- Col 3: Timer + Actions -->
             <div class="as-col-meta" @click.stop>
-              <span class="as-timer" title="已运行时间">{{ elapsedFor(item) }}</span>
+              <span
+                class="as-timer"
+                :class="{ 'is-queued': isQueued(item) }"
+                :title="isQueued(item) ? '已排队等待时间（不计入执行超时）' : '已执行时间'"
+              >
+                {{ isQueued(item) ? `等 ${elapsedFor(item)}` : elapsedFor(item) }}
+              </span>
               <button
                 type="button"
                 class="as-btn-sm as-desktop-only"
@@ -545,6 +534,7 @@ function usageSummary(item: AgentRuntimeItem) {
                 <strong>思考强度：</strong>{{ thinkingLevelNames[item.thinkingLevel] ?? item.thinkingLevel }}
               </span>
               <span v-if="item.timeoutSec"><strong>超时上限：</strong>{{ item.timeoutSec }} 秒</span>
+              <span v-if="queueWaitText(item)"><strong>排队等待：</strong>{{ queueWaitText(item) }}</span>
               <span v-if="item.thinkingChars"><strong>思考字符：</strong>{{ item.thinkingChars.toLocaleString() }}</span>
               <span v-if="item.outputChars"><strong>输出字符：</strong>{{ item.outputChars.toLocaleString() }}</span>
               <span v-if="usageSummary(item)"><strong>{{ usageSummary(item) }}</strong></span>
@@ -640,7 +630,13 @@ function usageSummary(item: AgentRuntimeItem) {
                 </div>
 
                 <div class="as-col-meta" @click.stop>
-                  <span class="as-timer">{{ elapsedFor(item) }}</span>
+                  <span
+                    class="as-timer"
+                    :class="{ 'is-queued': isQueued(item) }"
+                    :title="isQueued(item) ? '已排队等待时间（不计入执行超时）' : '已执行时间'"
+                  >
+                    {{ isQueued(item) ? `等 ${elapsedFor(item)}` : elapsedFor(item) }}
+                  </span>
                   <button type="button" class="as-btn-sm as-desktop-only" @click="emit('jump', item)">
                     <UiIcon name="arrow-right" />直达
                   </button>
@@ -875,6 +871,7 @@ function usageSummary(item: AgentRuntimeItem) {
               <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
               <span v-if="item.protocol"><strong>协议：</strong>{{ protocolLabel(item.protocol) }}</span>
               <span><strong>耗时：</strong>{{ elapsedFor(item) }}</span>
+              <span v-if="queueWaitText(item)"><strong>排队等待：</strong>{{ queueWaitText(item) }}</span>
               <span v-if="item.thinkingChars"><strong>思考字符：</strong>{{ item.thinkingChars.toLocaleString() }}</span>
               <span v-if="item.outputChars"><strong>输出字符：</strong>{{ item.outputChars.toLocaleString() }}</span>
               <span v-if="usageSummary(item)"><strong>{{ usageSummary(item) }}</strong></span>
@@ -921,8 +918,7 @@ function usageSummary(item: AgentRuntimeItem) {
 }
 .as-mobile-only,
 .as-table-head,
-.as-mobile-sub-loc,
-.as-gw-mobile-label {
+.as-mobile-sub-loc {
   display: none;
 }
 .as-head {
@@ -1024,7 +1020,6 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-kpi-card small {
   font-size: 11.5px;
 }
-.as-gateways,
 .as-section {
   display: flex;
   flex-direction: column;
@@ -1040,9 +1035,6 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-section-head h2 {
   margin: 0;
   font-size: 1rem;
-}
-.as-section-hint {
-  font-size: 12px;
 }
 .as-section-title {
   display: flex;
@@ -1061,75 +1053,6 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-count-pill[data-active='true'] {
   background: #e5eff6;
   color: var(--accent);
-}
-.as-gw-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 10px;
-}
-.as-gw-card {
-  padding: 10px 13px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: var(--sheet);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.as-gw-card[data-busy='true'] {
-  border-color: #b7cad7;
-}
-.as-gw-card[data-full='true'] {
-  border-color: #dfb876;
-  background: #fdfaf2;
-}
-.as-gw-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.as-gw-name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.as-gw-nums {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.as-gw-nums code {
-  font-family: 'IBM Plex Mono', ui-monospace, monospace;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-}
-.as-gw-queue {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 99px;
-  background: #fdf2dc;
-  color: #8a5a14;
-  font-weight: 600;
-}
-.as-gw-bar {
-  height: 5px;
-  border-radius: 99px;
-  background: var(--field);
-  overflow: hidden;
-}
-.as-gw-fill {
-  display: block;
-  height: 100%;
-  border-radius: 99px;
-  background: var(--accent);
-  transition: width 0.25s ease;
-}
-.as-gw-card[data-full='true'] .as-gw-fill {
-  background: #b6761c;
 }
 .as-view-switch {
   display: inline-flex;
@@ -1390,6 +1313,9 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--accent);
   padding-right: 4px;
 }
+.as-timer.is-queued {
+  color: #8a5a14;
+}
 .as-meta-time {
   display: inline-flex;
   align-items: center;
@@ -1540,14 +1466,31 @@ function usageSummary(item: AgentRuntimeItem) {
   gap: 8px;
   flex-wrap: wrap;
 }
+.as-filter-pills {
+  align-items: center;
+}
+.as-filter-pills button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  line-height: 1;
+  box-sizing: border-box;
+}
 .as-book-select {
   width: auto;
-  min-width: 130px;
-  max-width: 210px;
-  padding: 4px 26px 4px 10px;
+  min-width: 136px;
+  max-width: 280px;
+  height: 32px;
+  padding: 0 28px 0 12px;
   font-size: 12.5px;
-  height: 30px;
+  line-height: 1.2;
+  border-radius: 99px;
   background: var(--sheet);
+  box-sizing: border-box;
 }
 
 /* Mobile Compact Summary Bar + High-Density Table Layout */
@@ -1636,58 +1579,6 @@ function usageSummary(item: AgentRuntimeItem) {
     line-height: 1.2;
   }
   .as-kpi-card small {
-    display: none;
-  }
-
-  /* Compact single-row gateway pills */
-  .as-gw-head {
-    display: none;
-  }
-  .as-gw-grid {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    overflow-x: auto;
-    padding-bottom: 1px;
-    scrollbar-width: none;
-  }
-  .as-gw-grid::-webkit-scrollbar {
-    display: none;
-  }
-  .as-gw-mobile-label {
-    display: inline-block;
-    flex: none;
-    font-size: 11px;
-    color: var(--muted);
-    font-weight: 600;
-  }
-  .as-gw-card {
-    flex: none;
-    flex-direction: row;
-    align-items: center;
-    padding: 3px 8px;
-    border-radius: 99px;
-    gap: 5px;
-  }
-  .as-gw-top {
-    gap: 5px;
-    font-size: 11px;
-  }
-  .as-gw-name {
-    max-width: 92px;
-    font-weight: 500;
-  }
-  .as-gw-nums {
-    gap: 4px;
-  }
-  .as-gw-nums code {
-    font-size: 11px;
-  }
-  .as-gw-queue {
-    font-size: 10px;
-    padding: 0 5px;
-  }
-  .as-gw-bar {
     display: none;
   }
 
@@ -1880,30 +1771,32 @@ function usageSummary(item: AgentRuntimeItem) {
   }
   .as-history-controls {
     width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .as-history-controls::-webkit-scrollbar {
-    display: none;
+    overflow: visible;
   }
   .as-filter-pills {
     flex-wrap: nowrap;
-    flex: none;
+    flex: 0 1 auto;
     gap: 4px;
+    padding-bottom: 0;
   }
   .as-filter-pills button {
-    padding: 2px 8px;
-    font-size: 11px;
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+    line-height: 1;
   }
   .as-book-select {
-    flex: none;
-    min-width: 96px;
-    max-width: 130px;
-    height: 24px;
-    font-size: 11px;
-    padding: 2px 20px 2px 6px;
+    flex: 0 1 auto;
+    min-width: 124px;
+    max-width: 100%;
+    height: 30px;
+    font-size: 12px;
+    line-height: 1.2;
+    padding: 0 26px 0 10px;
+    border-radius: 99px;
   }
 }
 </style>

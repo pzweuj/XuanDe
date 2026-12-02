@@ -5,6 +5,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildApp } from '../apps/server/app.js'
+import { parseArchiveAnswer, parseCombinedArchiveAnswer } from '../apps/server/story.js'
+import { splitArchiveUnitInHalf, verifyFacts } from '../apps/server/context.js'
+import { runAgent } from '../apps/server/runtime-pi.js'
 
 function startFlakyGateway(handler: (body: any, attempt: number, req: http.IncomingMessage, res: http.ServerResponse) => void) {
   let count = 0
@@ -26,7 +29,11 @@ function startFlakyGateway(handler: (body: any, attempt: number, req: http.Incom
         const addr = server.address() as { port: number }
         resolve({
           url: `http://127.0.0.1:${addr.port}/v1`,
-          close: () => new Promise((r) => server.close(() => r())),
+          close: () =>
+            new Promise((r) => {
+              server.close(() => r())
+              server.closeAllConnections?.()
+            }),
           resetCount: () => {
             count = 0
           },
@@ -261,4 +268,205 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
     assert.deepEqual(book.auditLogs(ch2.id), logs)
     assert.equal(book.db.prepare('SELECT COUNT(*) n FROM scene_spans WHERE revision=?').get(older.revision)?.n, 0)
   } finally { resume.resolve() }
+})
+
+test('归档防超长报错、结构化工具单轮直出与思考字数止损自动降级', async (t) => {
+  // 1. Over-240-char evidence / key / value / uses quote must normalize cleanly without Zod too_big error
+  const longEvidence =
+    '阿苏蹲在河滩边，用一块沉重的黑卵石反复斜向敲击手中的燧石结核，第一下只崩出细碎石粉，第二下终于沿着自然节理剥离出一片边缘锋利如刀的薄石片，他小心地用指腹试了试刃口，随即把石片压在干草上划开一道利落的口子。' +
+    '周围几个族人围拢过来，盯着那片泛着青灰光泽的石刃发出低呼，阿苏抬起头说以后打猎剥皮就靠这种剥片法了。' +
+    '老石匠走上前来反复端详那块带台面的石核，又摸了摸断裂处平滑的贝壳状断口，沉默片刻后把自己的鹿角锤递到阿苏手里，示意他再演示一遍压制修缘的手法，让年轻猎手们都记下发力的角度与落点。'
+  assert.ok(longEvidence.length > 240)
+  const sceneId = '8ae1fce7-6d38-4037-93b3-98037cc79fac'
+  const parsed = parseArchiveAnswer({
+    facts: [
+      {
+        scene: sceneId,
+        kind: 'event',
+        subject: '阿苏',
+        key: '技术范式萌发_'.repeat(25),
+        value: '通过敲击燧石剥离出锋利石片并向族人演示用途。'.repeat(15),
+        evidence: longEvidence,
+        topics: ['燧石', '打制石器'],
+        certainty: 'explicit',
+        audience: 'visible',
+      },
+    ],
+    uses: [{ source: 'src-1', quote: longEvidence }],
+    proposals: [],
+  })
+  assert.equal(parsed.facts.length, 1)
+  assert.ok(parsed.facts[0].key.length <= 120)
+  assert.ok(parsed.facts[0].evidence.length <= 600)
+  const verified = verifyFacts(parsed.facts, [{ scene: sceneId, day: 1, text: longEvidence }], 'c1', 'r1')
+  assert.equal(verified.length, 1, '超长 evidence 归一化后仍应能逐字对齐原文')
+
+  const combined = parseCombinedArchiveAnswer({
+    segments: [{ id: 's1', start: longEvidence, time: '开篇', pov: '阿苏' }],
+    facts: [{ scene: 's1', kind: 'event', subject: '阿苏', key: '剥片成功', value: '制出石片', evidence: longEvidence }],
+  })
+  assert.equal(combined.segments[0].start.length, 240)
+  assert.equal(combined.facts.length, 1)
+
+  // 2. splitArchiveUnitInHalf splits oversized single-scene unit into 2 halves for self-healing
+  const bigText = Array.from({ length: 24 }, (_, i) => `第${i + 1}段：阿苏沿着河岸寻找合适的燧石砾石，并将选好的石料装进兽皮袋。`).join('\n\n')
+  const halves = splitArchiveUnitInHalf([{ scene: sceneId, day: 1, text: bigText }])
+  assert.ok(halves && halves.length === 2, '大段应拆分为两半')
+  assert.equal(halves[0][0].text.length + halves[1][0].text.length, bigText.length)
+
+  // 3. Thinking-budget circuit breaker aborts runaway thinking early and retries with thinking=off
+  const seenReasonings: unknown[] = []
+  let reqNum = 0
+  const gw = await startFlakyGateway((body, _attempt, _req, res) => {
+    reqNum++
+    seenReasonings.push(body.reasoning_effort ?? body.reasoning ?? null)
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    if (reqNum === 1) {
+      // Simulate DeepSeek runaway reasoning (>600 chars) without outputting content
+      for (let i = 0; i < 8; i++) {
+        res.write(
+          'data: ' +
+            JSON.stringify({
+              id: 'chatcmpl-think',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: '无止境重复推演原文段落细节。'.repeat(10) }, finish_reason: null }],
+            }) +
+            '\n\n',
+        )
+      }
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write('data: [DONE]\n\n')
+          res.end()
+        }
+      }, 200)
+      return
+    }
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-ok',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: '{"facts":[],"uses":[],"proposals":[]}' }, finish_reason: null }],
+        }) +
+        '\n\n',
+    )
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-ok',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        }) +
+        '\n\n',
+    )
+    res.write('data: [DONE]\n\n')
+    res.end()
+  })
+  t.after(() => gw.close())
+
+  const res = await runAgent(
+    { id: 'm1', name: 'ds', model: 'deepseek-reasoner', prompt: '', protocol: 'chat', url: gw.url, key: 'k' },
+    '系统指令',
+    '提取正史',
+    AbortSignal.timeout(10000),
+    {
+      thinkingLevel: 'low',
+      maxThinkingChars: 300,
+      validate: (txt) => parseArchiveAnswer(JSON.parse(txt)),
+    },
+  )
+  assert.equal(reqNum, 2, '思考超限应自动中断并触发第2次直出重试')
+  assert.equal(seenReasonings[0], 'low')
+  assert.equal(seenReasonings[1], null, '止损重试应自动降级关闭思考参数')
+  assert.deepEqual(res.data.facts, [])
+
+  // 4. Archivist structured tool submit_archive_bundle completes in 1 single LLM roundtrip
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-arch-tool-'))
+  let toolReqCount = 0
+  const toolGw = await startFlakyGateway((body, _attempt, _req, res) => {
+    toolReqCount++
+    const toolNames = Array.isArray(body.tools) ? body.tools.map((x: any) => x.function?.name) : []
+    assert.ok(toolNames.includes('submit_archive_bundle'), '短章单轮归档应向模型提供 submit_archive_bundle 工具')
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-tool',
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_arch_1',
+                    type: 'function',
+                    function: {
+                      name: 'submit_archive_bundle',
+                      arguments: JSON.stringify({
+                        segments: [{ id: 's1', start: '阿苏蹲在河滩边，用一块沉重的黑卵石', time: '开篇', pov: '阿苏' }],
+                        facts: [
+                          {
+                            scene: 's1',
+                            kind: 'event',
+                            subject: '阿苏',
+                            key: '打制出燧石薄片',
+                            value: '阿苏敲击燧石剥离出锋利石片',
+                            evidence: '沿着自然节理剥离出一片边缘锋利如刀的薄石片',
+                          },
+                        ],
+                        uses: [],
+                        proposals: [],
+                      }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }) +
+        '\n\n',
+    )
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-tool',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        }) +
+        '\n\n',
+    )
+    res.write('data: [DONE]\n\n')
+    res.end()
+  })
+  t.after(() => toolGw.close())
+  const { app, scheduler, library } = await buildApp(dir, 'tool-password-123')
+  t.after(async () => {
+    await app.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const login = await app.inject({ method: 'POST', url: '/api/login', payload: { password: 'tool-password-123' } })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+  const req = async (method: 'GET' | 'POST' | 'PUT', url: string, payload?: unknown) => {
+    const r = await app.inject({ method, url: '/api' + url, headers: { cookie }, payload })
+    assert.equal(r.statusCode, 200, `${method} ${url} failed: ${r.body}`)
+    return r.json()
+  }
+  const g = await req('POST', '/settings/gateways', { name: 'ToolGW', url: toolGw.url, protocol: 'chat' })
+  await req('POST', '/settings/models', { name: 'ToolModel', gateway: g.id, model: 'tool-test', prompt: '' })
+  const b = await req('POST', '/books', { title: '工具归档测试' })
+  const ch = await req('POST', `/books/${b.id}/chapters`, { title: '第一章 燧石', volume: '第一卷' })
+  const d = await req('PUT', `/books/${b.id}/chapters/${ch.id}/draft`, { text: longEvidence, base: '', version: '' })
+  const comp = await req('POST', `/books/${b.id}/chapters/${ch.id}/complete`, { text: d.text, base: d.base, version: d.version })
+  await scheduler.waitGraph(comp.graphId)
+  const doneGraph = await req('GET', `/books/${b.id}/workflows/${comp.graphId}`)
+  assert.equal(doneGraph.status, 'done')
+  assert.equal(toolReqCount, 1, '调用 submit_archive_bundle 成功后应单轮立即结束，无需额外往返')
+  const facts = library.get(b.id).facts()
+  assert.equal(facts.length, 1)
+  assert.equal(facts[0].key, '打制出燧石薄片')
 })

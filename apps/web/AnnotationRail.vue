@@ -30,6 +30,7 @@ const emit = defineEmits<{
   graphDispatched: [graphId: string]
   revisionReady: [graph: WorkflowGraph]
   openRevision: [graph: WorkflowGraph]
+  requestReview: []
   close: []
 }>()
 
@@ -76,6 +77,7 @@ const wfRefreshTick = ref(0)
 const planResult = ref<RevisionPlanResult | null>(null)
 const planning = ref(false)
 const executing = ref(false)
+const reviewing = ref(false)
 const extraInstruction = ref('')
 
 function onMobileMediaChange(e: MediaQueryListEvent) {
@@ -507,6 +509,8 @@ async function addManualAnnotation() {
 }
 
 async function triggerAiReview() {
+  if (reviewing.value) return
+  reviewing.value = true
   errorMsg.value = ''
   statusMsg.value = ''
   planResult.value = null
@@ -520,6 +524,8 @@ async function triggerAiReview() {
     emit('graphDispatched', res.graphId)
   } catch (e: any) {
     errorMsg.value = e?.message || '启动 AI 复审失败'
+  } finally {
+    reviewing.value = false
   }
 }
 
@@ -623,9 +629,9 @@ function onGraphFailed(g: WorkflowGraph) {
               <button
                 type="button"
                 class="v2-mini-btn v2-nowrap-btn"
-                :disabled="!draftText.trim()"
+                :disabled="!draftText.trim() || reviewing"
                 title="召回连续性 + 文学 AI 复审并刷新批注"
-                @click="triggerAiReview"
+                @click="emit('requestReview')"
               >
                 <UiIcon name="review" />AI 复审
               </button>

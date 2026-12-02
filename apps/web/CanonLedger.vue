@@ -132,6 +132,13 @@ function openAdd() {
   }
 }
 
+function onFactCardClick(f: CanonFact, e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, a, input, select, textarea, label')) return
+  if (window.getSelection?.()?.toString().trim()) return
+  openEdit(f)
+}
+
 function openEdit(f: CanonFact) {
   error.value = ''
   editing.value = {
@@ -386,7 +393,15 @@ async function removeManual(f: CanonFact) {
       <p v-else-if="!filtered.length" class="muted">当前筛选条件下没有记录。</p>
 
       <div v-else class="fact-cards">
-        <article v-for="f in filtered" :key="f.id" class="canon-card" :data-status="f.status">
+        <article
+          v-for="f in filtered"
+          :key="f.id"
+          class="canon-card is-clickable"
+          :data-status="f.status"
+          tabindex="0"
+          @click="onFactCardClick(f, $event)"
+          @keydown.enter.self="openEdit(f)"
+        >
           <header class="canon-card-head">
             <div class="canon-badges">
               <span class="kind-pill" :data-kind="f.kind">{{ factKindNames[f.kind] }}</span>
@@ -429,7 +444,14 @@ async function removeManual(f: CanonFact) {
         尚无已确认的物品归属记录。归档章节中的物品交接或手动登记「物品归属」后，这里会自动追踪每件重要道具的当前持有者与流转轨迹。
       </p>
       <div v-else class="asset-grid">
-        <article v-for="item in possessions" :key="item.key" class="entry-card possession-card">
+        <article
+          v-for="item in possessions"
+          :key="item.key"
+          class="entry-card possession-card is-clickable"
+          tabindex="0"
+          @click="onFactCardClick(item.latest, $event)"
+          @keydown.enter.self="openEdit(item.latest)"
+        >
           <header>
             <span class="kind-pill" data-kind="possession">道具</span>
             <h3>{{ item.key }}</h3>
@@ -453,7 +475,14 @@ async function removeManual(f: CanonFact) {
         <section class="thread-col">
           <h3><UiIcon name="clock" />未完动作（{{ threads.openActions.length }}）</h3>
           <p v-if="!threads.openActions.length" class="muted">暂无未完结动作。</p>
-          <article v-for="f in threads.openActions" :key="f.id" class="thread-item">
+          <article
+            v-for="f in threads.openActions"
+            :key="f.id"
+            class="thread-item is-clickable"
+            tabindex="0"
+            @click="onFactCardClick(f, $event)"
+            @keydown.enter.self="openEdit(f)"
+          >
             <div class="thread-top">
               <strong>{{ f.subject }} · {{ f.key }}</strong>
               <span v-if="f.action === 'end'" class="mini-pill ended">已收束</span>
@@ -470,7 +499,14 @@ async function removeManual(f: CanonFact) {
         <section class="thread-col">
           <h3><UiIcon name="eye" />读者已获知披露（{{ threads.disclosures.length }}）</h3>
           <p v-if="!threads.disclosures.length" class="muted">暂无读者披露记录。</p>
-          <article v-for="f in threads.disclosures" :key="f.id" class="thread-item">
+          <article
+            v-for="f in threads.disclosures"
+            :key="f.id"
+            class="thread-item is-clickable"
+            tabindex="0"
+            @click="onFactCardClick(f, $event)"
+            @keydown.enter.self="openEdit(f)"
+          >
             <div class="thread-top">
               <strong>{{ f.key }}</strong>
               <small>{{ formatDay(f.day) }}</small>
@@ -486,7 +522,14 @@ async function removeManual(f: CanonFact) {
         <section class="thread-col">
           <h3><UiIcon name="spark" />人物私有认知与秘密（{{ threads.secrets.length }}）</h3>
           <p v-if="!threads.secrets.length" class="muted">暂无人物认知差记录。</p>
-          <article v-for="f in threads.secrets" :key="f.id" class="thread-item">
+          <article
+            v-for="f in threads.secrets"
+            :key="f.id"
+            class="thread-item is-clickable"
+            tabindex="0"
+            @click="onFactCardClick(f, $event)"
+            @keydown.enter.self="openEdit(f)"
+          >
             <div class="thread-top">
               <strong>{{ f.subject }}</strong>
               <span class="key-tag">{{ f.key }}</span>
@@ -540,6 +583,20 @@ async function removeManual(f: CanonFact) {
   padding: 14px 16px;
   display: grid;
   gap: 8px;
+}
+.canon-card.is-clickable,
+.possession-card.is-clickable,
+.thread-item.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+.canon-card.is-clickable:hover,
+.possession-card.is-clickable:hover {
+  border-color: #b7cad7;
+  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
+}
+.thread-item.is-clickable:hover {
+  background: #f3f7fa;
 }
 .canon-card[data-status='pending'] {
   border-left-color: #c28727;

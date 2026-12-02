@@ -3212,20 +3212,6 @@ summary {
   border-color: #9cb8cc;
   color: #1c4460;
 }
-.v2-wf-picker {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 0.78rem;
-  color: var(--muted);
-}
-.v2-wf-picker select {
-  flex: 1;
-  padding: 3px 22px 3px 8px;
-  font-size: 0.78rem;
-  background: var(--sheet);
-}
 .assistant-body.v2-chief-body {
   display: flex;
   flex-direction: column;

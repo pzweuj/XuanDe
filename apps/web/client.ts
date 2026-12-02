@@ -828,6 +828,8 @@ export interface AgentRuntimeItem {
   }>
   toolTrace: AgentRuntimeToolTrace[]
   startedAt: number
+  queuedAt?: number
+  runningAt?: number
   finishedAt?: number
   updatedAt: number
 }

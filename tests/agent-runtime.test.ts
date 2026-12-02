@@ -229,6 +229,12 @@ test('全局 Agent 运行状态：跨书并发与网关排队可见、统一中�
   assert.equal(snap.summary.queuedCount, 3)
   assert.equal(snap.summary.activeBookCount, 2)
 
+  // Queued agents must record queuedAt without runningAt; running agent must record runningAt
+  const runningItem = snap.active.find((a: any) => a.status === 'running')
+  const queuedItem = snap.active.find((a: any) => a.status === 'queued')
+  assert.ok(runningItem?.runningAt, '运行中的 Agent 应记录 runningAt')
+  assert.ok(queuedItem?.queuedAt && !queuedItem?.runningAt, '排队中的 Agent 应仅记录 queuedAt 而不提前开始执行计时')
+
   // Gateway concurrency slot must report 测试主网关 1/1 with 3 queued
   const testGwSlot = snap.gateways.find((g: any) => g.id === gwId)
   assert.ok(testGwSlot)

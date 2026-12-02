@@ -56,6 +56,12 @@ export function describeToolCall(toolName: string, args: unknown): string {
       return '派发策划批量生成/重排小纲'
     case 'dispatch_draft':
       return '派发单章初稿全闭环工作流'
+    case 'submit_scene_segments':
+      return '提交章节场景切片'
+    case 'submit_archive_bundle':
+      return '提交单轮分场与正史归档结果'
+    case 'submit_archive_extraction':
+      return '提交分段正史与资产归档结果'
     default:
       return toolName
   }
@@ -615,4 +621,150 @@ export function buildChiefTools(
   }
 
   return tools
+}
+
+const archiveFactToolSchema = {
+  type: 'object',
+  properties: {
+    scene: { type: 'string', description: '场景 UUID（单轮归档填 s1/s2…）' },
+    kind: { type: 'string', enum: [...kinds], description: '状态或事件类型' },
+    subject: { type: 'string', description: '人物主名或“读者”' },
+    key: { type: 'string', description: '简短稳定的状态键名（不超过20字）' },
+    value: { type: 'string', description: '简洁概括的当前状态或事件结果' },
+    evidence: { type: 'string', description: '正文中的简短逐字引文（10~80字）' },
+    topics: { type: 'array', items: { type: 'string' }, description: '相关动作/目标关键词' },
+    certainty: { type: 'string', enum: ['explicit', 'inferred', 'uncertain'] },
+    audience: { type: 'string', enum: ['visible', 'private'] },
+    action: { type: 'string', enum: ['set', 'end'] },
+    windowDays: { type: ['number', 'null'] },
+  },
+  required: ['scene', 'kind', 'subject', 'key', 'value', 'evidence'],
+}
+
+const archiveUseToolSchema = {
+  type: 'object',
+  properties: {
+    source: { type: 'string', description: '前文状态 ID' },
+    quote: { type: 'string', description: '本章依赖该状态的逐字原句' },
+  },
+  required: ['source', 'quote'],
+}
+
+const archiveProposalToolSchema = {
+  type: 'object',
+  properties: {
+    kind: { type: 'string', enum: ['character', 'lore'] },
+    mode: { type: 'string', enum: ['create', 'update'] },
+    reason: { type: 'string' },
+    evidence: { type: 'string' },
+    data: { type: 'object' },
+  },
+  required: ['kind', 'reason', 'data'],
+}
+
+const archiveSegmentToolSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: '可选：单轮归档场景 ID（s1, s2…）' },
+    start: { type: 'string', description: '该场开头逐字引文（直接复制前 10~25 字）' },
+    time: { type: 'string', description: '故事时间（日期、相对时间或“未知”）' },
+    pov: { type: 'string', description: '视角人物主名' },
+  },
+  required: ['start', 'time', 'pov'],
+}
+
+export function buildArchiveSegmentTool(
+  onSubmit: (raw: unknown) => { count: number },
+): AgentTool<any> {
+  return {
+    name: 'submit_scene_segments',
+    label: '提交场景切片',
+    description:
+      '直接提交本章的场景切分结果。仅在明确时间跳转、地点切换或视角切换处切分，提交成功后任务立即结束，无需再输出文本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        segments: {
+          type: 'array',
+          items: archiveSegmentToolSchema,
+          description: '按正文顺序排列的场景列表，第一项从正文首句开始',
+        },
+      },
+      required: ['segments'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      try {
+        const res = onSubmit(params?.segments ?? params)
+        return textResult({ ok: true, segments: res.count })
+      } catch (err) {
+        return textResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  }
+}
+
+export function buildArchiveBundleTool(
+  onSubmit: (raw: unknown) => { segments: number; facts: number },
+): AgentTool<any> {
+  return {
+    name: 'submit_archive_bundle',
+    label: '提交单轮归档结果',
+    description:
+      '一次性提交本章的场景切片（segments）、显著正史变化（facts）、前文引用（uses）与可选重要新资产（proposals）。提交成功后任务立即结束，无需再输出文本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        segments: { type: 'array', items: archiveSegmentToolSchema },
+        facts: { type: 'array', items: archiveFactToolSchema },
+        uses: { type: 'array', items: archiveUseToolSchema },
+        proposals: { type: 'array', items: archiveProposalToolSchema },
+      },
+      required: ['segments', 'facts'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      try {
+        const res = onSubmit(params)
+        return textResult({ ok: true, segments: res.segments, facts: res.facts })
+      } catch (err) {
+        return textResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  }
+}
+
+export function buildArchiveExtractionTool(
+  onSubmit: (raw: unknown) => { facts: number; proposals: number },
+): AgentTool<any> {
+  return {
+    name: 'submit_archive_extraction',
+    label: '提交分段归档结果',
+    description:
+      '直接提交当前片段提取的显著正史变化（facts）、前文依赖（uses）与可选重要新资产（proposals）。提交成功后任务立即结束，无需再输出文本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        facts: { type: 'array', items: archiveFactToolSchema },
+        uses: { type: 'array', items: archiveUseToolSchema },
+        proposals: { type: 'array', items: archiveProposalToolSchema },
+      },
+      required: ['facts'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      try {
+        const res = onSubmit(params)
+        return textResult({ ok: true, facts: res.facts, proposals: res.proposals })
+      } catch (err) {
+        return textResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  }
 }

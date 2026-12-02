@@ -82,10 +82,25 @@ const activeAnnotationId = ref('')
 const showStoryboardDrawer = ref(false)
 const confirmLogoutOpen = ref(false)
 const loggingOut = ref(false)
+const confirmAiReviewOpen = ref(false)
+const aiReviewSubmitting = ref(false)
 const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
-const activeV2GraphId = ref('')
+const activeV2GraphByChapter = ref<Record<string, string>>({})
+const activeV2GraphId = computed(() =>
+  detail.value ? (activeV2GraphByChapter.value[detail.value.id] ?? '') : '',
+)
+function setActiveChapterGraph(chapterId: string | undefined, graphId: string) {
+  if (!chapterId) return
+  if (graphId) {
+    activeV2GraphByChapter.value = { ...activeV2GraphByChapter.value, [chapterId]: graphId }
+  } else if (chapterId in activeV2GraphByChapter.value) {
+    const next = { ...activeV2GraphByChapter.value }
+    delete next[chapterId]
+    activeV2GraphByChapter.value = next
+  }
+}
 const pendingRevisionGraph = ref<WorkflowGraph | null>(null)
 const comparedDraft = ref<Draft | null>(null)
 const revisionModalGraph = ref<WorkflowGraph | null>(null)
@@ -553,6 +568,11 @@ function handleShortcut(e: KeyboardEvent) {
     return
   }
   if (!authed.value) return
+  if (e.key === 'Escape' && confirmAiReviewOpen.value && !aiReviewSubmitting.value) {
+    e.preventDefault()
+    confirmAiReviewOpen.value = false
+    return
+  }
   if (e.key === 'Escape' && confirmLogoutOpen.value && !loggingOut.value) {
     e.preventDefault()
     confirmLogoutOpen.value = false
@@ -793,6 +813,7 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
   localStorage.setItem('xuande.book', id)
   detail.value = undefined
   text.value = ''
+  activeV2GraphByChapter.value = {}
   if (!loadChapter && !chapter) return
   const first =
     chapter ??
@@ -836,11 +857,14 @@ async function loadChapterPendingRevision(bookId: string, chapterId: string) {
       `/books/${bookId}/workflows?chapter=${encodeURIComponent(chapterId)}&compact=1`,
     )
     if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
-    const latestRev = graphs.find(
-      (g) => g.kind === 'revise_local' || g.kind === 'revise_chapter' || (g.kind === 'draft_generate' && !g.summary?.appliedToDraft),
-    )
-    if (latestRev?.status === 'queued' || latestRev?.status === 'running') {
-      activeV2GraphId.value = latestRev.id
+    const activeGraph = graphs.find((g) => g.status === 'queued' || g.status === 'running')
+    if (activeGraph) {
+      setActiveChapterGraph(chapterId, activeGraph.id)
+    } else if (
+      activeV2GraphByChapter.value[chapterId] &&
+      !graphs.some((g) => g.id === activeV2GraphByChapter.value[chapterId])
+    ) {
+      setActiveChapterGraph(chapterId, '')
     }
     pendingRevisionGraph.value = graphs.find(g => isPendingRevisionGraph(g, text.value)) ?? null
   } catch {
@@ -1177,6 +1201,27 @@ function onAnnotationFilterChanged(f: AnnotationFilterMode) {
   annotationFilter.value = f
 }
 
+function requestAiReview() {
+  if (!text.value.trim() || aiReviewSubmitting.value) return
+  confirmAiReviewOpen.value = true
+}
+
+function cancelAiReview() {
+  if (aiReviewSubmitting.value) return
+  confirmAiReviewOpen.value = false
+}
+
+async function confirmAiReview() {
+  if (!text.value.trim() || aiReviewSubmitting.value) return
+  aiReviewSubmitting.value = true
+  try {
+    confirmAiReviewOpen.value = false
+    await triggerTopbarAiReview()
+  } finally {
+    aiReviewSubmitting.value = false
+  }
+}
+
 async function triggerTopbarAiReview() {
   if (!text.value.trim()) return
   chapterMode.value = 'prose'
@@ -1373,7 +1418,7 @@ async function startV2DraftGenerate(instruction = '') {
       'POST',
       { instruction, applyToDraft: true },
     )
-    activeV2GraphId.value = res.graphId
+    setActiveChapterGraph(detail.value.id, res.graphId)
     chapterMode.value = 'prose'
     assistantVisible.value = true
     mobilePane.value = '主编'
@@ -1399,7 +1444,7 @@ async function completeChapterV2() {
     viewFinalizedDiff.value = false
     if (res.graphId) {
       if (!bgArchivingChapters.value.includes(cid)) bgArchivingChapters.value.push(cid)
-      activeV2GraphId.value = res.graphId
+      setActiveChapterGraph(cid, res.graphId)
       notice('已确认本章完成！正史与人物/词条正在后台静默自动入库，可直接切换下一章写分镜。')
     } else {
       notice('已确认本章完成（定稿已落盘）')
@@ -2273,9 +2318,9 @@ function archiveRange() {
               </button>
               <button
                 type="button"
-                :disabled="!text.trim()"
+                :disabled="!text.trim() || aiReviewSubmitting"
                 title="手动召回 AI 连贯性与文学复审，刷新挂载批注"
-                @click="triggerTopbarAiReview"
+                @click="requestAiReview"
               >
                 <UiIcon name="review" />AI 复审
               </button>
@@ -2536,9 +2581,10 @@ function archiveRange() {
               @annotations-changed="onAnnotationsChanged"
               @filter-changed="onAnnotationFilterChanged"
               @active-changed="(id) => (activeAnnotationId = id)"
-              @graph-dispatched="(gid) => (activeV2GraphId = gid)"
+              @graph-dispatched="(gid) => setActiveChapterGraph(detail?.id, gid)"
               @revision-ready="handleRevisionReady"
               @open-revision="openRevisionModal"
+              @request-review="requestAiReview"
               @close="showAnnotationRail = false"
             />
           </div>
@@ -2664,7 +2710,7 @@ function archiveRange() {
           :chapter="detail"
           :model-ready="modelReady"
           :active-graph-id="activeV2GraphId"
-          @graph-dispatched="(gid) => (activeV2GraphId = gid)"
+          @graph-dispatched="(gid) => setActiveChapterGraph(detail?.id, gid)"
           @workflow-done="onV2WorkflowDone"
           @workflow-failed="onV2WorkflowFailed"
           @open-revision="openRevisionModal"
@@ -3013,6 +3059,55 @@ function archiveRange() {
                 <UiIcon name="check" />{{ applyingRevision ? '应用中…' : '确认应用修改' }}
               </button>
             </div>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="confirmAiReviewOpen && detail"
+        class="v2-confirm-modal-backdrop"
+        role="presentation"
+        @click.self="cancelAiReview"
+      >
+        <section
+          class="v2-confirm-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="ai-review-confirm-title"
+          aria-describedby="ai-review-confirm-desc"
+        >
+          <header class="v2-confirm-modal-head">
+            <h3 id="ai-review-confirm-title">确认启动 AI 复审</h3>
+            <button
+              type="button"
+              class="v2-icon-btn"
+              aria-label="关闭复审确认"
+              :disabled="aiReviewSubmitting"
+              @click="cancelAiReview"
+            >
+              <UiIcon name="x" />
+            </button>
+          </header>
+          <div id="ai-review-confirm-desc" class="v2-confirm-modal-body">
+            <p>
+              确定对章节「<strong>{{ detail.title }}</strong>」的正文发起 AI 复审吗？系统将并发调用连续性审稿与文学审稿（若有分镜则同步核对）并刷新挂载 AI 批注。
+            </p>
+            <p v-if="openAnnotationCount > 0" class="v2-confirm-modal-warn">
+              当前章节已有 {{ openAnnotationCount }} 条未处理批注。重新复审会刷新 AI 批注，你的手工批注将被保留；同时会消耗新一轮模型调用额度。
+            </p>
+          </div>
+          <footer class="v2-confirm-modal-foot">
+            <button type="button" :disabled="aiReviewSubmitting" @click="cancelAiReview">取消</button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="aiReviewSubmitting"
+              @click="confirmAiReview"
+            >
+              {{ aiReviewSubmitting ? '启动中…' : '确认启动复审' }}
+            </button>
           </footer>
         </section>
       </div>

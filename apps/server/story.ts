@@ -357,11 +357,11 @@ export const factSchema = z.object({
   kind: z.enum(kinds),
   subject: label,
   key: label,
-  value: label,
-  evidence: label,
-  topics: z.array(label).max(20),
-  certainty: z.enum(['explicit', 'uncertain', 'inferred']),
-  audience: z.enum(['visible', 'private']),
+  value: z.string().trim().min(1).max(600),
+  evidence: z.string().trim().min(1).max(600),
+  topics: z.array(label).max(20).default([]),
+  certainty: z.enum(['explicit', 'uncertain', 'inferred']).default('explicit'),
+  audience: z.enum(['visible', 'private']).default('visible'),
   action: z.enum(['set', 'end']).default('set'),
   windowDays: z.number().int().positive().max(365).nullable().default(null),
 })
@@ -370,8 +370,8 @@ export const manualFactSchema = z.object({
   kind: z.enum(kinds),
   subject: label,
   key: label,
-  value: label,
-  evidence: z.string().trim().max(400).default('作者手动登记'),
+  value: z.string().trim().min(1).max(600),
+  evidence: z.string().trim().max(600).default('作者手动登记'),
   topics: z.array(label).max(20).default([]),
   certainty: z.enum(['explicit', 'uncertain', 'inferred']).default('explicit'),
   audience: z.enum(['visible', 'private']).default('visible'),
@@ -384,14 +384,222 @@ export const factUpdateSchema = z.object({
   kind: z.enum(kinds).optional(),
   subject: label.optional(),
   key: label.optional(),
-  value: label.optional(),
-  evidence: z.string().trim().min(1).max(400).optional(),
+  value: z.string().trim().min(1).max(600).optional(),
+  evidence: z.string().trim().min(1).max(600).optional(),
   topics: z.array(label).max(20).optional(),
   audience: z.enum(['visible', 'private']).optional(),
   action: z.enum(['set', 'end']).optional(),
   windowDays: z.number().int().positive().max(365).nullable().optional(),
 })
 export type Fact = z.infer<typeof factSchema>
+
+function clampText(val: unknown, maxLen: number): string {
+  if (val === null || val === undefined) return ''
+  const s = String(val).trim()
+  if (s.length <= maxLen) return s
+  return s.slice(0, maxLen).trim()
+}
+
+function clampEvidence(val: unknown, maxLen = 400): string {
+  if (val === null || val === undefined) return ''
+  const s = String(val).trim()
+  if (s.length <= maxLen) return s
+  // Cut at a natural sentence/clause boundary inside maxLen so the prefix remains verbatim in source text.
+  const head = s.slice(0, maxLen)
+  const lastPunct = Math.max(
+    head.lastIndexOf('。'),
+    head.lastIndexOf('！'),
+    head.lastIndexOf('？'),
+    head.lastIndexOf('；'),
+    head.lastIndexOf('\n'),
+  )
+  if (lastPunct >= 24) return head.slice(0, lastPunct + 1).trim()
+  return head.trim()
+}
+
+function normalizeFactKind(val: unknown): (typeof kinds)[number] | null {
+  const s = String(val ?? '').trim().toLowerCase()
+  if ((kinds as readonly string[]).includes(s)) return s as (typeof kinds)[number]
+  if (s === 'temp' || s === 'short_term' || /短期/.test(s)) return 'temporary'
+  if (s === 'state' || s === 'status' || /状态|伤病/.test(s)) return 'condition'
+  if (s === 'item' || s === 'prop' || /物品|道具|持有/.test(s)) return 'possession'
+  if (s === 'secret' || s === 'info' || /认知|情报|知晓/.test(s)) return 'knowledge'
+  if (s === 'reveal' || /披露|揭晓/.test(s)) return 'disclosure'
+  if (s === 'action' || s === 'pending_action' || /未完|悬念/.test(s)) return 'open_action'
+  if (/事件/.test(s)) return 'event'
+  return null
+}
+
+function normalizeArchiveFactObject(raw: unknown, allowSceneAlias: boolean): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const kind = normalizeFactKind(r.kind)
+  if (!kind) return null
+  const subject = clampText(r.subject, 120)
+  const key = clampText(r.key, 120)
+  const value = clampText(r.value, 600)
+  const evidence = clampEvidence(r.evidence, 600)
+  if (!subject || !key || !value || !evidence) return null
+  const sceneRaw = clampText(r.scene, 64)
+  const scene = allowSceneAlias ? sceneRaw || 's1' : sceneRaw
+  if (!scene) return null
+  const topics = normalizeStringList(r.topics, 20).map((t) => t.slice(0, 80))
+  const certRaw = String(r.certainty ?? 'explicit').trim().toLowerCase()
+  const certainty =
+    certRaw === 'uncertain' || certRaw === 'inferred' || certRaw === 'explicit'
+      ? certRaw
+      : 'explicit'
+  const audRaw = String(r.audience ?? 'visible').trim().toLowerCase()
+  const audience = audRaw === 'private' ? 'private' : 'visible'
+  const actRaw = String(r.action ?? 'set').trim().toLowerCase()
+  const action = actRaw === 'end' ? 'end' : 'set'
+  let windowDays: number | null = null
+  if (r.windowDays !== null && r.windowDays !== undefined && r.windowDays !== '') {
+    const n = Math.round(Number(r.windowDays))
+    if (Number.isFinite(n) && n >= 1) windowDays = Math.min(365, n)
+  }
+  return {
+    scene,
+    kind,
+    subject,
+    key,
+    value,
+    evidence,
+    topics,
+    certainty,
+    audience,
+    action,
+    windowDays,
+  }
+}
+
+const tolerantSegmentItemSchema = z.preprocess((raw) => {
+  if (!raw || typeof raw !== 'object') return raw
+  const r = raw as Record<string, unknown>
+  const idVal = clampText(r.id, 64)
+  return {
+    ...(idVal ? { id: idVal } : {}),
+    start: clampText(r.start, 240),
+    time: clampText(r.time ?? '未知', 120) || '未知',
+    pov: clampText(r.pov ?? '未知', 120) || '未知',
+  }
+}, z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  start: label,
+  time: z.string().max(120),
+  pov: label,
+}))
+
+const safeUsesSchema = z
+  .array(z.unknown())
+  .max(500)
+  .transform((items) =>
+    items.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const r = item as Record<string, unknown>
+      const source = clampText(r.source, 240)
+      const quote = clampEvidence(r.quote, 400)
+      return source && quote ? [{ source, quote }] : []
+    }),
+  )
+
+const safeProposalsSchema = z
+  .array(z.unknown())
+  .max(40)
+  .transform((items) =>
+    items.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const r = item as Record<string, unknown>
+      const normalized = {
+        ...r,
+        reason: clampText(r.reason ?? '正文出现新设定', 600) || '正文出现新设定',
+        evidence: clampEvidence(r.evidence ?? '', 400),
+      }
+      const parsed = proposalItemSchema.safeParse(normalized)
+      return parsed.success ? [parsed.data] : []
+    }),
+  )
+
+const singlePassFactSchema = factSchema.extend({
+  scene: z.string().trim().min(1).max(64).default('s1'),
+})
+
+function parseNormalizedFactsArray(rawList: unknown, allowSceneAlias: boolean): Fact[] {
+  if (!Array.isArray(rawList)) {
+    throw new Error('facts 必须是 JSON 数组')
+  }
+  const schema = allowSceneAlias ? singlePassFactSchema : factSchema
+  const out: Fact[] = []
+  let firstErr: unknown = null
+  for (const item of rawList.slice(0, 500)) {
+    const norm = normalizeArchiveFactObject(item, allowSceneAlias)
+    const parsed = schema.safeParse(norm ?? item)
+    if (parsed.success) {
+      out.push(parsed.data as Fact)
+    } else if (!firstErr) {
+      firstErr = parsed.error
+    }
+  }
+  if (rawList.length > 0 && out.length === 0 && firstErr) {
+    throw firstErr
+  }
+  return out
+}
+
+export function parseArchiveSegments(raw: unknown) {
+  const arr =
+    Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).segments)
+        ? (raw as Record<string, unknown>).segments
+        : raw
+  return z.array(tolerantSegmentItemSchema).min(1).max(100).parse(arr)
+}
+
+export function parseArchiveFacts(raw: unknown): Fact[] {
+  const list =
+    Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).facts)
+        ? (raw as Record<string, unknown>).facts
+        : raw
+  return parseNormalizedFactsArray(list, false)
+}
+
+export function parseArchiveAnswer(raw: unknown): {
+  facts: Fact[]
+  uses: { source: string; quote: string }[]
+  proposals: ProposalItem[]
+} {
+  if (Array.isArray(raw)) {
+    return { facts: parseNormalizedFactsArray(raw, false), uses: [], proposals: [] }
+  }
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('归档结果必须是包含 facts 的 JSON 对象')
+  }
+  const obj = raw as Record<string, unknown>
+  const facts = Array.isArray(obj.facts) ? parseNormalizedFactsArray(obj.facts, false) : []
+  const uses = Array.isArray(obj.uses) ? safeUsesSchema.parse(obj.uses) : []
+  const proposals = Array.isArray(obj.proposals) ? safeProposalsSchema.parse(obj.proposals) : []
+  return { facts, uses, proposals }
+}
+
+export function parseCombinedArchiveAnswer(raw: unknown): {
+  segments: z.infer<typeof tolerantSegmentItemSchema>[]
+  facts: Fact[]
+  uses: { source: string; quote: string }[]
+  proposals: ProposalItem[]
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('单轮归档结果必须是包含 segments 与 facts 的 JSON 对象')
+  }
+  const obj = raw as Record<string, unknown>
+  const segments = z.array(tolerantSegmentItemSchema).min(1).max(100).parse(obj.segments)
+  const facts = Array.isArray(obj.facts) ? parseNormalizedFactsArray(obj.facts, true) : []
+  const uses = Array.isArray(obj.uses) ? safeUsesSchema.parse(obj.uses) : []
+  const proposals = Array.isArray(obj.proposals) ? safeProposalsSchema.parse(obj.proposals) : []
+  return { segments, facts, uses, proposals }
+}
 export type RecordFact = Fact & {
   id: string
   chapter: string
@@ -411,7 +619,7 @@ export function buildAliasMap(characters: Pick<CharacterProfile, 'name' | 'alias
   return canonical
 }
 export const factFormat =
-  'JSON 数组，每项 {scene:场景UUID,kind:temporary|condition|possession|knowledge|disclosure|event|open_action,subject:人物或读者,key:同一状态稳定的简短名称,value:当前状态,evidence:本次所给场景中的逐字引文(不超过240字),topics:[相关动作、目标关键词],certainty:explicit|inferred|uncertain,audience:visible|private,action:set|end,windowDays:天数或null}。仅提炼影响后续连续性的显著变化，忽略纯氛围描写与琐碎日常动作。普通小伤标 temporary 并给出短期叙事相关窗口，例如 3 天；窗口仅用于选择材料。人物认知标 private，读者已知标 disclosure。只有正文明确支持的事实用 explicit。不要从计划提取事实。'
+  'JSON 数组，每项 {scene:场景UUID,kind:temporary|condition|possession|knowledge|disclosure|event|open_action,subject:人物或读者,key:同一状态稳定的简短名称(不超过20字),value:当前状态(简洁概括),evidence:本次所给场景中的简短逐字引文(10~80字，不超过200字),topics:[相关动作、目标关键词],certainty:explicit|inferred|uncertain,audience:visible|private,action:set|end,windowDays:天数或null}。仅提炼影响后续连续性的显著变化，忽略纯氛围描写与琐碎日常动作。普通小伤标 temporary 并给出短期叙事相关窗口，例如 3 天；窗口仅用于选择材料。人物认知标 private，读者已知标 disclosure。只有正文明确支持的事实用 explicit。不要从计划提取事实。'
 const digits: Record<string, number> = {
   一: 1,
   二: 2,

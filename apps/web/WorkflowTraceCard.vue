@@ -86,7 +86,10 @@ function closeStream() {
 function connect(gid: string) {
   closeStream()
   notifiedTerminal = false
-  if (!gid || !props.bookId) return
+  if (!gid || !props.bookId) {
+    graph.value = null
+    return
+  }
   if (props.initialGraph && props.initialGraph.id === gid) {
     graph.value = props.initialGraph
     // Already finished: render immediately without opening an unnecessary EventSource SSE connection.
@@ -94,6 +97,8 @@ function connect(gid: string) {
       notifiedTerminal = true
       return
     }
+  } else if (graph.value?.id !== gid) {
+    graph.value = null
   }
   unsubscribeStream = subscribeWorkflowGraph(props.bookId, gid, (data) => {
     graph.value = data

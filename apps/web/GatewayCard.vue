@@ -83,7 +83,10 @@ async function remove() {
       </div>
     </header>
     <p class="entry-address">{{ entry.url }}</p>
-    <dl><dt>默认协议</dt><dd>{{ protocolNames[entry.protocol] }}</dd></dl>
+    <dl>
+      <dt>默认协议</dt><dd>{{ protocolNames[entry.protocol] }}</dd>
+      <dt>最大并发</dt><dd>{{ entry.maxConcurrency ?? 3 }} 路</dd>
+    </dl>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
   </article>
   <button v-else ref="opener" class="entry-add" @click="edit"><UiIcon name="plus"/>新增网关</button>

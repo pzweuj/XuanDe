@@ -345,11 +345,19 @@ export interface PiActivityUpdate {
   log?: PiActivityLogItem
 }
 
+export class ThinkingOverflowError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ThinkingOverflowError'
+  }
+}
+
 export interface RunAgentOptions<T = string> {
   delta?: (s: string) => void
   maxTokens?: number
   timeoutSec?: number
   thinkingLevel?: ThinkingLevel
+  maxThinkingChars?: number
   temperature?: number
   cacheRetention?: CacheRetention
   sessionId?: string
@@ -357,6 +365,7 @@ export interface RunAgentOptions<T = string> {
   tools?: AgentTool<any>[]
   maxTurns?: number
   allowEmptyWithTools?: boolean
+  shouldStopAfterTools?: () => boolean
   retryBackoffMs?: number[]
   onToolEvent?: (evt: {
     phase: 'start' | 'end'
@@ -478,7 +487,12 @@ export async function runAgent<T = string>(
   let lastStopReason = ''
   let hadThinking = false
   let thinkingChars = 0
+  let turnThinkingChars = 0
   let outputChars = 0
+  let turnOutputChars = 0
+  let turnToolCalled = false
+  let thinkingOverflowTriggered = false
+  let thinkingOverflowCount = 0
   let thinkingBuf = ''
   let lastEmitAt = 0
   let loggedThinking = false
@@ -536,6 +550,7 @@ export async function runAgent<T = string>(
     },
     finishTurn: (turn) => {
       turns++
+      if (options.shouldStopAfterTools?.()) return { action: 'end' }
       if (!repairing && turn.toolResults.length > 0 && turns < maxTurns) return undefined
       return { action: 'end' }
     },
@@ -546,6 +561,9 @@ export async function runAgent<T = string>(
       turnText = ''
       lastStopReason = ''
       hadThinking = false
+      turnThinkingChars = 0
+      turnOutputChars = 0
+      turnToolCalled = false
       loggedThinking = false
       loggedStreaming = false
       emitProgress('connecting', true)
@@ -556,6 +574,7 @@ export async function runAgent<T = string>(
       const delta = event.assistantMessageEvent.delta
       turnText += delta
       outputChars += delta.length
+      turnOutputChars += delta.length
       if (!repairing) options.delta?.(delta)
       if (!loggedStreaming) {
         loggedStreaming = true
@@ -574,6 +593,7 @@ export async function runAgent<T = string>(
       hadThinking = true
       const td = event.assistantMessageEvent.delta ?? ''
       thinkingChars += td.length
+      turnThinkingChars += td.length
       thinkingBuf = (thinkingBuf + td).slice(-400)
       if (!loggedThinking) {
         loggedThinking = true
@@ -584,6 +604,20 @@ export async function runAgent<T = string>(
         })
       } else {
         emitProgress('thinking')
+      }
+      const thinkingCap = options.maxThinkingChars
+        ? Math.round(options.maxThinkingChars * (thinkingOverflowCount > 0 ? 1.5 : 1))
+        : 0
+      if (
+        thinkingCap > 0 &&
+        !thinkingOverflowTriggered &&
+        turnThinkingChars >= thinkingCap &&
+        turnOutputChars === 0 &&
+        !turnToolCalled &&
+        !repairing
+      ) {
+        thinkingOverflowTriggered = true
+        agent.abort()
       }
     } else if (event.type === 'message_end') {
       const msg = event.message as any
@@ -620,6 +654,7 @@ export async function runAgent<T = string>(
         })
       }
     } else if (event.type === 'tool_execution_start') {
+      turnToolCalled = true
       pendingArgs.set(event.toolCallId, event.args)
       options.onToolEvent?.({
         phase: 'start',
@@ -670,6 +705,10 @@ export async function runAgent<T = string>(
   const isMaxTokensLimitErr = (msg: string) =>
     /max_tokens|max_output_tokens|max_completion_tokens/i.test(msg) &&
     /exceed|limit|too large|maximum|invalid|must be|range|less than|<=|at most/i.test(msg)
+  const isUnsupportedToolsErr = (msg: string) =>
+    /(does not support|not supported|unsupported|unknown|invalid).*tools?\b|tools?.*(not supported|unsupported)|function.?call.*(not supported|unsupported)/i.test(
+      msg,
+    )
 
   const syncAgentModel = () => {
     ;({ cm, rm } = makeModels(activeThinking !== 'off'))
@@ -746,6 +785,32 @@ export async function runAgent<T = string>(
         promptErr = err instanceof Error ? err.message : String(err)
         lastThrownErr = promptErr
       }
+      if (thinkingOverflowTriggered) {
+        thinkingOverflowTriggered = false
+        thinkingOverflowCount++
+        if (thinkingOverflowCount === 1 && !bounded.aborted) {
+          const prevThinking = activeThinking
+          activeThinking = 'off'
+          syncAgentModel()
+          emitProgress('repairing', true, {
+            at: Date.now(),
+            kind: 'repair',
+            text:
+              prevThinking === 'off'
+                ? `思考字数超过止损上限（${turnThinkingChars.toLocaleString()} 字），已重置并切换极简直出重试`
+                : `思考字数超过止损上限（${turnThinkingChars.toLocaleString()} 字），已自动降级思考（${prevThinking} → off）并重试`,
+          })
+          agent.reset()
+          const base = retryOpts.resetFallbackPrompt ?? initialPrompt
+          currentPrompt =
+            base +
+            '\n\n【紧急止损指令】上一轮内部思考过长已被自动中断。严禁长篇推演或逐句复述原文，请直接调用提交工具或立即输出最精炼的合法紧凑 JSON（仅保留最核心的显著变化）。'
+          continue
+        }
+        throw new ThinkingOverflowError(
+          `模型思考字数持续超限（已思考 ${thinkingChars.toLocaleString()} 字仍未输出有效内容），已提前止损避免超时`,
+        )
+      }
       const hasStreamedToCaller = Boolean(options.delta && turnText.trim())
       const canRetry =
         attempt < 3 &&
@@ -756,6 +821,17 @@ export async function runAgent<T = string>(
       if (!canRetry) break
 
       const errMsg = promptErr
+      if (agent.state.tools.length > 0 && isUnsupportedToolsErr(errMsg)) {
+        agent.state.tools = []
+        emitProgress('repairing', true, {
+          at: Date.now(),
+          kind: 'retry',
+          text: '当前网关或模型不支持工具调用，自动切换为纯文本 JSON 输出重试',
+        })
+        agent.reset()
+        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        continue
+      }
       if (activeThinking !== 'off' && isUnsupportedReasoningErr(errMsg)) {
         const prevThinking = activeThinking
         activeThinking = prevThinking === 'minimal' ? 'low' : 'off'
@@ -841,6 +917,11 @@ export async function runAgent<T = string>(
         resetFallbackPrompt: retryPrompt,
         allowRetryWithTools: true,
       })
+    }
+
+    if (options.shouldStopAfterTools?.()) {
+      const data = options.validate ? options.validate(turnText) : (turnText as unknown as T)
+      return { text: turnText, data, toolTrace, usage }
     }
 
     if (!turnText.trim() && !(options.allowEmptyWithTools && toolTrace.length > 0)) {
