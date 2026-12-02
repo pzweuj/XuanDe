@@ -74,6 +74,8 @@ const chapterAnnotations = ref<AnnotationItem[]>([])
 const annotationFilter = ref<AnnotationFilterMode>('all')
 const activeAnnotationId = ref('')
 const showStoryboardDrawer = ref(false)
+const confirmLogoutOpen = ref(false)
+const loggingOut = ref(false)
 const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
@@ -268,9 +270,9 @@ function changeUrl(path: string, replace = false) {
 }
 function showPage(page: string, autoLoadChapter = true) {
   if (workPage.value !== page) returnToOverview.value = workPage.value === '作品总览' && !!page
-  if (page && settingsPage.value) {
+  if (settingsPage.value) {
     settingsPage.value = false
-    changeUrl('/')
+    if (page) changeUrl('/')
   }
   if (!page || (new URLSearchParams(location.search).get('view') === 'notes' && page !== '作品设定'))
     changeUrl(bookPath('manuscript'))
@@ -423,6 +425,11 @@ function handleShortcut(e: KeyboardEvent) {
     return
   }
   if (!authed.value) return
+  if (e.key === 'Escape' && confirmLogoutOpen.value && !loggingOut.value) {
+    e.preventDefault()
+    confirmLogoutOpen.value = false
+    return
+  }
   const mod = e.ctrlKey || e.metaKey
   if (!mod) return
   if (e.key.toLowerCase() === 'k' && book.value) {
@@ -591,12 +598,29 @@ async function login() {
     caught(e)
   }
 }
-async function logout() {
-  await flushIfNeeded()
-  await api('/logout', 'POST')
-  signedOut()
+function requestLogout() {
+  confirmLogoutOpen.value = true
+}
+function cancelLogout() {
+  if (loggingOut.value) return
+  confirmLogoutOpen.value = false
+}
+async function confirmLogout() {
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    await flushIfNeeded()
+    await api('/logout', 'POST')
+    confirmLogoutOpen.value = false
+    signedOut()
+  } catch (e) {
+    caught(e)
+  } finally {
+    loggingOut.value = false
+  }
 }
 function signedOut() {
+  confirmLogoutOpen.value = false
   noteDrafts.clear()
   authed.value = false
   book.value = undefined
@@ -1542,7 +1566,7 @@ function archiveRange() {
         <img src="/xuande-icon.png" width="28" height="28" alt="" />
         <strong>Xuan<span>De</span></strong>
       </div>
-      <section v-show="!settingsPage" class="library book-switch">
+      <section class="library book-switch">
         <div class="library-title">
           <h2>当前作品</h2>
           <button class="icon" title="新建作品" aria-label="新建作品" @click="nameItem('新建作品')">
@@ -1552,7 +1576,7 @@ function archiveRange() {
         <button
           v-if="book"
           class="current-book-card"
-          :class="{ current: workPage === '我的书架' }"
+          :class="{ current: !settingsPage && workPage === '我的书架' }"
           aria-label="打开我的书架切换作品"
           @click="openBookshelf"
         >
@@ -1570,7 +1594,7 @@ function archiveRange() {
         <button
           v-else
           class="current-book-card"
-          :class="{ current: workPage === '我的书架' }"
+          :class="{ current: !settingsPage && workPage === '我的书架' }"
           @click="openBookshelf"
         >
           <span class="cbc-top">
@@ -1582,7 +1606,7 @@ function archiveRange() {
         <div v-if="book" class="v2-book-quick-links">
           <button
             type="button"
-            :class="{ current: workPage === '立项蓝图' }"
+            :class="{ current: !settingsPage && workPage === '立项蓝图' }"
             title="总大纲 + 卷数 + 章数，由主编与策划分批接力生成全书卷章与每章小纲"
             @click="showPage('立项蓝图')"
           >
@@ -1590,7 +1614,7 @@ function archiveRange() {
           </button>
           <button
             type="button"
-            :class="{ current: workPage === '作品总览' }"
+            :class="{ current: !settingsPage && workPage === '作品总览' }"
             @click="overview"
           >
             <UiIcon name="layers" />作品总览
@@ -1598,13 +1622,7 @@ function archiveRange() {
         </div>
       </section>
 
-      <nav v-if="settingsPage" class="nav-group" aria-label="返回">
-        <button @click="navigateSettings(false)">
-          <UiIcon name="write" />返回工作台
-        </button>
-      </nav>
-
-      <section v-if="book && !settingsPage" class="library book-contents">
+      <section v-if="book" class="library book-contents">
         <div class="split-title">
           <h3>卷章目录 <small v-if="book.chapters.length" class="toc-count" aria-hidden="true">{{ book.chapters.length }}</small></h3>
           <div class="v2-toc-head-ops">
@@ -1650,7 +1668,7 @@ function archiveRange() {
             v-for="ch in group.chapters"
             :key="ch.id"
             class="chapter"
-            :class="{ selected: !workPage && detail?.id === ch.id }"
+            :class="{ selected: !settingsPage && !workPage && detail?.id === ch.id }"
             :title="chapterStateTitle(ch)"
             @click="selectChapter(ch.id)"
           >
@@ -1665,7 +1683,7 @@ function archiveRange() {
         </div>
       </section>
 
-      <nav v-if="book && !settingsPage" class="nav-group v2-assets-nav" aria-label="文学资产">
+      <nav v-if="book" class="nav-group v2-assets-nav" aria-label="文学资产">
         <h2 class="v2-assets-desktop-title">文学资产</h2>
         <div class="v2-assets-mobile-head">
           <button
@@ -1792,7 +1810,7 @@ function archiveRange() {
           </template>
         </div>
         <span v-if="message" class="workspace-status" role="status">{{ message }}</span>
-        <button class="exit-button" aria-label="退出" title="退出登录" @click="logout">
+        <button class="exit-button" aria-label="退出" title="退出登录" @click="requestLogout">
           <UiIcon name="exit" />
         </button>
       </header>
@@ -1804,6 +1822,7 @@ function archiveRange() {
         @notice="notice"
         @changed="modelReady = $event"
         @switch-tab="navigateSettings(true, $event)"
+        @back="navigateSettings(false)"
       />
 
       <BookOverview
@@ -2728,6 +2747,53 @@ function archiveRange() {
                 <UiIcon name="check" />{{ applyingRevision ? '应用中…' : '确认应用修改' }}
               </button>
             </div>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="confirmLogoutOpen"
+        class="v2-confirm-modal-backdrop"
+        role="presentation"
+        @click.self="cancelLogout"
+      >
+        <section
+          class="v2-confirm-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="logout-confirm-title"
+          aria-describedby="logout-confirm-desc"
+        >
+          <header class="v2-confirm-modal-head">
+            <h3 id="logout-confirm-title">确认退出登录</h3>
+            <button
+              type="button"
+              class="v2-icon-btn"
+              aria-label="关闭退出确认"
+              :disabled="loggingOut"
+              @click="cancelLogout"
+            >
+              <UiIcon name="x" />
+            </button>
+          </header>
+          <div id="logout-confirm-desc" class="v2-confirm-modal-body">
+            <p>退出后需重新输入作者密码才能进入工作台，未保存的章节工作稿会在退出前自动保存。</p>
+            <p v-if="notesChanged" class="v2-confirm-modal-warn">
+              当前「作品设定」存在未保存修改，直接退出将会丢失这些未保存内容。
+            </p>
+          </div>
+          <footer class="v2-confirm-modal-foot">
+            <button type="button" :disabled="loggingOut" @click="cancelLogout">取消</button>
+            <button
+              type="button"
+              class="v2-confirm-danger"
+              :disabled="loggingOut"
+              @click="confirmLogout"
+            >
+              {{ loggingOut ? '退出中…' : '确认退出' }}
+            </button>
           </footer>
         </section>
       </div>

@@ -4325,6 +4325,75 @@ summary {
   flex-shrink: 0;
 }
 
+/* Compact Confirmation Modal */
+.v2-confirm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(20, 18, 15, 0.48);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.v2-confirm-modal {
+  width: min(440px, 100%);
+  background: var(--sheet);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 18px 48px rgba(15, 13, 10, 0.24);
+  overflow: hidden;
+}
+.v2-confirm-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+}
+.v2-confirm-modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.v2-confirm-modal-body {
+  padding: 16px 18px;
+  display: grid;
+  gap: 10px;
+}
+.v2-confirm-modal-body p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.v2-confirm-modal-warn {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #e6cbc7;
+  background: #fdf6f5;
+  color: #8b3329 !important;
+  font-size: 13px !important;
+}
+.v2-confirm-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+.v2-confirm-danger {
+  background: #9e372c;
+  border-color: #9e372c;
+  color: #fff;
+}
+.v2-confirm-danger:hover:not(:disabled) {
+  background: #812a21;
+  border-color: #812a21;
+}
+
 /* Mobile Annotation Card-Deck Modal */
 .v2-ar-modal-backdrop {
   position: fixed;

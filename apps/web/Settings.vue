@@ -8,6 +8,7 @@ const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
   switchTab: [tab: 'agents' | 'models']
+  back: []
 }>()
 const data = ref<{
   gateways: GatewayEntry[]
@@ -102,10 +103,13 @@ async function openNewGateway() {
         <h1>{{ pageTitles[tab] }}</h1>
         <span class="count" v-if="data.agents">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
       </div>
-      <div class="actions" v-if="tab === 'agents' && data.agents">
-        <span class="change-state" v-if="prompts[selected] !== data.agents[selected].prompt">有未保存修改</span>
-        <button @click="savePrompt(true)"><UiIcon name="reset" />恢复内置提示词</button>
-        <button class="primary" :disabled="!prompts[selected]?.trim() || prompts[selected] === data.agents[selected].prompt" @click="savePrompt()"><UiIcon name="save" />保存角色提示词</button>
+      <div class="actions">
+        <span class="change-state" v-if="tab === 'agents' && data.agents && prompts[selected] !== data.agents[selected].prompt">有未保存修改</span>
+        <button type="button" @click="emit('back')"><UiIcon name="write" />返回工作台</button>
+        <template v-if="tab === 'agents' && data.agents">
+          <button type="button" @click="savePrompt(true)"><UiIcon name="reset" />恢复内置提示词</button>
+          <button type="button" class="primary" :disabled="!prompts[selected]?.trim() || prompts[selected] === data.agents[selected].prompt" @click="savePrompt()"><UiIcon name="save" />保存角色提示词</button>
+        </template>
       </div>
     </header>
     <div v-if="data.agents" v-show="tab === 'models'" class="models-sections">
@@ -211,7 +215,7 @@ async function openNewGateway() {
 .setup-banner-copy strong { display:block; font-size:14px; color:#6b460f; }
 .setup-banner-copy p { margin:2px 0 0; font-size:12.5px; color:#7c5e2c; }
 .page-head,.heading-group,.config-section-title { display:flex; align-items:center; gap:14px; }
-.page-head { border-bottom:1px solid var(--line); justify-content:space-between; padding-bottom:16px; margin-bottom:24px; }
+.page-head { border-bottom:1px solid var(--line); justify-content:space-between; flex-wrap:wrap; padding-bottom:16px; margin-bottom:24px; }
 .page-head h1 { font-size:22px; margin:0; }
 .count,.change-state,.card-head p,.role-head p,.config-section-head p { font-size:13px; color:var(--muted); }
 .models-sections { display:grid; gap:32px; }
@@ -245,7 +249,9 @@ async function openNewGateway() {
 }
 @media(max-width:850px) {
   .settings-page { padding:20px 16px 32px; }
-  .page-head { align-items:flex-start; flex-wrap:wrap; margin-bottom:18px; }
+  .page-head { align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
+  .page-head .actions { gap:6px; }
+  .page-head .actions button { padding:5px 10px; font-size:12.5px; }
   .role-workspace { grid-template-columns:minmax(0,1fr); }
   .role-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; }
   .role-list h2 { grid-column:1/-1; }
