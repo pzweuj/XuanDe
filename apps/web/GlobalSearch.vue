@@ -182,4 +182,22 @@ onMounted(async () => {
   color: var(--muted);
   line-height: 1.6;
 }
+@media (max-width: 700px) {
+  .search-box {
+    padding: 4px 6px 4px 10px;
+    gap: 6px;
+  }
+  .search-box input {
+    min-width: 0;
+    font-size: 13.5px;
+  }
+  .search-box button {
+    flex: none;
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+}
 </style>

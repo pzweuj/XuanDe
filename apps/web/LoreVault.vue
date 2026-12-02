@@ -192,7 +192,15 @@ async function remove(entry: LoreEntry) {
         </div>
         <div class="asset-toolbar-right">
           <input v-model="query" class="search-input" type="search" placeholder="检索词条名、别名或内容…" aria-label="检索词条" />
-          <button class="primary" @click="edit()"><UiIcon name="plus" />新增词条</button>
+          <button
+            type="button"
+            class="primary asset-create-btn"
+            aria-label="新增词条"
+            title="新增词条"
+            @click="edit()"
+          >
+            <UiIcon name="plus" />
+          </button>
         </div>
       </div>
 
@@ -343,5 +351,26 @@ async function remove(entry: LoreEntry) {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+@media (max-width: 700px) {
+  .lore-vault {
+    gap: 12px;
+  }
+  .lore-card header {
+    padding: 10px 12px 4px 14px;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .lore-card h3 {
+    margin: 2px 14px 4px;
+    font-size: 16.5px;
+  }
+  .alias-line,
+  .lore-card .excerpt {
+    margin-inline: 14px;
+  }
+  .card-tags {
+    margin-inline: 14px;
+  }
 }
 </style>

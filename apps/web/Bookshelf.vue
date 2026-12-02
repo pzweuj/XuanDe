@@ -11,6 +11,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   select: [id: string]
   create: []
+  reviewPending: [id: string]
 }>()
 
 const query = ref('')
@@ -42,21 +43,27 @@ function progressPct(b: BookSummary) {
       </div>
       <div class="shelf-tools">
         <input
-          v-if="books.length > 2"
+          v-if="books.length > 0"
           v-model="query"
           type="search"
           class="shelf-search"
           aria-label="筛选作品"
           placeholder="搜索书名、题材或简介…"
         />
-        <button class="primary" @click="emit('create')">
-          <UiIcon name="plus" />新建作品
+        <button
+          type="button"
+          class="primary shelf-create-btn"
+          aria-label="新建作品"
+          title="新建作品"
+          @click="emit('create')"
+        >
+          <UiIcon name="plus" />
         </button>
       </div>
     </header>
 
     <div v-if="!books.length" class="asset-empty">
-      书架还是空的。点击右上角「新建作品」，开始你的第一部长篇或短篇创作。
+      书架还是空的。点击右上角「＋」新建作品，开始你的第一部长篇或短篇创作。
     </div>
     <div v-else-if="!filtered.length" class="asset-empty">
       没有找到匹配「{{ query }}」的作品。
@@ -101,7 +108,7 @@ function progressPct(b: BookSummary) {
             </div>
             <div>
               <dt>章节</dt>
-              <dd>{{ b.chapterCount ?? 0 }} 章（{{ b.finalizedCount ?? 0 }} 定稿）</dd>
+              <dd>{{ b.chapterCount ?? 0 }} 章 · {{ b.finalizedCount ?? 0 }} 定稿</dd>
             </div>
             <div>
               <dt>资产</dt>
@@ -110,9 +117,21 @@ function progressPct(b: BookSummary) {
           </dl>
 
           <footer class="shelf-foot">
-            <span v-if="b.pendingFacts" class="shelf-pending">{{ b.pendingFacts }} 条待核对</span>
-            <span v-else class="muted">状态平稳</span>
             <button
+              v-if="b.pendingFacts"
+              type="button"
+              class="shelf-pending-btn"
+              title="点击前往该书正史台账处理待核对记录"
+              @click="emit('reviewPending', b.id)"
+            >
+              <UiIcon name="clock" />
+              <span>{{ b.pendingFacts }} 条待核对</span>
+              <UiIcon name="chevron-right" />
+            </button>
+            <span v-else class="shelf-steady muted">状态平稳</span>
+            <button
+              type="button"
+              class="shelf-open-btn"
               :class="b.id === currentId ? '' : 'primary'"
               @click="emit('select', b.id)"
             >
@@ -134,36 +153,53 @@ function progressPct(b: BookSummary) {
 .bookshelf {
   max-width: 1320px;
   display: grid;
-  gap: 20px;
+  gap: 16px;
 }
 .shelf-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px 14px;
 }
 .shelf-summary {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 13px;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .shelf-tools {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
 }
 .shelf-search {
-  width: 240px;
+  width: 260px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 9px;
   background: var(--sheet);
+  font-size: 13.5px;
+}
+.shelf-create-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 9px;
+  flex: none;
+  justify-content: center;
+}
+.shelf-create-btn .ui-icon {
+  width: 18px;
+  height: 18px;
 }
 .shelf-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
   align-items: stretch;
 }
 .shelf-card {
@@ -185,7 +221,7 @@ function progressPct(b: BookSummary) {
   box-shadow: 0 4px 16px rgba(36, 75, 102, 0.1);
 }
 .shelf-spine {
-  width: 6px;
+  width: 5px;
   flex: none;
   background: #d9d1c3;
 }
@@ -195,16 +231,16 @@ function progressPct(b: BookSummary) {
 .shelf-body {
   flex: 1;
   min-width: 0;
-  padding: 18px 20px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 .shelf-badges {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
 .shelf-active-badge,
 .shelf-genre,
@@ -215,6 +251,7 @@ function progressPct(b: BookSummary) {
   border-radius: 99px;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.45;
 }
 .shelf-active-badge {
   background: var(--accent);
@@ -231,20 +268,19 @@ function progressPct(b: BookSummary) {
 .shelf-body h3 {
   margin: 0;
   font-family: 'STIX Two Text', 'Songti SC', SimSun, serif;
-  font-size: 20px;
+  font-size: 19px;
   line-height: 1.35;
   color: var(--ink);
 }
 .shelf-synopsis {
   margin: 0;
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.58;
   color: var(--muted);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 2.6em;
 }
 .shelf-progress {
   display: grid;
@@ -263,48 +299,126 @@ function progressPct(b: BookSummary) {
 }
 .shelf-progress small {
   font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .shelf-stats {
   margin: 2px 0 0;
-  padding: 10px 0;
+  padding: 9px 0;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.05fr) minmax(0, 1.15fr);
   gap: 8px;
+}
+.shelf-stats > div {
+  min-width: 0;
 }
 .shelf-stats dt {
   font-size: 11px;
   color: var(--muted);
+  line-height: 1.3;
 }
 .shelf-stats dd {
   margin: 2px 0 0;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
 }
 .shelf-foot {
   margin-top: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   font-size: 12px;
 }
-.shelf-pending {
+.shelf-steady {
+  font-size: 12px;
+}
+.shelf-pending-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid #e7c98f;
+  background: #fdf6e7;
   color: #8a5a14;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.shelf-pending-btn:hover {
+  background: #faeccd;
+  border-color: #d9b163;
+}
+.shelf-pending-btn .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.shelf-open-btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.shelf-open-btn .ui-icon {
+  width: 14px;
+  height: 14px;
 }
 .shelf-add {
   min-height: 210px;
   border-radius: 14px;
 }
 @media (max-width: 700px) {
-  .shelf-search {
+  .bookshelf {
+    gap: 12px;
+  }
+  .shelf-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .shelf-summary {
+    font-size: 12.5px;
+  }
+  .shelf-tools {
     width: 100%;
   }
+  .shelf-search {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+  .shelf-grid {
+    gap: 12px;
+  }
+  .shelf-body {
+    padding: 13px 14px;
+    gap: 8px;
+  }
+  .shelf-body h3 {
+    font-size: 18px;
+  }
   .shelf-stats {
-    grid-template-columns: 1fr 1fr;
+    padding: 8px 0;
+    gap: 6px;
+  }
+  .shelf-stats dd {
+    font-size: 12px;
+  }
+  .shelf-add {
+    min-height: 48px;
+    flex-direction: row;
+    gap: 6px;
+    font-size: 13px;
+    border-radius: 12px;
   }
 }
 </style>

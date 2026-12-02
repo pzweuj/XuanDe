@@ -626,4 +626,80 @@ async function runCurate() {
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
+@media (max-width: 700px) {
+  .proposal-inbox {
+    gap: 12px;
+  }
+  .inbox-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .curate-bar {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 7px;
+  }
+  .curate-bar select {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 36px;
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  .curate-bar button {
+    flex: none;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .proposal-batch-bar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .proposal-batch-bar .actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .proposal-batch-bar .actions button {
+    flex: 1;
+    height: 32px;
+    padding: 0 8px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .proposal-card {
+    padding: 13px 14px;
+  }
+  .prop-top {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .prop-badges {
+    flex: 1;
+    min-width: 0;
+  }
+  .prop-top .state-chip {
+    flex: none;
+    white-space: nowrap;
+  }
+  .prop-foot .actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .prop-foot .actions button {
+    flex: 1;
+    height: 30px;
+    padding: 0 8px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+}
 </style>

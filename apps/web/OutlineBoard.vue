@@ -725,4 +725,101 @@ async function executeBatchDelete() {
   border-top: 1px solid var(--line);
   background: var(--paper);
 }
+@media (max-width: 700px) {
+  .outline-board {
+    gap: 12px;
+  }
+  .board-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .board-head > .actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    width: 100%;
+  }
+  .board-head > .actions > button {
+    width: 100%;
+    height: 34px;
+    padding: 0 8px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .inline-form {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .inline-form input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 34px;
+  }
+  .inline-form button {
+    flex: none;
+    height: 34px;
+    padding: 0 11px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .vol-stack {
+    gap: 12px;
+  }
+  .vol-card {
+    padding: 13px 12px;
+    gap: 10px;
+  }
+  .vol-card-head .actions {
+    width: 100%;
+    display: flex;
+    gap: 6px;
+  }
+  .vol-card-head .actions button {
+    flex: 1;
+    height: 32px;
+    padding: 0 8px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .ch-card {
+    padding: 10px 11px;
+    gap: 7px;
+  }
+  .ch-card-actions {
+    flex-wrap: nowrap;
+    gap: 5px;
+    width: 100%;
+  }
+  .ch-card-actions button {
+    flex: none;
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .vol-move {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 30px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+  .ch-del-btn {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+    margin-left: 0;
+  }
+}
 </style>

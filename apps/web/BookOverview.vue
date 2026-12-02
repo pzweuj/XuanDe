@@ -306,32 +306,36 @@ async function removeBook() {
       </div>
       <h1>{{ book.title }}</h1>
       <p v-if="book.meta?.synopsis" class="book-synopsis">{{ book.meta.synopsis }}</p>
-      <p class="book-counts">
-        {{ volumes.length }} 卷<span>／</span>{{ book.chapters.length }} 章<span>／</span>{{ finished }} 章已定稿<span>／</span>{{ totalWords.toLocaleString() }} 字
-        <template v-if="bookChapterBudget">
-          <span>／</span>每章基准 {{ bookChapterBudget.target.toLocaleString() }} 字（±{{ bookChapterBudget.tolerancePct }}%，{{ bookChapterBudget.min.toLocaleString() }}–{{ bookChapterBudget.max.toLocaleString() }}）
-        </template>
-      </p>
+      <div class="book-counts">
+        <span class="book-counts-main">
+          {{ volumes.length }} 卷<i aria-hidden="true">／</i>{{ book.chapters.length }} 章<i aria-hidden="true">／</i>{{ finished }} 章已定稿<i aria-hidden="true">／</i>{{ totalWords.toLocaleString() }} 字
+        </span>
+        <span v-if="bookChapterBudget" class="book-counts-budget">
+          <i class="desktop-sep" aria-hidden="true">／</i>每章基准 {{ bookChapterBudget.target.toLocaleString() }} 字（±{{ bookChapterBudget.tolerancePct }}%，{{ bookChapterBudget.min.toLocaleString() }}–{{ bookChapterBudget.max.toLocaleString() }}）
+        </span>
+      </div>
       <div v-if="book.meta?.targetWords" class="target-bar">
         <div class="target-track"><div class="target-fill" :style="{ width: targetPct + '%' }"></div></div>
         <small>目标进度 {{ targetPct }}%（{{ totalWords.toLocaleString() }} / {{ book.meta.targetWords.toLocaleString() }} 字）</small>
       </div>
-      <div class="cover-actions">
-        <button v-if="current" class="primary" @click="emit('chapter', current.id)">
+      <div class="cover-actions" :class="{ 'has-current': !!current }">
+        <button v-if="current" class="primary cover-primary-btn" @click="emit('chapter', current.id)">
           <UiIcon name="write" />继续写作
         </button>
-        <button v-else class="primary" @click="emit('create')">
+        <button v-else class="primary cover-primary-btn" @click="emit('create')">
           <UiIcon name="plus" />新建章节
         </button>
-        <button v-if="current" class="ghost-btn solid" @click="emit('create')">
-          <UiIcon name="plus" />新建章节
-        </button>
-        <button class="ghost-btn solid" @click="emit('import')">
-          <UiIcon name="folder" />导入手稿
-        </button>
-        <button class="ghost-btn solid" @click="emit('search')">
-          <UiIcon name="search" />全书检索
-        </button>
+        <div class="cover-secondary-actions">
+          <button v-if="current" class="ghost-btn solid" @click="emit('create')">
+            <UiIcon name="plus" />新建章节
+          </button>
+          <button class="ghost-btn solid" @click="emit('import')">
+            <UiIcon name="folder" />导入手稿
+          </button>
+          <button class="ghost-btn solid" @click="emit('search')">
+            <UiIcon name="search" />全书检索
+          </button>
+        </div>
         <small v-if="current" class="cover-current-hint">{{ current.volume }} · {{ current.title }}</small>
       </div>
     </header>
@@ -666,12 +670,17 @@ async function removeBook() {
   color: #424f5a;
 }
 .book-counts {
-  margin: 10px 0 18px;
+  margin: 10px 0 16px;
   font-size: 13px;
   color: #41515e;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 4px;
 }
-.book-counts span {
-  margin: 0 8px;
+.book-counts i {
+  font-style: normal;
+  margin: 0 7px;
   opacity: 0.45;
 }
 .target-bar {
@@ -700,6 +709,9 @@ async function removeBook() {
 .cover-actions {
   flex-wrap: wrap;
   gap: 10px;
+}
+.cover-secondary-actions {
+  display: contents;
 }
 .cover-actions .primary {
   background: #213c50;
@@ -908,6 +920,232 @@ async function removeBook() {
   }
   .book-cover h1 {
     max-width: 100%;
+  }
+}
+@media (max-width: 700px) {
+  .book-overview {
+    padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+  .book-cover {
+    padding: 15px 14px 14px;
+    border-radius: 13px;
+  }
+  .cover-top {
+    flex-wrap: nowrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .genre-pill {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    padding: 2px 9px;
+  }
+  .cover-utils {
+    flex: none;
+    flex-wrap: nowrap;
+    gap: 5px;
+  }
+  .cover-util-sep {
+    display: none;
+  }
+  .cover-utils .ghost-btn {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    gap: 4px;
+  }
+  .cover-utils .ghost-btn .ui-icon {
+    width: 13px;
+    height: 13px;
+  }
+  .book-cover h1 {
+    font-size: 26px;
+    line-height: 1.25;
+  }
+  .book-synopsis {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .book-counts {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    margin: 10px 0 12px;
+    font-size: 12.5px;
+  }
+  .book-counts i {
+    margin: 0 5px;
+  }
+  .book-counts .desktop-sep {
+    display: none;
+  }
+  .book-counts-budget {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgba(35, 62, 82, 0.08);
+    font-size: 11.5px;
+    color: #2f4657;
+  }
+  .target-bar {
+    max-width: 100%;
+    margin-bottom: 14px;
+  }
+  .target-bar small {
+    font-size: 12px;
+  }
+  .cover-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .cover-primary-btn {
+    width: 100%;
+    height: 40px;
+    padding: 0 14px;
+    justify-content: center;
+    border-radius: 9px;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .cover-secondary-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .cover-actions.has-current .cover-secondary-actions {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .cover-secondary-actions .ghost-btn.solid {
+    width: 100%;
+    height: 34px;
+    padding: 0 6px;
+    justify-content: center;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .cover-secondary-actions .ghost-btn.solid .ui-icon {
+    width: 13px;
+    height: 13px;
+  }
+  .cover-current-hint {
+    margin: 0;
+    font-size: 12px;
+    color: #415564;
+    text-align: center;
+  }
+  .next-step-strip {
+    margin-top: 12px;
+    gap: 8px;
+  }
+  .next-step-card {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr);
+    align-items: start;
+    gap: 8px 10px;
+    padding: 12px;
+  }
+  .next-step-icon {
+    width: 32px;
+    height: 32px;
+  }
+  .next-step-card button {
+    grid-column: 1 / -1;
+    width: 100%;
+    height: 34px;
+    padding: 0 12px;
+    justify-content: center;
+    font-size: 12.5px;
+    line-height: 1;
+    border-radius: 8px;
+  }
+  .asset-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .kpi-card {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .kpi-icon {
+    width: 32px;
+    height: 32px;
+  }
+  .kpi-card strong {
+    font-size: 18px;
+  }
+  .overview-columns {
+    gap: 12px;
+    margin-top: 12px;
+  }
+  .section-bar {
+    min-height: 0;
+    padding: 10px 14px;
+    gap: 8px;
+  }
+  .section-bar h2 {
+    font-size: 15.5px;
+  }
+  .section-bar .actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .section-bar .actions button {
+    flex: 1;
+    justify-content: center;
+  }
+  .section-bar .actions button,
+  .section-bar > button {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .volume-group summary {
+    padding: 9px 14px;
+  }
+  .contents-row,
+  .resources button {
+    padding: 11px 14px;
+    gap: 10px;
+  }
+  .chapter-line {
+    padding-right: 8px;
+    gap: 4px;
+  }
+  .outline-link {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    line-height: 1;
+  }
+  .contents footer.actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 10px 12px;
+  }
+  .contents footer.actions button {
+    width: 100%;
+    height: 32px;
+    padding: 0 6px;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
   }
 }
 </style>

@@ -1212,6 +1212,57 @@ async function applyPlan() {
   line-height: 1.55;
 }
 @media (max-width: 750px) {
+  .org-upload-card,
+  .org-preview {
+    padding: 14px;
+  }
+  .org-agent-btn {
+    width: 100%;
+    height: 34px;
+    justify-content: center;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .org-dropzone {
+    padding: 18px 12px;
+  }
+  .org-dropzone .actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .org-dropzone .actions button {
+    width: 100%;
+    height: 36px;
+    padding: 0 8px;
+    justify-content: center;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .org-meta-bar {
+    width: 100%;
+  }
+  .org-meta-bar .inline-select {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .org-meta-bar .inline-select select {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+  }
+  .org-upload-card > .actions {
+    width: 100%;
+  }
+  .org-upload-card > .actions > button.primary {
+    width: 100%;
+    height: 40px;
+    justify-content: center;
+    white-space: nowrap;
+  }
   .ms-fields {
     grid-template-columns: 1fr;
   }

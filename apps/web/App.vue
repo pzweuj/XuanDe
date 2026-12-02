@@ -101,6 +101,7 @@ const historyId = ref('')
 const remote = ref<Detail>()
 const formNotes = ref<Notes>({ world: '', outline: '', characters: '', notes: '', style: '' })
 const noteTab = ref<AssetTab>('characters')
+const canonInitialStatus = ref<'all' | 'pending'>('all')
 
 // Editorial writing appearance preferences
 const paperTheme = ref<'paper' | 'sepia' | 'night'>(
@@ -1388,14 +1389,24 @@ function deleteLore(id: string) {
   if (book.value.stats) book.value.stats.loreCount = book.value.lore.length
   notice('词条已删除')
 }
-async function notes(tab: string = 'world') {
+async function notes(tab: string = 'world', preserveCanonFilter = false) {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
+  if (!preserveCanonFilter) canonInitialStatus.value = 'all'
   const target = (validAssetKeys.has(tab) ? tab : 'world') as AssetTab
   const query = new URLSearchParams({ book: book.value.id, view: 'notes', section: target })
   changeUrl('/?' + query, workPage.value === '作品设定')
   displayNotes(target)
+}
+async function openBookPendingCanon(id: string) {
+  await flushIfNeeded()
+  if (book.value?.id !== id) {
+    await openBook(id, undefined, false)
+  }
+  if (workPage.value === '稿件变更') return
+  canonInitialStatus.value = 'pending'
+  await notes('canon', true)
 }
 function noteEdited() {
   if (!book.value) return
@@ -2483,6 +2494,7 @@ function archiveRange() {
           :current-id="book?.id ?? ''"
           @select="selectBook"
           @create="nameItem('新建作品')"
+          @review-pending="openBookPendingCanon"
         />
 
         <AssetOrganizer
@@ -2569,9 +2581,11 @@ function archiveRange() {
 
             <CanonLedger
               v-else-if="noteTab === 'canon'"
+              :key="book.id"
               :book-id="book.id"
               :chapters="book.chapters"
               :characters="book.characters"
+              :initial-status="canonInitialStatus"
               @jump="jumpToChapter"
               @changed="refreshBookOnly"
               @notice="notice"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   api,
   factKindNames,
@@ -15,6 +15,7 @@ const props = defineProps<{
   bookId: string
   chapters: Chapter[]
   characters: CharacterCard[]
+  initialStatus?: 'all' | 'pending' | 'accepted' | 'rejected'
 }>()
 const emit = defineEmits<{
   jump: [chapterId: string, quote?: string]
@@ -26,7 +27,15 @@ const facts = ref<CanonFact[]>([])
 const loading = ref(true)
 const viewMode = ref<'all' | 'possessions' | 'threads'>('all')
 const filterKind = ref<'all' | FactKind>('all')
-const filterStatus = ref<'all' | 'pending' | 'accepted' | 'rejected'>('all')
+const filterStatus = ref<'all' | 'pending' | 'accepted' | 'rejected'>(props.initialStatus ?? 'all')
+watch(
+  () => props.initialStatus,
+  (next) => {
+    if (!next) return
+    viewMode.value = 'all'
+    filterStatus.value = next
+  },
+)
 const filterSubject = ref('all')
 const query = ref('')
 
@@ -212,6 +221,24 @@ async function confirmAllPending() {
   }
 }
 
+async function rejectAllPending() {
+  if (batchBusy.value) return
+  const ids = facts.value.filter((f) => f.status === 'pending').map((f) => f.id)
+  if (!ids.length) return
+  batchBusy.value = true
+  try {
+    const res = await api<{ count: number }>(`/books/${props.bookId}/facts/batch`, 'POST', {
+      status: 'rejected',
+      ids,
+    })
+    await load()
+    emit('changed')
+    emit('notice', `已批量排除 ${res.count} 条待核对记录`)
+  } finally {
+    batchBusy.value = false
+  }
+}
+
 async function toggleEnd(f: CanonFact) {
   const next = f.action === 'end' ? 'set' : 'end'
   await api(`/books/${props.bookId}/facts/${f.id}`, 'PUT', { action: next })
@@ -252,7 +279,15 @@ async function removeManual(f: CanonFact) {
           :disabled="batchBusy"
           @click="confirmAllPending"
         >
-          <UiIcon name="check" />{{ batchBusy ? '确认中…' : '一键确认全部待核对' }}
+          <UiIcon name="check" />{{ batchBusy ? '处理中…' : '一键确认全部待核对' }}
+        </button>
+        <button
+          v-if="pendingCount && viewMode === 'all' && filterStatus === 'pending'"
+          type="button"
+          :disabled="batchBusy"
+          @click="rejectAllPending"
+        >
+          全部排除
         </button>
         <button class="primary" :disabled="!chapters.length" @click="openAdd">
           <UiIcon name="plus" />手动登记正史
@@ -695,5 +730,74 @@ async function removeManual(f: CanonFact) {
   display: flex;
   justify-content: space-between;
   font-size: 12px;
+}
+@media (max-width: 700px) {
+  .canon-ledger {
+    gap: 12px;
+  }
+  .ledger-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .ledger-head .actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .ledger-head .actions button {
+    flex: 1 1 auto;
+    justify-content: center;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .filter-bar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .filter-bar > * {
+    min-width: 0;
+    width: 100%;
+  }
+  .filter-bar .search-input {
+    grid-column: 1 / -1;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 13px;
+  }
+  .filter-bar select {
+    height: 34px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+  .canon-card {
+    padding: 12px 13px;
+    gap: 7px;
+  }
+  .canon-card-head {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .canon-badges {
+    flex: 1;
+    min-width: 0;
+  }
+  .status-pill {
+    flex: none;
+    white-space: nowrap;
+  }
+  .canon-card-foot .actions {
+    gap: 5px;
+  }
+  .canon-card-foot .actions button {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
 }
 </style>

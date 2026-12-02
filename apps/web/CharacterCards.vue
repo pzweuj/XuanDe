@@ -323,6 +323,15 @@ async function remove(card: CharacterCard) {
             placeholder="搜索姓名、别名、阵营或设定…"
             aria-label="搜索人物"
           />
+          <button
+            type="button"
+            class="primary asset-create-btn"
+            aria-label="新增人物卡"
+            title="新增人物卡"
+            @click="edit()"
+          >
+            <UiIcon name="plus" />
+          </button>
         </div>
       </div>
 
@@ -552,5 +561,40 @@ async function remove(card: CharacterCard) {
   background: #e6eef3;
   color: #244861;
   margin-right: 6px;
+}
+@media (max-width: 700px) {
+  .character-studio {
+    gap: 12px;
+  }
+  .character-list {
+    gap: 10px;
+  }
+  .char-badges {
+    margin: 2px 14px 6px;
+  }
+  .entry-card p {
+    margin: 4px 14px 6px;
+  }
+  .char-foot {
+    margin: auto 14px 0;
+  }
+  .entry-add {
+    min-height: 48px;
+    flex-direction: row;
+    gap: 6px;
+    padding: 10px 14px;
+    font-size: 13px;
+  }
+  .dossier-view {
+    padding: 14px;
+    gap: 14px;
+  }
+  .dossier-head .actions button {
+    height: 32px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
+  }
 }
 </style>
