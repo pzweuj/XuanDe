@@ -7,6 +7,7 @@ import {
   type ReviewReportLike,
 } from './annotations.js'
 import { autoMergeChapterAssets, type AutoMergeReport } from './asset-merger.js'
+import type { AgentRegistry } from './agent-registry.js'
 import type { BlueprintService } from './blueprint.js'
 import {
   buildArchiveExtractionUnits,
@@ -177,6 +178,7 @@ export class Orchestrator {
     readonly settings: Settings,
     readonly scheduler: WorkflowScheduler,
     readonly blueprint: BlueprintService,
+    readonly registry?: AgentRegistry,
   ) {}
 
   private async invokeRole<T = string>(
@@ -273,7 +275,46 @@ export class Orchestrator {
     let outputChars = 0
     let thinkingPreview = ''
 
+    const gatewayKey = cfg.gatewayId ?? cfg.url
+    const localController = opts.ctx ? null : new AbortController()
+    const onParentAbort = () => {
+      localController?.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    if (localController) {
+      if (signal.aborted) onParentAbort()
+      else signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const effectiveSignal = localController ? localController.signal : signal
+    const isChiefChat = !opts.ctx && callRunKey.startsWith('chief_chat:')
+    const agentHandle = this.registry?.register(
+      {
+        source: isChiefChat ? 'chief_chat' : 'workflow',
+        book,
+        chapterId: cid,
+        role,
+        workflowKind: opts.ctx?.graphKind ?? (isChiefChat ? 'chief_chat' : 'workflow'),
+        taskLabel: opts.stepLabel || opts.ctx?.nodeLabel || undefined,
+        graphId: opts.ctx?.graphId,
+        nodeKey: opts.ctx?.nodeKey,
+        multiNodeWorkflow: Boolean(opts.ctx && opts.ctx.nodeCount > 1),
+        canCancel: true,
+        gatewayKey,
+        model: cfg.model,
+        protocol: cfg.protocol,
+        thinkingLevel,
+        timeoutSec,
+        initialPhase: 'queued',
+      },
+      opts.ctx
+        ? () => this.scheduler.cancelGraph(opts.ctx!.graphId)
+        : () => {
+            localController!.abort(new DOMException('用户已中止', 'AbortError'))
+            return true
+          },
+    )
+
     const run = () => {
+      agentHandle?.setPhase('connecting')
       opts.ctx?.setLiveState({
         phase: 'connecting',
         model: cfg.model,
@@ -283,7 +324,7 @@ export class Orchestrator {
         outputChars: 0,
         toolDesc: '',
       })
-      return runAgent<T>(cfg, sys, msg, signal, {
+      return runAgent<T>(cfg, sys, msg, effectiveSignal, {
         delta: opts.delta,
         temperature: roleTemperatures[role],
         maxTokens,
@@ -301,6 +342,7 @@ export class Orchestrator {
           if (evt.thinkingChars !== undefined) thinkingChars = evt.thinkingChars
           if (evt.outputChars !== undefined) outputChars = evt.outputChars
           if (evt.thinkingPreview !== undefined) thinkingPreview = evt.thinkingPreview
+          agentHandle?.onActivity(evt)
           opts.ctx?.setLiveState({
             phase: evt.phase,
             ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
@@ -320,10 +362,12 @@ export class Orchestrator {
         onToolEvent: (evt) => {
           if (evt.phase === 'start') {
             const desc = describeToolCall(evt.toolName, evt.args)
+            agentHandle?.onToolStart(evt.toolName, evt.args, desc)
             opts.ctx?.setActivity(desc)
             opts.ctx?.setLiveState({ phase: 'tool', toolDesc: desc })
             opts.onToolDesc?.(desc)
           } else {
+            agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
             opts.ctx?.setLiveState({ toolDesc: '' })
             toolTraceSnapshot.push({
               toolName: evt.toolName,
@@ -338,8 +382,13 @@ export class Orchestrator {
 
     try {
       const res = opts.ctx
-        ? await opts.ctx.withGatewaySlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run)
-        : await this.scheduler.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, run, signal)
+        ? await opts.ctx.withGatewaySlot(gatewayKey, cfg.maxConcurrency, run)
+        : await this.scheduler.gatewayPool.run(gatewayKey, cfg.maxConcurrency, run, effectiveSignal)
+
+      agentHandle?.finish('done', {
+        usage: res.usage,
+        outputChars: outputChars || res.text.length,
+      })
 
       if (callId !== null) {
         try {
@@ -365,14 +414,17 @@ export class Orchestrator {
 
       return { text: res.text, data: res.data, usage: res.usage }
     } catch (err) {
+      const errObj = err instanceof Error ? err : new Error(String(err))
+      agentHandle?.finish(effectiveSignal.aborted ? 'cancelled' : 'failed', {
+        error: effectiveSignal.aborted ? '已中止执行' : errObj.message,
+      })
       if (callId !== null) {
         try {
           const finishedAt = Date.now()
-          const errObj = err instanceof Error ? err : new Error(String(err))
           const anyErr = errObj as Error & { code?: unknown; cause?: unknown }
           const failedMeta = {
             ...baseMeta,
-            status: signal.aborted ? 'cancelled' : 'failed',
+            status: effectiveSignal.aborted ? 'cancelled' : 'failed',
             phase: lastPhase,
             finishedAt,
             durationMs: Math.max(0, finishedAt - startedAt),
@@ -401,6 +453,10 @@ export class Orchestrator {
         }
       }
       throw err
+    } finally {
+      if (localController) {
+        signal.removeEventListener('abort', onParentAbort)
+      }
     }
   }
 

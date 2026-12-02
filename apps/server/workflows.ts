@@ -54,6 +54,7 @@ import {
 } from './story.js'
 import { fail, id, jsonResult, label, prose, transaction, uid } from './util.js'
 import { WorkflowScheduler } from './scheduler.js'
+import type { AgentRegistry } from './agent-registry.js'
 import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
 
 const reviseIssueSchema = z.object({
@@ -150,6 +151,7 @@ export class Jobs {
   constructor(
     readonly settings: Settings,
     scheduler?: WorkflowScheduler,
+    readonly registry?: AgentRegistry,
   ) {
     this.scheduler = scheduler ?? new WorkflowScheduler()
     this.events.setMaxListeners(50)
@@ -627,12 +629,37 @@ export class Jobs {
         streamState.activity.thinkingPreview = ''
         notify()
       }
+      const gatewayKey = cfg.gatewayId ?? cfg.url
+      const agentHandle = this.registry?.register(
+        {
+          source: 'legacy_job',
+          book,
+          chapterId: cid,
+          role,
+          workflowKind: input.kind,
+          taskLabel: streamState?.stage || undefined,
+          jobId: rid,
+          canCancel: true,
+          gatewayKey,
+          model: cfg.model,
+          protocol: cfg.protocol,
+          thinkingLevel,
+          timeoutSec,
+          initialPhase: 'queued',
+        },
+        () => {
+          this.cancel(rid)
+          return true
+        },
+      )
+      let legacyOutputChars = 0
       try {
         const res = await this.scheduler.gatewayPool.run(
-          cfg.gatewayId ?? cfg.url,
+          gatewayKey,
           cfg.maxConcurrency,
-          () =>
-            runAgent<T>(cfg, sys, msg, signal, {
+          () => {
+            agentHandle?.setPhase('connecting')
+            return runAgent<T>(cfg, sys, msg, signal, {
               delta: opts.stream ? append : undefined,
               temperature: roleTemperatures[role],
               maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
@@ -646,6 +673,8 @@ export class Jobs {
               allowEmptyWithTools: opts.allowEmptyWithTools,
               validate: opts.validate,
               onActivity: (evt) => {
+                if (evt.outputChars !== undefined) legacyOutputChars = evt.outputChars
+                agentHandle?.onActivity(evt)
                 if (!streamState) return
                 streamState.activity.phase = evt.phase
                 if (evt.thinkingLevel !== undefined)
@@ -661,10 +690,12 @@ export class Jobs {
               onToolEvent: (evt) => {
                 if (evt.phase === 'start') {
                   const desc = describeToolCall(evt.toolName, evt.args)
+                  agentHandle?.onToolStart(evt.toolName, evt.args, desc)
                   stage(`${roleTitles[role]} · ${desc}`)
                   recordActivity({ at: Date.now(), kind: 'tool', text: `[${roleTitles[role]}] ${desc}` })
                   notify()
                 } else {
+                  agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
                   traceSnapshot.push({
                     toolName: evt.toolName,
                     args: evt.args,
@@ -676,9 +707,14 @@ export class Jobs {
                     .run(JSON.stringify(traceSnapshot), callId)
                 }
               },
-            }),
+            })
+          },
           signal,
         )
+        agentHandle?.finish('done', {
+          usage: res.usage,
+          outputChars: legacyOutputChars || res.text.length,
+        })
         if (res.toolTrace.length) {
           book.db
             .prepare('UPDATE calls SET tools=? WHERE id=?')
@@ -692,6 +728,10 @@ export class Jobs {
         }
         return res
       } catch (err) {
+        const errObj = err instanceof Error ? err : new Error(String(err))
+        agentHandle?.finish(signal.aborted ? 'cancelled' : 'failed', {
+          error: signal.aborted ? '已中止执行' : errObj.message,
+        })
         if (traceSnapshot.length) {
           book.db
             .prepare('UPDATE calls SET tools=? WHERE id=?')

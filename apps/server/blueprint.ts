@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { AgentRegistry } from './agent-registry.js'
 import { autoMergeCharacter, autoMergeLore } from './asset-merger.js'
 import { roleMaxTokens, roleTemperatures, runAgent, systemText } from './runtime-pi.js'
 import type { WorkflowScheduler } from './scheduler.js'
@@ -91,6 +92,7 @@ export class BlueprintService {
   constructor(
     readonly settings: Settings,
     readonly scheduler: WorkflowScheduler,
+    readonly registry?: AgentRegistry,
   ) {}
 
   private async callRole<T>(
@@ -107,38 +109,76 @@ export class BlueprintService {
     const sys = systemText(role, cfg, '', this.settings.rolePrompt(role))
     const msg = JSON.stringify(payload)
     const thinkingLevel = this.settings.roleThinking(role)
+    const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
+    const gatewayKey = cfg.gatewayId ?? cfg.url
     const sessionId = sessionSuffix
       ? `xuande:${book.bookId}:${role}:${cfg.id}:${sessionSuffix}`
       : `xuande:${book.bookId}:${role}:${cfg.id}`
-    const res = await withSlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, () => {
-      ctx?.setLiveState({
-        phase: 'connecting',
+    const agentHandle = this.registry?.register(
+      {
+        source: 'workflow',
+        book,
+        role,
+        workflowKind: ctx?.graphKind ?? 'blueprint',
+        taskLabel: ctx?.nodeLabel || undefined,
+        graphId: ctx?.graphId,
+        nodeKey: ctx?.nodeKey,
+        multiNodeWorkflow: Boolean(ctx && ctx.nodeCount > 1),
+        canCancel: Boolean(ctx?.graphId),
+        gatewayKey,
         model: cfg.model,
+        protocol: cfg.protocol,
         thinkingLevel,
-        thinkingChars: 0,
-        outputChars: 0,
+        timeoutSec,
+        initialPhase: 'queued',
+      },
+      ctx?.graphId ? () => this.scheduler.cancelGraph(ctx.graphId) : undefined,
+    )
+    let outputChars = 0
+    try {
+      const res = await withSlot(gatewayKey, cfg.maxConcurrency, () => {
+        agentHandle?.setPhase('connecting')
+        ctx?.setLiveState({
+          phase: 'connecting',
+          model: cfg.model,
+          thinkingLevel,
+          thinkingChars: 0,
+          outputChars: 0,
+        })
+        return runAgent<T>(cfg, sys, msg, signal, {
+          temperature: roleTemperatures[role],
+          maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
+          timeoutSec,
+          thinkingLevel,
+          cacheRetention: 'short',
+          sessionId,
+          tools: [],
+          maxTurns: 2,
+          validate,
+          onActivity: (evt) => {
+            if (evt.outputChars !== undefined) outputChars = evt.outputChars
+            agentHandle?.onActivity(evt)
+            ctx?.setLiveState({
+              phase: evt.phase,
+              ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
+              ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
+              ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
+            })
+          },
+        })
       })
-      return runAgent<T>(cfg, sys, msg, signal, {
-        temperature: roleTemperatures[role],
-        maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
-        timeoutSec: cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
-        thinkingLevel,
-        cacheRetention: 'short',
-        sessionId,
-        tools: [],
-        maxTurns: 2,
-        validate,
-        onActivity: (evt) => {
-          ctx?.setLiveState({
-            phase: evt.phase,
-            ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
-            ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
-            ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
-          })
-        },
+      agentHandle?.finish('done', {
+        usage: res.usage,
+        outputChars: outputChars || res.text.length,
       })
-    })
-    return res.data
+      return res.data
+    } catch (err) {
+      const errObj = err instanceof Error ? err : new Error(String(err))
+      agentHandle?.finish(signal.aborted ? 'cancelled' : 'failed', {
+        error: signal.aborted ? '已中止执行' : errObj.message,
+      })
+      throw err
+    }
   }
 
   startBlueprint(book: Book, input: BlueprintGenerateInput): { graphId: string; done: Promise<void> } {

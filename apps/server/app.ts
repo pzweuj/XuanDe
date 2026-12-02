@@ -7,6 +7,7 @@ import { Library } from './storage.js'
 import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels } from './settings.js'
 import { Jobs, taskSchema } from './workflows.js'
 import { WorkflowScheduler } from './scheduler.js'
+import { AgentRegistry } from './agent-registry.js'
 import { BlueprintService, batchOutlinesSchema, blueprintGenerateSchema } from './blueprint.js'
 import { Orchestrator } from './orchestrator.js'
 import { listReconciledAnnotations, locateQuoteOffset } from './annotations.js'
@@ -48,11 +49,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   const settings = new Settings(root, password),
     library = new Library(join(root, 'books')),
     scheduler = new WorkflowScheduler(),
-    jobs = new Jobs(settings, scheduler),
-    blueprint = new BlueprintService(settings, scheduler),
-    orchestrator = new Orchestrator(settings, scheduler, blueprint),
-    organizer = new AssetOrganizer(settings)
-  library.isBusy = (bid) => jobs.isBookBusy(bid) || scheduler.isBookBusy(bid)
+    agentRegistry = new AgentRegistry(settings, scheduler),
+    jobs = new Jobs(settings, scheduler, agentRegistry),
+    blueprint = new BlueprintService(settings, scheduler, agentRegistry),
+    orchestrator = new Orchestrator(settings, scheduler, blueprint, agentRegistry),
+    organizer = new AssetOrganizer(settings, agentRegistry)
+  agentRegistry.hydrateFromLibrary(library)
+  library.isBusy = (bid) =>
+    jobs.isBookBusy(bid) || scheduler.isBookBusy(bid) || organizer.isBookBusy(bid)
   const book = (r: FastifyRequest) => library.get(params(r).bid)
   const cid = (r: FastifyRequest) => uid.parse(params(r).cid)
   const bp = '/api/books/:bid',
@@ -1263,6 +1267,116 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     send()
   })
 
+  // 10. Global Agent Runtime Monitor & Control
+  const activeRuntimeStreams = new Set<() => void>()
+  app.get('/api/runtime/agents', async (r) => {
+    const mode = (r.query as Record<string, string>)?.mode
+    if (mode === 'summary') return agentRegistry.getSummary()
+    return agentRegistry.getSnapshot()
+  })
+  app.get('/api/runtime/agents/stream', async (r, p) => {
+    const summaryOnly = (r.query as Record<string, string>)?.mode === 'summary'
+    p.hijack()
+    p.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    })
+    let closed = false
+    let throttleTimer: ReturnType<typeof setTimeout> | undefined
+    let lastSummaryKey = ''
+
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      activeRuntimeStreams.delete(closeStream)
+      clearInterval(heartbeat)
+      if (throttleTimer) {
+        clearTimeout(throttleTimer)
+        throttleTimer = undefined
+      }
+      agentRegistry.events.off('change', onChange)
+    }
+    const closeStream = () => {
+      cleanup()
+      if (!p.raw.destroyed && !p.raw.writableEnded) {
+        p.raw.end()
+      }
+    }
+    const flush = () => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      if (summaryOnly) {
+        const s = agentRegistry.getSummary()
+        const key = `${s.runningCount}:${s.queuedCount}:${s.activeBookCount}:${s.recentFailedCount}:${s.latestFailureAt}`
+        if (key === lastSummaryKey) return
+        lastSummaryKey = key
+        p.raw.write('data: ' + JSON.stringify(s) + '\n\n')
+      } else {
+        p.raw.write('data: ' + JSON.stringify(agentRegistry.getSnapshot()) + '\n\n')
+      }
+    }
+    const onChange = (evt?: { urgent?: boolean }) => {
+      if (closed) return
+      if (evt?.urgent) {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer)
+          throttleTimer = undefined
+        }
+        flush()
+      } else if (!throttleTimer) {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = undefined
+          flush()
+        }, 500)
+      }
+    }
+    const heartbeat = setInterval(() => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write(': ping\n\n')
+    }, 15000)
+    activeRuntimeStreams.add(closeStream)
+    agentRegistry.events.on('change', onChange)
+    p.raw.on('close', cleanup)
+    flush()
+  })
+  app.post('/api/runtime/agents/:id/cancel', async (r) => {
+    const entryId = decodeURIComponent(params(r).id ?? '')
+    const item = agentRegistry.getItem(entryId)
+    if (!item) fail(404, '未找到对应的 Agent 运行记录')
+    const cancelled = agentRegistry.cancel(entryId)
+    return { ok: true, cancelled }
+  })
+  app.post('/api/runtime/agents/:id/retry', async (r) => {
+    const entryId = decodeURIComponent(params(r).id ?? '')
+    const item = agentRegistry.getItem(entryId)
+    if (!item) fail(404, '未找到对应的 Agent 运行记录')
+    if (item.source === 'workflow' && item.graphId) {
+      const b = library.get(item.bookId)
+      const { graphId } = orchestrator.retryWorkflow(b, item.graphId)
+      return { ok: true, graphId }
+    }
+    if (item.source === 'legacy_job' && item.jobId) {
+      const b = library.get(item.bookId)
+      const run = jobs.get(b, item.jobId)
+      if (['queued', 'running'].includes(String(run.status))) fail(409, '任务正在运行')
+      if (run.kind === 'archive') {
+        b.sync(String(run.chapter))
+        if (run.input.revision !== b.chapter(String(run.chapter)).revision)
+          fail(409, '已有新版，本次归档已跳过')
+      }
+      const nextId = jobs.start(b, String(run.chapter), taskSchema.parse(run.input))
+      if (run.kind === 'archive') b.replaceArchiveBatchJob(item.jobId, nextId)
+      return { ok: true, jobId: nextId }
+    }
+    fail(400, '该任务暂不支持直接重试，请直达对应页面重新发起')
+  })
+
   if (existsSync(join(web, 'index.html'))) {
     const compressibleMime = (mime: string) =>
       mime.startsWith('text/') || mime === 'application/manifest+json' || mime === 'image/svg+xml'
@@ -1290,7 +1404,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
 
     const indexHandler = makeStaticHandler(join(web, 'index.html'), 'text/html; charset=utf-8', 'no-cache')
-    for (const path of ['/', '/settings']) {
+    for (const path of ['/', '/settings', '/agents']) {
       app.get(path, indexHandler)
     }
     for (const [name, mime] of Object.entries({
@@ -1327,6 +1441,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
   }
   app.addHook('onClose', async () => {
+    for (const closeStream of [...activeRuntimeStreams]) closeStream()
     organizer.close()
     for (const controller of jobs.controller.values()) controller.abort()
     await jobs.tail
@@ -1334,5 +1449,5 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     library.close()
     closeDb(settings.db)
   })
-  return { app, library, settings, jobs, scheduler, orchestrator, blueprint }
+  return { app, library, settings, jobs, scheduler, orchestrator, blueprint, agentRegistry }
 }

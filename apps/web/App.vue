@@ -17,6 +17,9 @@ import {
   countWords,
   roleNames,
   states,
+  subscribeAgentRuntime,
+  type AgentRuntimeItem,
+  type AgentRuntimeSummary,
   type AnnotationItem,
   type Book,
   type BookSummary,
@@ -36,6 +39,7 @@ import { getTextareaSelectionPosition, type SelectionPosition } from './textarea
 const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
 
 const Settings = defineAsyncComponent(() => import('./Settings.vue'))
+const AgentStatus = defineAsyncComponent(() => import('./AgentStatus.vue'))
 const Import = defineAsyncComponent(() => import('./Import.vue'))
 const BookOverview = defineAsyncComponent(() => import('./BookOverview.vue'))
 const Bookshelf = defineAsyncComponent(() => import('./Bookshelf.vue'))
@@ -168,11 +172,69 @@ const isAssetHubTab = computed(() =>
 )
 
 const settingsPage = ref(location.pathname === '/settings')
+const agentsPage = ref(location.pathname === '/agents')
 type SettingsTab = 'agents' | 'models'
 const settingsLinks = [
-  { id: 'agents', label: 'Agent 设置', icon: 'agents' },
-  { id: 'models', label: '模型设置', icon: 'layers' },
+  { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
+  { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
 ] as const
+
+const agentSummary = ref<AgentRuntimeSummary | null>(null)
+const seenFailureAt = ref<number>(Number(localStorage.getItem('xuande.agentsSeenFailureAt') || 0))
+let stopAgentSummaryStream: (() => void) | null = null
+
+const agentActiveCount = computed(() => agentSummary.value?.activeCount ?? 0)
+const agentRunningCount = computed(() => agentSummary.value?.runningCount ?? 0)
+const agentQueuedCount = computed(() => agentSummary.value?.queuedCount ?? 0)
+const agentRecentFailedCount = computed(() => agentSummary.value?.recentFailedCount ?? 0)
+const hasUnreadFailures = computed(
+  () =>
+    agentRecentFailedCount.value > 0 &&
+    (agentSummary.value?.latestFailureAt ?? 0) > seenFailureAt.value,
+)
+const showTopbarAgentCapsule = computed(
+  () => agentActiveCount.value > 0 || hasUnreadFailures.value,
+)
+const topbarAgentCapsuleText = computed(() => {
+  const parts: string[] = []
+  if (agentRunningCount.value > 0) parts.push(`${agentRunningCount.value} 运行中`)
+  if (agentQueuedCount.value > 0) parts.push(`${agentQueuedCount.value} 排队`)
+  if (!parts.length && hasUnreadFailures.value) {
+    return `${agentRecentFailedCount.value} 异常`
+  }
+  return parts.join(' · ')
+})
+
+function markAgentFailuresSeen(at = Date.now()) {
+  const target = Math.max(at, agentSummary.value?.latestFailureAt ?? 0)
+  if (target > seenFailureAt.value) {
+    seenFailureAt.value = target
+    localStorage.setItem('xuande.agentsSeenFailureAt', String(target))
+  }
+}
+
+watch(
+  authed,
+  (isAuthed) => {
+    stopAgentSummaryStream?.()
+    stopAgentSummaryStream = null
+    if (!isAuthed) {
+      agentSummary.value = null
+      return
+    }
+    stopAgentSummaryStream = subscribeAgentRuntime('summary', (s) => {
+      agentSummary.value = s
+      if (agentsPage.value && s.latestFailureAt > 0) {
+        markAgentFailuresSeen(s.latestFailureAt)
+      }
+    })
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => {
+  stopAgentSummaryStream?.()
+  stopAgentSummaryStream = null
+})
 
 function currentTab(): SettingsTab {
   const id = new URLSearchParams(location.search).get('section')
@@ -224,8 +286,14 @@ function toggleMobileFocus() {
   }
 }
 
-watch([workPage, settingsPage, mobilePane, detail], () => {
-  if (workPage.value || settingsPage.value || mobilePane.value !== '正文' || !detail.value) {
+watch([workPage, settingsPage, agentsPage, mobilePane, detail], () => {
+  if (
+    workPage.value ||
+    settingsPage.value ||
+    agentsPage.value ||
+    mobilePane.value !== '正文' ||
+    !detail.value
+  ) {
     mobileFocus.value = false
   }
 })
@@ -240,9 +308,11 @@ async function overview() {
   await syncPage()
 }
 const breadcrumb = computed(() =>
-  settingsPage.value
-    ? settingsLinks.find((link) => link.id === settingsTab.value)?.label
-    : (book.value?.title ?? '手稿编辑'),
+  agentsPage.value
+    ? 'Agent 运行状态'
+    : settingsPage.value
+      ? settingsLinks.find((link) => link.id === settingsTab.value)?.label
+      : (book.value?.title ?? '手稿编辑'),
 )
 const noteDrafts = new Map<string, Notes>()
 const notesSaving = ref(false)
@@ -261,7 +331,7 @@ watch(workPage, async (page) => {
   if (page) {
     await nextTick()
     pageHeading.value?.focus()
-  } else if (!settingsPage.value && book.value && detail.value) {
+  } else if (!settingsPage.value && !agentsPage.value && book.value && detail.value) {
     void loadChapterAnnotations(book.value.id, detail.value.id)
     void loadChapterPendingRevision(book.value.id, detail.value.id)
   }
@@ -273,8 +343,9 @@ function changeUrl(path: string, replace = false) {
 }
 function showPage(page: string, autoLoadChapter = true) {
   if (workPage.value !== page) returnToOverview.value = workPage.value === '作品总览' && !!page
-  if (settingsPage.value) {
+  if (settingsPage.value || agentsPage.value) {
     settingsPage.value = false
+    agentsPage.value = false
     if (page) changeUrl('/')
   }
   if (!page || (new URLSearchParams(location.search).get('view') === 'notes' && page !== '作品设定'))
@@ -285,6 +356,7 @@ function showPage(page: string, autoLoadChapter = true) {
     autoLoadChapter &&
     !page &&
     !settingsPage.value &&
+    !agentsPage.value &&
     book.value &&
     !detail.value &&
     activeChapterSummary.value
@@ -300,10 +372,15 @@ function displayNotes(tab: AssetTab) {
 }
 async function syncPage() {
   settingsPage.value = location.pathname === '/settings'
+  agentsPage.value = location.pathname === '/agents'
   settingsTab.value = currentTab()
   settingsRole.value = currentSettingsRole()
   sidebarOpen.value = false
   workPage.value = ''
+  if (agentsPage.value) {
+    markAgentFailuresSeen()
+    return
+  }
   const query = new URLSearchParams(location.search)
   if (!settingsPage.value && authed.value) {
     if (query.get('view') === 'bookshelf') {
@@ -355,6 +432,54 @@ async function navigateSettings(
   changeUrl(open ? '/settings' + suffix : bookPath('manuscript'))
   await syncPage()
   mobilePane.value = '正文'
+}
+async function navigateAgents(open: boolean) {
+  if (open) {
+    await flushIfNeeded()
+    markAgentFailuresSeen()
+  }
+  changeUrl(open ? '/agents' : bookPath('manuscript'))
+  await syncPage()
+  mobilePane.value = '正文'
+}
+async function jumpFromAgent(item: AgentRuntimeItem) {
+  await flushIfNeeded()
+  agentsPage.value = false
+  settingsPage.value = false
+  if (item.bookId && book.value?.id !== item.bookId) {
+    await openBook(item.bookId, item.chapterId || undefined, Boolean(item.chapterId))
+  }
+  if (!book.value || book.value.id !== item.bookId) {
+    notice('无法定位到对应作品，可能已被删除')
+    return
+  }
+  if (item.source === 'organizer') {
+    await openOrganizer()
+    return
+  }
+  if (item.workflowKind === 'blueprint' || item.workflowKind === 'blueprint_outlines') {
+    showPage('立项蓝图')
+    return
+  }
+  if (item.chapterId && book.value.chapters.some((c) => c.id === item.chapterId)) {
+    workPage.value = ''
+    changeUrl(bookPath('manuscript'))
+    if (detail.value?.id !== item.chapterId) {
+      await openChapter(item.chapterId)
+    }
+    if (item.source === 'chief_chat') {
+      assistantVisible.value = true
+      mobilePane.value = '主编'
+    } else {
+      mobilePane.value = '正文'
+    }
+    return
+  }
+  await overview()
+  if (item.source === 'chief_chat') {
+    assistantVisible.value = true
+    mobilePane.value = '主编'
+  }
 }
 
 const codeViewActive = ref(false)
@@ -439,7 +564,7 @@ function handleShortcut(e: KeyboardEvent) {
     e.preventDefault()
     void openSearch()
   } else if (e.key.toLowerCase() === 's') {
-    if (!settingsPage.value && !workPage.value && detail.value) {
+    if (!settingsPage.value && !agentsPage.value && !workPage.value && detail.value) {
       e.preventDefault()
       flush()
         .then(() => notice('工作稿已保存'))
@@ -1385,6 +1510,7 @@ async function openSearch() {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
+  agentsPage.value = false
   changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'search' }))
   showPage('全书检索')
 }
@@ -1392,12 +1518,14 @@ async function openOrganizer() {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
+  agentsPage.value = false
   changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'organize' }))
   showPage('主编收件箱')
 }
 async function openBookshelf() {
   await flushIfNeeded()
   settingsPage.value = false
+  agentsPage.value = false
   books.value = await api('/books')
   const params = new URLSearchParams({ view: 'bookshelf' })
   if (book.value) params.set('book', book.value.id)
@@ -1460,6 +1588,7 @@ async function notes(tab: string = 'world', preserveCanonFilter = false) {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
+  agentsPage.value = false
   if (!preserveCanonFilter) canonInitialStatus.value = 'all'
   const target = (validAssetKeys.has(tab) ? tab : 'world') as AssetTab
   const query = new URLSearchParams({ book: book.value.id, view: 'notes', section: target })
@@ -1636,7 +1765,7 @@ function archiveRange() {
     class="studio"
     :class="{
       'nav-open': sidebarOpen,
-      'mobile-focus': mobileFocus && !settingsPage && !workPage && !!detail && mobilePane === '正文',
+      'mobile-focus': mobileFocus && !settingsPage && !agentsPage && !workPage && !!detail && mobilePane === '正文',
     }"
   >
     <aside class="app-nav" aria-label="主导航">
@@ -1654,7 +1783,7 @@ function archiveRange() {
         <button
           v-if="book"
           class="current-book-card"
-          :class="{ current: !settingsPage && workPage === '我的书架' }"
+          :class="{ current: !settingsPage && !agentsPage && workPage === '我的书架' }"
           aria-label="打开我的书架切换作品"
           @click="openBookshelf"
         >
@@ -1672,7 +1801,7 @@ function archiveRange() {
         <button
           v-else
           class="current-book-card"
-          :class="{ current: !settingsPage && workPage === '我的书架' }"
+          :class="{ current: !settingsPage && !agentsPage && workPage === '我的书架' }"
           @click="openBookshelf"
         >
           <span class="cbc-top">
@@ -1684,7 +1813,7 @@ function archiveRange() {
         <div v-if="book" class="v2-book-quick-links">
           <button
             type="button"
-            :class="{ current: !settingsPage && workPage === '立项蓝图' }"
+            :class="{ current: !settingsPage && !agentsPage && workPage === '立项蓝图' }"
             title="总大纲 + 卷数 + 章数，由主编与策划分批接力生成全书卷章与每章小纲"
             @click="showPage('立项蓝图')"
           >
@@ -1692,7 +1821,7 @@ function archiveRange() {
           </button>
           <button
             type="button"
-            :class="{ current: !settingsPage && workPage === '作品总览' }"
+            :class="{ current: !settingsPage && !agentsPage && workPage === '作品总览' }"
             @click="overview"
           >
             <UiIcon name="layers" />作品总览
@@ -1746,7 +1875,7 @@ function archiveRange() {
             v-for="ch in group.chapters"
             :key="ch.id"
             class="chapter"
-            :class="{ selected: !settingsPage && !workPage && detail?.id === ch.id }"
+            :class="{ selected: !settingsPage && !agentsPage && !workPage && detail?.id === ch.id }"
             :title="chapterStateTitle(ch)"
             @click="selectChapter(ch.id)"
           >
@@ -1836,24 +1965,50 @@ function archiveRange() {
         </div>
       </nav>
 
-      <nav class="nav-group global-config" aria-label="配置">
-        <h2 class="v2-config-desktop-title">配置</h2>
+      <nav class="nav-group global-config" aria-label="配置与运行监控">
+        <h2 class="v2-config-desktop-title">配置与状态</h2>
         <div class="v2-config-items">
           <button
             v-for="link in settingsLinks"
             :key="link.id"
             :class="{ current: settingsPage && settingsTab === link.id }"
+            :title="link.label"
             :aria-label="link.label"
             :aria-current="settingsPage && settingsTab === link.id ? 'page' : undefined"
             @click="navigateSettings(true, link.id)"
           >
             <UiIcon :name="link.icon" />
-            <span class="nav-label">{{ link.label }}</span>
+            <span class="nav-label">{{ link.shortLabel }}</span>
             <span
               v-if="link.id === 'models' && !modelReady"
-              class="nav-dot-warn"
+              class="nav-dot-warn nav-corner-dot"
               aria-hidden="true"
               title="尚未配置模型"
+            ></span>
+          </button>
+          <button
+            type="button"
+            class="v2-config-status-btn"
+            :class="{ current: agentsPage }"
+            title="全局 Agent 运行状态"
+            aria-label="Agent 状态"
+            :aria-current="agentsPage ? 'page' : undefined"
+            @click="navigateAgents(true)"
+          >
+            <UiIcon name="activity" />
+            <span class="nav-label">状态</span>
+            <span
+              v-if="agentActiveCount > 0"
+              class="nav-agent-badge"
+              :title="`${agentRunningCount} 运行中，${agentQueuedCount} 排队中`"
+            >
+              {{ agentActiveCount }}
+            </span>
+            <span
+              v-else-if="hasUnreadFailures"
+              class="nav-dot-error nav-corner-dot"
+              aria-hidden="true"
+              title="有未查看的异常任务"
             ></span>
           </button>
         </div>
@@ -1878,8 +2033,13 @@ function archiveRange() {
           >
             <UiIcon name="menu" />
           </button>
-          <UiIcon class="desktop-crumb" :name="settingsPage ? 'sliders' : 'book'" />
-          <span class="mobile-crumb-prefix">{{ settingsPage ? '配置' : '工作台' }}</span>
+          <UiIcon
+            class="desktop-crumb"
+            :name="agentsPage ? 'activity' : settingsPage ? 'sliders' : 'book'"
+          />
+          <span class="mobile-crumb-prefix">
+            {{ agentsPage ? '监控' : settingsPage ? '配置' : '工作台' }}
+          </span>
           <i class="mobile-crumb-prefix" aria-hidden="true">›</i>
           <strong>{{ breadcrumb }}</strong>
           <template v-if="workPage">
@@ -1888,9 +2048,23 @@ function archiveRange() {
           </template>
         </div>
         <span v-if="message" class="workspace-status" role="status">{{ message }}</span>
-        <button class="exit-button" aria-label="退出" title="退出登录" @click="requestLogout">
-          <UiIcon name="exit" />
-        </button>
+        <div class="topbar-right">
+          <button
+            v-if="showTopbarAgentCapsule"
+            type="button"
+            class="topbar-agent-capsule"
+            :data-state="agentActiveCount > 0 ? 'running' : 'error'"
+            :class="{ current: agentsPage }"
+            title="查看全局 Agent 运行状态"
+            @click="navigateAgents(true)"
+          >
+            <span class="tac-dot" aria-hidden="true"></span>
+            <span class="tac-text">{{ topbarAgentCapsuleText }}</span>
+          </button>
+          <button class="exit-button" aria-label="退出" title="退出登录" @click="requestLogout">
+            <UiIcon name="exit" />
+          </button>
+        </div>
       </header>
 
       <Settings
@@ -1903,8 +2077,16 @@ function archiveRange() {
         @back="navigateSettings(false)"
       />
 
+      <AgentStatus
+        v-if="agentsPage"
+        @jump="jumpFromAgent"
+        @notice="notice"
+        @seen-failures="markAgentFailuresSeen"
+        @back="navigateAgents(false)"
+      />
+
       <BookOverview
-        v-if="book && workPage === '作品总览'"
+        v-if="!settingsPage && !agentsPage && book && workPage === '作品总览'"
         :key="book.id"
         :book="book"
         :current="activeChapterSummary"
@@ -1924,7 +2106,7 @@ function archiveRange() {
         @notice="notice"
       />
 
-      <nav v-show="!settingsPage && !workPage" class="mobile-tabs">
+      <nav v-show="!settingsPage && !agentsPage && !workPage" class="mobile-tabs">
         <button
           v-for="p in ['目录', '正文', '主编']"
           :key="p"
@@ -1939,7 +2121,7 @@ function archiveRange() {
       </nav>
 
       <div
-        v-show="!settingsPage && !workPage"
+        v-show="!settingsPage && !agentsPage && !workPage"
         class="layout"
         :data-pane="mobilePane"
         :data-paper-theme="paperTheme"
@@ -2495,7 +2677,7 @@ function archiveRange() {
       </div>
 
       <section
-        v-if="workPage && workPage !== '作品总览'"
+        v-if="!settingsPage && !agentsPage && workPage && workPage !== '作品总览'"
         :key="workPage"
         class="work-page"
         :aria-label="workPage"

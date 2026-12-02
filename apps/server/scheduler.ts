@@ -59,7 +59,10 @@ export interface WorkflowGraphRecord {
 
 export interface NodeContext {
   graphId: string
+  graphKind: string
   nodeKey: string
+  nodeLabel: string
+  nodeCount: number
   signal: AbortSignal
   results: ReadonlyMap<string, Record<string, unknown>>
   setInputSummary: (text: string) => void
@@ -109,12 +112,28 @@ interface SemaphoreBucket {
   }>
 }
 
+export interface GatewaySlotSnapshot {
+  gatewayKey: string
+  active: number
+  limit: number
+  queued: number
+}
+
 /**
  * Per-gateway concurrency semaphore so parallel review/draft/rewrite nodes
  * never trigger upstream API rate limits (429).
  */
 export class GatewaySemaphorePool {
+  readonly events = new EventEmitter()
   private buckets = new Map<string, SemaphoreBucket>()
+
+  constructor() {
+    this.events.setMaxListeners(50)
+  }
+
+  private notify() {
+    this.events.emit('change')
+  }
 
   async acquire(
     gatewayKey: string,
@@ -139,11 +158,13 @@ export class GatewaySemaphorePool {
         released = true
         b.active = Math.max(0, b.active - 1)
         this.pump(key, b)
+        this.notify()
       }
     }
 
     if (bucket.active < bucket.limit) {
       bucket.active++
+      this.notify()
       return makeRelease(bucket)
     }
 
@@ -157,12 +178,17 @@ export class GatewaySemaphorePool {
         const onAbort = () => {
           const idx = bucket!.waiters.indexOf(waiter)
           if (idx >= 0) bucket!.waiters.splice(idx, 1)
+          if (bucket!.active === 0 && bucket!.waiters.length === 0) {
+            this.buckets.delete(key)
+          }
+          this.notify()
           reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
         }
         waiter.onAbort = onAbort
         signal.addEventListener('abort', onAbort, { once: true })
       }
       bucket!.waiters.push(waiter)
+      this.notify()
     })
   }
 
@@ -180,6 +206,7 @@ export class GatewaySemaphorePool {
         released = true
         bucket.active = Math.max(0, bucket.active - 1)
         this.pump(key, bucket)
+        this.notify()
       }
       next.resolve(release)
     }
@@ -204,6 +231,21 @@ export class GatewaySemaphorePool {
 
   activeCount(gatewayKey: string) {
     return this.buckets.get(gatewayKey || 'default')?.active ?? 0
+  }
+
+  snapshot(): GatewaySlotSnapshot[] {
+    const out: GatewaySlotSnapshot[] = []
+    for (const [gatewayKey, bucket] of this.buckets.entries()) {
+      if (bucket.active > 0 || bucket.waiters.length > 0) {
+        out.push({
+          gatewayKey,
+          active: bucket.active,
+          limit: bucket.limit,
+          queued: bucket.waiters.length,
+        })
+      }
+    }
+    return out
   }
 }
 
@@ -625,7 +667,10 @@ export class WorkflowScheduler {
             const callIds: number[] = []
             const ctx: NodeContext = {
               graphId,
+              graphKind: spec.kind,
               nodeKey: nodeSpec.nodeKey,
+              nodeLabel: nodeSpec.label,
+              nodeCount: spec.nodes.length,
               signal: controller.signal,
               results,
               setInputSummary: (text: string) => {

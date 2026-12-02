@@ -4672,9 +4672,139 @@ summary {
 .v2-assets-mobile-head {
   display: none;
 }
-.v2-assets-nav-items,
-.v2-config-items {
+.v2-assets-nav-items {
   display: contents;
+}
+.v2-config-items {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.v2-config-items button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 7px 3px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  text-align: center;
+  border-radius: 8px;
+  border: 1px solid #dfd8cc;
+  background: var(--sheet);
+  color: #534e47;
+  white-space: nowrap;
+}
+.v2-config-items button:hover {
+  background: var(--selection);
+  border-color: #cfc6b6;
+}
+.v2-config-items button.current,
+.v2-config-items button.current:hover {
+  background: #edf4f9;
+  border-color: #a9c2d4;
+  color: var(--accent);
+  font-weight: 600;
+}
+.v2-config-items .nav-label {
+  flex: none;
+  font-size: 11px;
+}
+.v2-config-items .nav-corner-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+}
+.nav-dot-error {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #c44134;
+  box-shadow: 0 0 0 2px rgba(196, 65, 52, 0.18);
+  flex: none;
+}
+.nav-agent-badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--sheet);
+}
+.topbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.topbar-agent-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid #b7cad7;
+  background: #edf5fa;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.topbar-agent-capsule:hover,
+.topbar-agent-capsule.current {
+  background: #dfeef7;
+  border-color: var(--accent);
+}
+.topbar-agent-capsule[data-state='error'] {
+  border-color: #e4b6b0;
+  background: #fdf0ee;
+  color: #9c362b;
+}
+.topbar-agent-capsule[data-state='error']:hover,
+.topbar-agent-capsule[data-state='error'].current {
+  background: #fae2df;
+  border-color: #c44134;
+}
+.tac-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(36, 75, 102, 0.18);
+  animation: tac-pulse 1.5s ease-in-out infinite;
+  flex: none;
+}
+.topbar-agent-capsule[data-state='error'] .tac-dot {
+  background: #c44134;
+  box-shadow: 0 0 0 3px rgba(196, 65, 52, 0.18);
+  animation: none;
+}
+.tac-text {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+}
+@keyframes tac-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
 }
 .v2-clean-topbar {
   justify-content: flex-start;
@@ -5188,14 +5318,15 @@ summary {
   }
   .nav-open .app-nav .v2-config-items {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 5px;
   }
   .nav-open .app-nav .v2-config-items button {
+    flex-direction: row;
     justify-content: center;
-    padding: 6px 6px;
-    font-size: 12px;
-    gap: 5px;
+    padding: 6px 4px;
+    font-size: 11.5px;
+    gap: 4px;
     white-space: nowrap;
     background: var(--sheet);
     border: 1px solid var(--line);
@@ -5203,6 +5334,13 @@ summary {
   }
   .nav-open .app-nav .v2-config-items .nav-label {
     flex: none;
+  }
+  .topbar-agent-capsule {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+  .tac-text {
+    font-size: 11px;
   }
 
   /* Issue 2: Mobile Editor Topbar — 2-row grid layout, Mode Switch + More strictly on Row 1 */

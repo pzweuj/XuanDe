@@ -1,0 +1,1356 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  api,
+  protocolNames,
+  subscribeAgentRuntime,
+  thinkingLevelNames,
+  type AgentRuntimeItem,
+  type AgentRuntimeSnapshot,
+  type GatewayProtocol,
+} from './client'
+import UiIcon from './UiIcon.vue'
+
+const emit = defineEmits<{
+  jump: [item: AgentRuntimeItem]
+  notice: [msg: string]
+  back: []
+  'seen-failures': [at: number]
+}>()
+
+const snapshot = ref<AgentRuntimeSnapshot | null>(null)
+const loading = ref(true)
+const connected = ref(false)
+const viewMode = ref<'flat' | 'book'>('flat')
+const historyFilter = ref<'all' | 'failed' | 'done' | 'cancelled'>('all')
+const bookFilter = ref('')
+const expandedIds = reactive(new Set<string>())
+const busyCancel = reactive(new Set<string>())
+const busyRetry = reactive(new Set<string>())
+const now = ref(Date.now())
+
+let unsubscribe: (() => void) | null = null
+let ticker: ReturnType<typeof setInterval> | undefined
+
+const activeItems = computed(() => snapshot.value?.active ?? [])
+const recentItems = computed(() => snapshot.value?.recent ?? [])
+const gateways = computed(() => snapshot.value?.gateways ?? [])
+const summary = computed(
+  () =>
+    snapshot.value?.summary ?? {
+      runningCount: 0,
+      queuedCount: 0,
+      activeCount: 0,
+      activeBookCount: 0,
+      recentFailedCount: 0,
+      latestFailureAt: 0,
+      serverTime: now.value,
+    },
+)
+
+function syncTicker() {
+  if (activeItems.value.length > 0) {
+    if (!ticker) {
+      now.value = Date.now()
+      ticker = setInterval(() => {
+        now.value = Date.now()
+      }, 1000)
+    }
+  } else if (ticker) {
+    clearInterval(ticker)
+    ticker = undefined
+  }
+}
+
+watch(
+  () => activeItems.value.length,
+  () => syncTicker(),
+)
+
+watch(
+  () => summary.value.latestFailureAt,
+  (ts) => {
+    if (ts > 0) emit('seen-failures', ts)
+  },
+)
+
+const groupedActive = computed(() => {
+  const map = new Map<
+    string,
+    { bookId: string; bookTitle: string; items: AgentRuntimeItem[] }
+  >()
+  for (const item of activeItems.value) {
+    let group = map.get(item.bookId)
+    if (!group) {
+      group = { bookId: item.bookId, bookTitle: item.bookTitle || '未命名作品', items: [] }
+      map.set(item.bookId, group)
+    }
+    group.items.push(item)
+  }
+  return [...map.values()]
+})
+
+const historyBooks = computed(() => {
+  const map = new Map<string, string>()
+  for (const item of recentItems.value) {
+    if (item.bookId && !map.has(item.bookId)) {
+      map.set(item.bookId, item.bookTitle || item.bookId)
+    }
+  }
+  return [...map.entries()].map(([id, title]) => ({ id, title }))
+})
+
+const filteredRecent = computed(() =>
+  recentItems.value.filter((item) => {
+    if (bookFilter.value && item.bookId !== bookFilter.value) return false
+    if (historyFilter.value === 'failed') {
+      return item.status === 'failed' || item.status === 'interrupted'
+    }
+    if (historyFilter.value === 'done') return item.status === 'done'
+    if (historyFilter.value === 'cancelled') return item.status === 'cancelled'
+    return true
+  }),
+)
+
+const historyCounts = computed(() => {
+  const list = bookFilter.value
+    ? recentItems.value.filter((i) => i.bookId === bookFilter.value)
+    : recentItems.value
+  return {
+    all: list.length,
+    failed: list.filter((i) => i.status === 'failed' || i.status === 'interrupted').length,
+    done: list.filter((i) => i.status === 'done').length,
+    cancelled: list.filter((i) => i.status === 'cancelled').length,
+  }
+})
+
+async function refresh() {
+  try {
+    const data = await api<AgentRuntimeSnapshot>('/runtime/agents')
+    snapshot.value = data
+    if (data.summary.latestFailureAt > 0) {
+      emit('seen-failures', data.summary.latestFailureAt)
+    }
+  } catch (err) {
+    emit('notice', err instanceof Error ? err.message : '刷新运行状态失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => {
+  void refresh()
+  unsubscribe = subscribeAgentRuntime(
+    'full',
+    (data) => {
+      snapshot.value = data
+      loading.value = false
+      if (data.summary.latestFailureAt > 0) {
+        emit('seen-failures', data.summary.latestFailureAt)
+      }
+    },
+    (isUp) => {
+      connected.value = isUp
+    },
+  )
+  syncTicker()
+})
+
+onBeforeUnmount(() => {
+  unsubscribe?.()
+  unsubscribe = null
+  if (ticker) clearInterval(ticker)
+})
+
+function toggleExpand(id: string) {
+  if (expandedIds.has(id)) expandedIds.delete(id)
+  else expandedIds.add(id)
+}
+
+async function cancelItem(item: AgentRuntimeItem) {
+  if (busyCancel.has(item.id)) return
+  busyCancel.add(item.id)
+  try {
+    const res = await api<{ ok: boolean; cancelled: boolean }>(
+      `/runtime/agents/${encodeURIComponent(item.id)}/cancel`,
+      'POST',
+    )
+    emit('notice', res.cancelled ? '已发送中止信号' : '该任务已结束或无法中止')
+  } catch (err) {
+    emit('notice', err instanceof Error ? err.message : '中止失败')
+  } finally {
+    busyCancel.delete(item.id)
+  }
+}
+
+async function retryItem(item: AgentRuntimeItem) {
+  if (busyRetry.has(item.id)) return
+  busyRetry.add(item.id)
+  try {
+    await api(`/runtime/agents/${encodeURIComponent(item.id)}/retry`, 'POST')
+    emit('notice', `已重新发起「${item.workflowLabel}」`)
+  } catch (err) {
+    emit('notice', err instanceof Error ? err.message : '重试失败')
+  } finally {
+    busyRetry.delete(item.id)
+  }
+}
+
+function formatDuration(totalSec: number) {
+  const sec = Math.max(0, Math.floor(totalSec))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function elapsedFor(item: AgentRuntimeItem) {
+  const end = item.finishedAt ?? now.value
+  return formatDuration((end - item.startedAt) / 1000)
+}
+
+function formatOffset(item: AgentRuntimeItem, at: number) {
+  return '+' + formatDuration((at - item.startedAt) / 1000)
+}
+
+function formatRelativeTime(ts?: number) {
+  if (!ts) return ''
+  const diffSec = Math.max(0, Math.floor((now.value - ts) / 1000))
+  if (diffSec < 60) return '刚刚'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  const d = new Date(ts)
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function phaseText(item: AgentRuntimeItem) {
+  const p = item.phase
+  if (p === 'queued') {
+    return item.gatewayName ? `排队中（等待 ${item.gatewayName} 并发槽位）` : '排队中（等待网关并发槽位）'
+  }
+  if (p === 'connecting') return '等待模型响应…'
+  if (p === 'thinking') {
+    return item.thinkingChars
+      ? `深度思考中（已思考 ${item.thinkingChars.toLocaleString()} 字）`
+      : '深度思考中…'
+  }
+  if (p === 'tool') {
+    return item.toolDesc ? `正在调用工具：${item.toolDesc}` : '正在调用查书工具…'
+  }
+  if (p === 'streaming') {
+    return item.outputChars
+      ? `流式生成中（已输出 ${item.outputChars.toLocaleString()} 字）`
+      : '流式生成中…'
+  }
+  if (p === 'repairing') return '自修复 / 重试中…'
+  if (p === 'done') return '执行完成'
+  if (p === 'cancelled') return '已中止'
+  if (p === 'interrupted') return '服务重启中断'
+  if (p === 'failed') return '执行异常'
+  return '运行中'
+}
+
+function statusBadgeLabel(status: AgentRuntimeItem['status']) {
+  if (status === 'running') return '运行中'
+  if (status === 'queued') return '排队中'
+  if (status === 'done') return '已完成'
+  if (status === 'cancelled') return '已中止'
+  if (status === 'interrupted') return '已中断'
+  return '异常'
+}
+
+function locationSubLabel(item: AgentRuntimeItem) {
+  if (item.chapterTitle) {
+    return item.volumeName ? `${item.volumeName} · ${item.chapterTitle}` : item.chapterTitle
+  }
+  if (item.source === 'organizer') return '全书 · 主编收件箱'
+  if (item.workflowKind === 'blueprint' || item.workflowKind === 'blueprint_outlines') {
+    return '全书 · 立项蓝图'
+  }
+  if (item.source === 'chief_chat') return '全书 · 主编对话'
+  return '全书级任务'
+}
+
+function protocolLabel(p: string) {
+  return p && p in protocolNames ? protocolNames[p as GatewayProtocol] : p
+}
+
+function usageSummary(item: AgentRuntimeItem) {
+  const u = item.usage
+  if (!u || (!u.totalTokens && !u.input && !u.output)) return ''
+  const parts = [`输入 ${u.input.toLocaleString()}`, `输出 ${u.output.toLocaleString()}`]
+  if (u.cacheRead > 0) parts.push(`缓存命中 ${u.cacheRead.toLocaleString()}`)
+  return `Token：${parts.join(' · ')}`
+}
+</script>
+
+<template>
+  <section class="work-page agent-status-page" aria-label="全局 Agent 运行状态">
+    <header class="as-head">
+      <div class="as-head-main">
+        <div class="as-title-row">
+          <h1>Agent 运行状态</h1>
+          <span class="as-conn-pill" :data-live="connected ? 'true' : 'false'">
+            <span class="as-conn-dot"></span>
+            {{ connected ? '实时同步' : '重连中' }}
+          </span>
+        </div>
+        <p class="muted as-subtitle">
+          全作品实时监控：工作流、后台归档、立项蓝图、收件箱整理与主编对话一目了然
+        </p>
+      </div>
+      <div class="as-head-actions">
+        <button type="button" @click="refresh" :disabled="loading">
+          <UiIcon name="reset" />刷新
+        </button>
+        <button type="button" @click="emit('back')">
+          <UiIcon name="chevron-left" />返回工作台
+        </button>
+      </div>
+    </header>
+
+    <!-- Summary KPI Strip -->
+    <section class="as-kpi-grid" aria-label="运行汇总">
+      <article class="as-kpi-card" :data-highlight="summary.runningCount > 0 ? 'active' : ''">
+        <span class="as-kpi-label">运行中 Agent</span>
+        <strong class="as-kpi-value">{{ summary.runningCount }}</strong>
+        <small class="muted">正在思考、查书或生成</small>
+      </article>
+      <article class="as-kpi-card" :data-highlight="summary.queuedCount > 0 ? 'warn' : ''">
+        <span class="as-kpi-label">排队等待</span>
+        <strong class="as-kpi-value">{{ summary.queuedCount }}</strong>
+        <small class="muted">等待网关并发槽位</small>
+      </article>
+      <article class="as-kpi-card">
+        <span class="as-kpi-label">活跃作品</span>
+        <strong class="as-kpi-value">{{ summary.activeBookCount }}</strong>
+        <small class="muted">当前有任务运行的作品数</small>
+      </article>
+      <article class="as-kpi-card" :data-highlight="summary.recentFailedCount > 0 ? 'error' : ''">
+        <span class="as-kpi-label">近期异常</span>
+        <strong class="as-kpi-value">{{ summary.recentFailedCount }}</strong>
+        <small class="muted">最近 50 条记录中的失败/中断</small>
+      </article>
+    </section>
+
+    <!-- Gateway Concurrency Pool Strip -->
+    <section v-if="gateways.length" class="as-gateways" aria-label="网关并发槽位">
+      <div class="as-section-head">
+        <h2>网关并发槽位</h2>
+        <span class="muted as-section-hint">同一网关并发满载时，新任务会自动排队避免触发上游限流</span>
+      </div>
+      <div class="as-gw-grid">
+        <article
+          v-for="gw in gateways"
+          :key="gw.id"
+          class="as-gw-card"
+          :data-busy="gw.active > 0 || gw.queued > 0 ? 'true' : 'false'"
+          :data-full="gw.active >= gw.limit ? 'true' : 'false'"
+        >
+          <div class="as-gw-top">
+            <strong class="as-gw-name">{{ gw.name }}</strong>
+            <span class="as-gw-nums">
+              <code>{{ gw.active }} / {{ gw.limit }}</code>
+              <span v-if="gw.queued > 0" class="as-gw-queue">排队 {{ gw.queued }}</span>
+            </span>
+          </div>
+          <div class="as-gw-bar" role="progressbar" :aria-valuenow="gw.active" :aria-valuemax="gw.limit">
+            <span
+              class="as-gw-fill"
+              :style="{ width: Math.min(100, Math.round((gw.active / Math.max(1, gw.limit)) * 100)) + '%' }"
+            ></span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Active Agents Section -->
+    <section class="as-section" aria-label="正在工作的 Agent">
+      <div class="as-section-head">
+        <div class="as-section-title">
+          <h2>当前工作中</h2>
+          <span class="as-count-pill" :data-active="activeItems.length > 0 ? 'true' : 'false'">
+            {{ activeItems.length }}
+          </span>
+        </div>
+        <div v-if="activeItems.length > 0" class="as-view-switch" role="group" aria-label="列表组织方式">
+          <button
+            type="button"
+            :class="{ active: viewMode === 'flat' }"
+            @click="viewMode = 'flat'"
+          >
+            按时间平铺
+          </button>
+          <button
+            type="button"
+            :class="{ active: viewMode === 'book' }"
+            @click="viewMode = 'book'"
+          >
+            按作品分组
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!loading && activeItems.length === 0" class="empty-card as-empty">
+        当前所有 Agent 均处于空闲状态。启动章节起草、双审稿、后台归档、立项蓝图、收件箱整理或主编对话后，这里会实时显示每个 Agent 的位置与进度。
+      </div>
+
+      <!-- Flat List -->
+      <div v-else-if="viewMode === 'flat'" class="as-card-list">
+        <article
+          v-for="item in activeItems"
+          :key="item.id"
+          class="as-agent-card"
+          :data-status="item.status"
+          :data-phase="item.phase"
+        >
+          <div class="as-card-main">
+            <div class="as-card-left">
+              <span class="as-live-dot" :data-phase="item.phase"></span>
+              <div class="as-card-info">
+                <div class="as-card-loc-row">
+                  <button
+                    type="button"
+                    class="as-loc-link"
+                    title="一键跳转到对应作品与章节"
+                    @click="emit('jump', item)"
+                  >
+                    <strong class="as-book-name">《{{ item.bookTitle }}》</strong>
+                    <span class="as-loc-sep">›</span>
+                    <span class="as-ch-name">{{ locationSubLabel(item) }}</span>
+                  </button>
+                  <span class="as-role-chip">{{ item.roleLabel }}</span>
+                  <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                  <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
+                    {{ item.taskLabel }}
+                  </span>
+                </div>
+                <div class="as-card-phase-row">
+                  <span class="as-phase-text">{{ phaseText(item) }}</span>
+                  <span class="as-meta-sep">·</span>
+                  <span class="as-meta-item">{{ item.model }}</span>
+                  <span v-if="item.gatewayName" class="as-meta-item muted">{{ item.gatewayName }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="as-card-right">
+              <span class="as-timer" title="已运行时间">{{ elapsedFor(item) }}</span>
+              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                <UiIcon name="arrow-right" />直达
+              </button>
+              <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
+                {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+              </button>
+              <button
+                v-if="item.canCancel"
+                type="button"
+                class="as-btn-sm as-btn-danger"
+                :disabled="busyCancel.has(item.id)"
+                @click="cancelItem(item)"
+              >
+                <UiIcon name="stop" />{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Expanded PiMonitor-style Details -->
+          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+            <div class="as-detail-meta">
+              <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
+              <span><strong>使用模型：</strong>{{ item.model || '未知' }}</span>
+              <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
+              <span v-if="item.protocol"><strong>协议：</strong>{{ protocolLabel(item.protocol) }}</span>
+              <span v-if="item.thinkingLevel">
+                <strong>思考强度：</strong>{{ thinkingLevelNames[item.thinkingLevel] ?? item.thinkingLevel }}
+              </span>
+              <span v-if="item.timeoutSec"><strong>超时上限：</strong>{{ item.timeoutSec }} 秒</span>
+              <span v-if="item.thinkingChars"><strong>思考字符：</strong>{{ item.thinkingChars.toLocaleString() }}</span>
+              <span v-if="item.outputChars"><strong>输出字符：</strong>{{ item.outputChars.toLocaleString() }}</span>
+              <span v-if="usageSummary(item)"><strong>{{ usageSummary(item) }}</strong></span>
+            </div>
+
+            <div v-if="item.thinkingPreview" class="as-thinking-box">
+              <small class="muted">模型思考片段（实时截取）</small>
+              <p>{{ item.thinkingPreview }}</p>
+            </div>
+
+            <div v-if="item.toolTrace.length" class="as-tool-trace">
+              <small class="muted">工具调用记录（{{ item.toolTrace.length }}）</small>
+              <ul>
+                <li v-for="(t, i) in item.toolTrace" :key="i" :data-error="t.isError ? 'true' : 'false'">
+                  <code>{{ t.toolName }}</code>
+                  <span>{{ t.summary || (t.isError ? '调用出错' : '完成') }}</span>
+                </li>
+              </ul>
+            </div>
+
+            <ol v-if="item.events.length" class="as-events">
+              <li
+                v-for="(ev, idx) in [...item.events].reverse()"
+                :key="ev.at + '-' + idx"
+                :data-kind="ev.kind"
+              >
+                <code>{{ formatOffset(item, ev.at) }}</code>
+                <span>{{ ev.text }}</span>
+              </li>
+            </ol>
+          </div>
+        </article>
+      </div>
+
+      <!-- Grouped By Book -->
+      <div v-else class="as-book-groups">
+        <section v-for="group in groupedActive" :key="group.bookId" class="as-book-group">
+          <header class="as-group-head">
+            <strong>《{{ group.bookTitle }}》</strong>
+            <span class="as-count-pill" data-active="true">{{ group.items.length }} 个 Agent</span>
+          </header>
+          <div class="as-card-list">
+            <article
+              v-for="item in group.items"
+              :key="item.id"
+              class="as-agent-card"
+              :data-status="item.status"
+              :data-phase="item.phase"
+            >
+              <div class="as-card-main">
+                <div class="as-card-left">
+                  <span class="as-live-dot" :data-phase="item.phase"></span>
+                  <div class="as-card-info">
+                    <div class="as-card-loc-row">
+                      <button
+                        type="button"
+                        class="as-loc-link"
+                        title="一键跳转到对应章节"
+                        @click="emit('jump', item)"
+                      >
+                        <span class="as-ch-name as-ch-strong">{{ locationSubLabel(item) }}</span>
+                      </button>
+                      <span class="as-role-chip">{{ item.roleLabel }}</span>
+                      <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                      <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
+                        {{ item.taskLabel }}
+                      </span>
+                    </div>
+                    <div class="as-card-phase-row">
+                      <span class="as-phase-text">{{ phaseText(item) }}</span>
+                      <span class="as-meta-sep">·</span>
+                      <span class="as-meta-item">{{ item.model }}</span>
+                      <span v-if="item.gatewayName" class="as-meta-item muted">{{ item.gatewayName }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="as-card-right">
+                  <span class="as-timer">{{ elapsedFor(item) }}</span>
+                  <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                    <UiIcon name="arrow-right" />直达
+                  </button>
+                  <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
+                    {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+                  </button>
+                  <button
+                    v-if="item.canCancel"
+                    type="button"
+                    class="as-btn-sm as-btn-danger"
+                    :disabled="busyCancel.has(item.id)"
+                    @click="cancelItem(item)"
+                  >
+                    <UiIcon name="stop" />{{ item.multiNodeWorkflow ? '中止工作流' : '中止' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+                <div class="as-detail-meta">
+                  <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
+                  <span><strong>使用模型：</strong>{{ item.model || '未知' }}</span>
+                  <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
+                  <span v-if="item.protocol"><strong>协议：</strong>{{ protocolLabel(item.protocol) }}</span>
+                  <span v-if="item.thinkingChars"><strong>思考字符：</strong>{{ item.thinkingChars.toLocaleString() }}</span>
+                  <span v-if="item.outputChars"><strong>输出字符：</strong>{{ item.outputChars.toLocaleString() }}</span>
+                </div>
+                <div v-if="item.thinkingPreview" class="as-thinking-box">
+                  <small class="muted">模型思考片段（实时截取）</small>
+                  <p>{{ item.thinkingPreview }}</p>
+                </div>
+                <ol v-if="item.events.length" class="as-events">
+                  <li
+                    v-for="(ev, idx) in [...item.events].reverse()"
+                    :key="ev.at + '-' + idx"
+                    :data-kind="ev.kind"
+                  >
+                    <code>{{ formatOffset(item, ev.at) }}</code>
+                    <span>{{ ev.text }}</span>
+                  </li>
+                </ol>
+              </div>
+            </article>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Recent History Section -->
+    <section class="as-section" aria-label="近期运行记录">
+      <div class="as-section-head as-history-head">
+        <div class="as-section-title">
+          <h2>近期记录</h2>
+          <span class="as-count-pill">{{ filteredRecent.length }}</span>
+        </div>
+        <div class="as-history-controls">
+          <div class="pill-tabs">
+            <button
+              type="button"
+              :class="{ active: historyFilter === 'all' }"
+              @click="historyFilter = 'all'"
+            >
+              全部 <span>{{ historyCounts.all }}</span>
+            </button>
+            <button
+              type="button"
+              :class="{ active: historyFilter === 'failed' }"
+              @click="historyFilter = 'failed'"
+            >
+              异常 <span>{{ historyCounts.failed }}</span>
+            </button>
+            <button
+              type="button"
+              :class="{ active: historyFilter === 'done' }"
+              @click="historyFilter = 'done'"
+            >
+              已完成 <span>{{ historyCounts.done }}</span>
+            </button>
+            <button
+              type="button"
+              :class="{ active: historyFilter === 'cancelled' }"
+              @click="historyFilter = 'cancelled'"
+            >
+              已中止 <span>{{ historyCounts.cancelled }}</span>
+            </button>
+          </div>
+          <select
+            v-if="historyBooks.length > 1"
+            v-model="bookFilter"
+            class="as-book-select"
+            aria-label="按作品筛选"
+          >
+            <option value="">全部作品</option>
+            <option v-for="b in historyBooks" :key="b.id" :value="b.id">《{{ b.title }}》</option>
+          </select>
+        </div>
+      </div>
+
+      <div v-if="filteredRecent.length === 0" class="empty-card as-empty">
+        暂无符合条件的近期运行记录。
+      </div>
+
+      <div v-else class="as-card-list as-history-list">
+        <article
+          v-for="item in filteredRecent"
+          :key="item.id"
+          class="as-agent-card as-history-card"
+          :data-status="item.status"
+        >
+          <div class="as-card-main">
+            <div class="as-card-left">
+              <span class="state-chip" :data-state="item.status">{{ statusBadgeLabel(item.status) }}</span>
+              <div class="as-card-info">
+                <div class="as-card-loc-row">
+                  <button
+                    type="button"
+                    class="as-loc-link"
+                    title="一键跳转到对应作品与章节"
+                    @click="emit('jump', item)"
+                  >
+                    <strong class="as-book-name">《{{ item.bookTitle }}》</strong>
+                    <span class="as-loc-sep">›</span>
+                    <span class="as-ch-name">{{ locationSubLabel(item) }}</span>
+                  </button>
+                  <span class="as-role-chip">{{ item.roleLabel }}</span>
+                  <span class="as-wf-chip">{{ item.workflowLabel }}</span>
+                  <span v-if="item.taskLabel && item.taskLabel !== item.workflowLabel" class="as-task-label">
+                    {{ item.taskLabel }}
+                  </span>
+                </div>
+                <div class="as-card-phase-row">
+                  <span v-if="item.error" class="as-err-inline">{{ item.error }}</span>
+                  <span v-else class="muted">
+                    {{ item.model || '未记录模型' }}
+                    <template v-if="usageSummary(item)"> · {{ usageSummary(item) }}</template>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="as-card-right">
+              <span class="as-meta-time" :title="item.finishedAt ? new Date(item.finishedAt).toLocaleString() : ''">
+                耗时 {{ elapsedFor(item) }} · {{ formatRelativeTime(item.finishedAt ?? item.updatedAt) }}
+              </span>
+              <button type="button" class="as-btn-sm" @click="emit('jump', item)">
+                <UiIcon name="arrow-right" />直达
+              </button>
+              <button
+                v-if="item.canRetry"
+                type="button"
+                class="as-btn-sm as-btn-retry"
+                :disabled="busyRetry.has(item.id)"
+                @click="retryItem(item)"
+              >
+                <UiIcon name="reset" />重试
+              </button>
+              <button type="button" class="as-btn-sm" @click="toggleExpand(item.id)">
+                {{ expandedIds.has(item.id) ? '收起' : '详情' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="expandedIds.has(item.id)" class="as-card-detail">
+            <div v-if="item.error" class="as-error-box">
+              <strong>异常信息：</strong>
+              <p>{{ item.error }}</p>
+            </div>
+            <div class="as-detail-meta">
+              <span><strong>执行角色：</strong>{{ item.roleLabel }}</span>
+              <span v-if="item.model"><strong>使用模型：</strong>{{ item.model }}</span>
+              <span v-if="item.gatewayName"><strong>网关：</strong>{{ item.gatewayName }}</span>
+              <span v-if="item.protocol"><strong>协议：</strong>{{ protocolLabel(item.protocol) }}</span>
+              <span><strong>耗时：</strong>{{ elapsedFor(item) }}</span>
+              <span v-if="item.thinkingChars"><strong>思考字符：</strong>{{ item.thinkingChars.toLocaleString() }}</span>
+              <span v-if="item.outputChars"><strong>输出字符：</strong>{{ item.outputChars.toLocaleString() }}</span>
+              <span v-if="usageSummary(item)"><strong>{{ usageSummary(item) }}</strong></span>
+            </div>
+            <div v-if="item.toolTrace.length" class="as-tool-trace">
+              <small class="muted">工具调用记录（{{ item.toolTrace.length }}）</small>
+              <ul>
+                <li v-for="(t, i) in item.toolTrace" :key="i" :data-error="t.isError ? 'true' : 'false'">
+                  <code>{{ t.toolName }}</code>
+                  <span>{{ t.summary || (t.isError ? '调用出错' : '完成') }}</span>
+                </li>
+              </ul>
+            </div>
+            <ol v-if="item.events.length" class="as-events">
+              <li
+                v-for="(ev, idx) in [...item.events].reverse()"
+                :key="ev.at + '-' + idx"
+                :data-kind="ev.kind"
+              >
+                <code>{{ formatOffset(item, ev.at) }}</code>
+                <span>{{ ev.text }}</span>
+              </li>
+            </ol>
+            <p v-else-if="!item.error" class="muted" style="margin: 0; font-size: 12px">
+              无更多过程日志。
+            </p>
+          </div>
+        </article>
+      </div>
+    </section>
+  </section>
+</template>
+
+<style scoped>
+.agent-status-page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 22px 26px 40px;
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+  overflow: auto;
+}
+.as-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.as-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.as-title-row h1 {
+  margin: 0;
+  font-size: 1.45rem;
+}
+.as-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.as-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--field);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+.as-conn-pill[data-live='true'] {
+  background: #e9f3ee;
+  color: #1f5c41;
+  border-color: #c2dfd0;
+}
+.as-conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a99f91;
+}
+.as-conn-pill[data-live='true'] .as-conn-dot {
+  background: #2e6b54;
+}
+.as-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.as-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.as-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--sheet);
+}
+.as-kpi-card[data-highlight='active'] {
+  border-color: #b7cad7;
+  background: #f5f9fc;
+}
+.as-kpi-card[data-highlight='warn'] {
+  border-color: #e4cca0;
+  background: #fdf9ef;
+}
+.as-kpi-card[data-highlight='error'] {
+  border-color: #e5bbb6;
+  background: #fdf5f4;
+}
+.as-kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.as-kpi-value {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 1.65rem;
+  line-height: 1.15;
+  color: var(--ink);
+}
+.as-kpi-card[data-highlight='active'] .as-kpi-value {
+  color: var(--accent);
+}
+.as-kpi-card[data-highlight='warn'] .as-kpi-value {
+  color: #8a5a14;
+}
+.as-kpi-card[data-highlight='error'] .as-kpi-value {
+  color: #9c362b;
+}
+.as-kpi-card small {
+  font-size: 11.5px;
+}
+.as-gateways,
+.as-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.as-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.as-section-head h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.as-section-hint {
+  font-size: 12px;
+}
+.as-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.as-count-pill {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--field);
+  color: var(--muted);
+}
+.as-count-pill[data-active='true'] {
+  background: #e5eff6;
+  color: var(--accent);
+}
+.as-gw-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.as-gw-card {
+  padding: 10px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sheet);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.as-gw-card[data-busy='true'] {
+  border-color: #b7cad7;
+}
+.as-gw-card[data-full='true'] {
+  border-color: #dfb876;
+  background: #fdfaf2;
+}
+.as-gw-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.as-gw-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.as-gw-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.as-gw-nums code {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.as-gw-queue {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: #fdf2dc;
+  color: #8a5a14;
+  font-weight: 600;
+}
+.as-gw-bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--field);
+  overflow: hidden;
+}
+.as-gw-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.as-gw-card[data-full='true'] .as-gw-fill {
+  background: #b6761c;
+}
+.as-view-switch {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--sheet);
+}
+.as-view-switch button {
+  border: 0;
+  border-radius: 0;
+  padding: 4px 11px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--muted);
+}
+.as-view-switch button.active {
+  background: var(--accent);
+  color: #fff;
+}
+.as-empty {
+  padding: 20px;
+  font-size: 13.5px;
+}
+.as-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.as-book-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.as-book-group {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 12px;
+  background: var(--paper);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.as-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: 'STIX Two Text', 'Songti SC', SimSun, serif;
+  font-size: 15px;
+}
+.as-agent-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sheet);
+  overflow: hidden;
+}
+.as-agent-card[data-status='running'] {
+  border-color: #b7cad7;
+  background: #f8fbfd;
+}
+.as-agent-card[data-status='queued'] {
+  border-color: #e4cca0;
+  background: #fdfbf4;
+}
+.as-agent-card[data-status='failed'],
+.as-agent-card[data-status='interrupted'] {
+  border-color: #e4c0bc;
+}
+.as-card-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  flex-wrap: wrap;
+}
+.as-card-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.as-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex: none;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(36, 75, 102, 0.16);
+  animation: as-pulse 1.5s ease-in-out infinite;
+}
+.as-live-dot[data-phase='queued'] {
+  background: #b6761c;
+  box-shadow: 0 0 0 3px rgba(182, 118, 28, 0.16);
+}
+@keyframes as-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+.as-card-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.as-card-loc-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.as-loc-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13.5px;
+  text-align: left;
+  max-width: 100%;
+}
+.as-loc-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.as-book-name {
+  font-family: 'STIX Two Text', 'Songti SC', SimSun, serif;
+  font-weight: 650;
+}
+.as-loc-sep {
+  color: var(--muted);
+}
+.as-ch-name {
+  font-size: 13px;
+  color: var(--ink);
+}
+.as-ch-strong {
+  font-weight: 600;
+}
+.as-role-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: #e5eff6;
+  color: var(--accent);
+}
+.as-wf-chip {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--field);
+  color: var(--muted);
+}
+.as-task-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.as-card-phase-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.as-phase-text {
+  color: var(--ink);
+  font-weight: 500;
+}
+.as-meta-sep {
+  color: #b7afa2;
+}
+.as-meta-item {
+  font-size: 12px;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  color: var(--muted);
+}
+.as-err-inline {
+  color: #9c362b;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+}
+.as-card-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.as-timer {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  padding-right: 4px;
+}
+.as-meta-time {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  padding-right: 4px;
+}
+.as-btn-sm {
+  padding: 4px 9px;
+  font-size: 12px;
+  gap: 4px;
+  background: var(--paper);
+}
+.as-btn-sm .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.as-btn-danger {
+  color: #9c362b;
+  border-color: #e2bab5;
+}
+.as-btn-danger:hover {
+  background: #fbece9;
+}
+.as-btn-retry {
+  color: var(--accent);
+  border-color: #b7cad7;
+}
+.as-btn-retry:hover {
+  background: #edf4f9;
+}
+.as-card-detail {
+  border-top: 1px solid var(--line);
+  padding: 12px 14px;
+  background: var(--paper);
+  display: grid;
+  gap: 10px;
+}
+.as-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.as-detail-meta strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.as-thinking-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--sheet);
+  border: 1px dashed #d3cab9;
+}
+.as-thinking-box small {
+  display: block;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.as-thinking-box p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.as-error-box {
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: #fdf1ef;
+  border: 1px solid #e6bfba;
+  color: #8f2d23;
+  font-size: 12.5px;
+}
+.as-error-box p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.as-tool-trace small {
+  display: block;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.as-tool-trace ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.as-tool-trace li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.as-tool-trace code {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--field);
+  color: var(--accent);
+}
+.as-tool-trace li[data-error='true'] span {
+  color: #9c362b;
+}
+.as-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  max-height: 190px;
+  overflow: auto;
+  font-size: 12px;
+}
+.as-events li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.45;
+}
+.as-events code {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+}
+.as-events li[data-kind='error'] span {
+  color: #9c362b;
+}
+.as-events li[data-kind='done'] span {
+  color: #1f5c41;
+  font-weight: 600;
+}
+.as-events li[data-kind='repair'] span,
+.as-events li[data-kind='retry'] span {
+  color: #8a5a14;
+}
+.as-history-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.as-book-select {
+  width: auto;
+  min-width: 130px;
+  max-width: 210px;
+  padding: 4px 26px 4px 10px;
+  font-size: 12.5px;
+  height: 30px;
+  background: var(--sheet);
+}
+
+@media (max-width: 820px) {
+  .agent-status-page {
+    padding: 14px 14px 32px;
+    gap: 16px;
+  }
+  .as-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .as-card-main {
+    padding: 10px 12px;
+  }
+  .as-card-right {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+</style>

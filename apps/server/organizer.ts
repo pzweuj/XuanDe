@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { AgentRegistry } from './agent-registry.js'
 import {
   emptyUsage,
   roleMaxTokens,
@@ -827,9 +828,27 @@ export class AssetOrganizer {
   private controllers = new Map<string, AbortController>()
   private activeSandboxes = new Set<OrganizerSandbox>()
 
-  constructor(private settings: Settings) {
+  constructor(
+    private settings: Settings,
+    private registry?: AgentRegistry,
+  ) {
     this.events.setMaxListeners(50)
     cleanupStaleOrganizerSandboxes()
+  }
+
+  cancel(oid: string): boolean {
+    const ac = this.controllers.get(oid)
+    if (!ac) return false
+    ac.abort(new DOMException('作者已中止收件箱整理', 'AbortError'))
+    return true
+  }
+
+  isBookBusy(bookId: string): boolean {
+    for (const [oid] of this.controllers) {
+      const job = this.jobs.get(oid)
+      if (job && job.bookId === bookId) return true
+    }
+    return false
   }
 
   start(book: Book, input: z.infer<typeof organizeInputSchema>): OrganizeJobState {
@@ -903,6 +922,26 @@ export class AssetOrganizer {
     this.jobs.set(oid, state)
     const ac = new AbortController()
     this.controllers.set(oid, ac)
+
+    const agentHandle = this.registry?.register(
+      {
+        source: 'organizer',
+        book,
+        role: 'organizer',
+        workflowKind: 'organizer',
+        taskLabel: `整理 ${input.files.length} 份材料`,
+        jobId: oid,
+        canCancel: true,
+        gatewayKey: cfg.gatewayId ?? cfg.url,
+        model: cfg.model,
+        protocol: cfg.protocol,
+        thinkingLevel,
+        timeoutSec,
+        initialPhase: 'connecting',
+        initialEventText: state.activity.events[0]?.text,
+      },
+      () => this.cancel(oid),
+    )
 
     const existing = {
       title: book.title,
@@ -993,6 +1032,7 @@ export class AssetOrganizer {
               if (evt.phase === 'start') {
                 if (evt.toolName === 'run_python') {
                   state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
+                  agentHandle?.onToolStart(evt.toolName, evt.args, '在临时沙箱执行 Python 3 解析脚本')
                   pushEvent({
                     at: Date.now(),
                     kind: 'tool',
@@ -1002,6 +1042,7 @@ export class AssetOrganizer {
                   const p = String(a.path ?? '')
                   const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
                   state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
+                  agentHandle?.onToolStart(evt.toolName, evt.args, `读取沙箱文件 ${p}${sl}`)
                   pushEvent({
                     at: Date.now(),
                     kind: 'tool',
@@ -1011,6 +1052,7 @@ export class AssetOrganizer {
               } else if (evt.phase === 'end') {
                 const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
                 const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
+                agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
                 pushEvent({
                   at: Date.now(),
                   kind: evt.isError ? 'error' : 'tool',
@@ -1019,6 +1061,7 @@ export class AssetOrganizer {
               }
             },
             onActivity: (evt) => {
+              agentHandle?.onActivity(evt)
               state.activity.phase = evt.phase
               if (evt.thinkingChars !== undefined)
                 state.activity.thinkingChars = evt.thinkingChars
@@ -1069,6 +1112,7 @@ export class AssetOrganizer {
               thinkingLevel,
               validate: (text) => organizePlanSchema.parse(jsonResult(text)),
               onActivity: (evt) => {
+                agentHandle?.onActivity(evt)
                 state.activity.phase = evt.phase
                 if (evt.thinkingChars !== undefined)
                   state.activity.thinkingChars = evt.thinkingChars
@@ -1097,13 +1141,19 @@ export class AssetOrganizer {
         state.activity.finishedAt = Date.now()
         state.stage = '归类完成，请核对后一键入库'
         pushEvent({ at: Date.now(), kind: 'done', text: '全部材料归类完成，等待作者核对入库' })
+        agentHandle?.finish('done', {
+          usage: state.usage,
+          outputChars: state.activity.outputChars,
+        })
       } catch (err) {
+        const aborted = ac.signal.aborted
         state.status = 'failed'
-        state.error = err instanceof Error ? err.message : String(err)
-        state.activity.phase = 'failed'
+        state.error = aborted ? '作者已中止收件箱整理' : err instanceof Error ? err.message : String(err)
+        state.activity.phase = aborted ? 'cancelled' : 'failed'
         state.activity.finishedAt = Date.now()
-        state.stage = '归类失败'
+        state.stage = aborted ? '已中止整理' : '归类失败'
         pushEvent({ at: Date.now(), kind: 'error', text: state.error.slice(0, 120) })
+        agentHandle?.finish(aborted ? 'cancelled' : 'failed', { error: state.error })
       } finally {
         if (sandbox) {
           sandbox.cleanup()

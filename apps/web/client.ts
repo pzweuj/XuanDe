@@ -761,6 +761,162 @@ export const states: Record<string, string> = {
   cancelled: '已取消',
 }
 
+export interface AgentRuntimeToolTrace {
+  toolName: string
+  args: unknown
+  summary: string
+  isError: boolean
+  durationMs?: number
+}
+export type AgentSourceKind = 'workflow' | 'chief_chat' | 'organizer' | 'legacy_job'
+export type AgentRunStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+export type AgentRunPhase =
+  | 'queued'
+  | 'connecting'
+  | 'thinking'
+  | 'tool'
+  | 'streaming'
+  | 'repairing'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface AgentRuntimeItem {
+  id: string
+  source: AgentSourceKind
+  status: AgentRunStatus
+  phase: AgentRunPhase
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  volumeName: string
+  role: string
+  roleLabel: string
+  workflowKind: string
+  workflowLabel: string
+  taskLabel: string
+  graphId?: string
+  nodeKey?: string
+  jobId?: string
+  multiNodeWorkflow?: boolean
+  canCancel: boolean
+  canRetry: boolean
+  gatewayId: string
+  gatewayName: string
+  model: string
+  protocol: string
+  thinkingLevel?: ThinkingLevel
+  timeoutSec?: number
+  thinkingChars: number
+  outputChars: number
+  thinkingPreview: string
+  toolDesc: string
+  usage?: {
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+    totalTokens: number
+  }
+  error: string
+  events: Array<{
+    at: number
+    kind: 'start' | 'thinking' | 'tool' | 'streaming' | 'repair' | 'retry' | 'done' | 'error'
+    text: string
+  }>
+  toolTrace: AgentRuntimeToolTrace[]
+  startedAt: number
+  finishedAt?: number
+  updatedAt: number
+}
+
+export interface GatewaySlotItem {
+  id: string
+  name: string
+  active: number
+  limit: number
+  queued: number
+}
+
+export interface AgentRuntimeSummary {
+  runningCount: number
+  queuedCount: number
+  activeCount: number
+  activeBookCount: number
+  recentFailedCount: number
+  latestFailureAt: number
+  serverTime: number
+}
+
+export interface AgentRuntimeSnapshot {
+  summary: AgentRuntimeSummary
+  gateways: GatewaySlotItem[]
+  active: AgentRuntimeItem[]
+  recent: AgentRuntimeItem[]
+}
+
+export function subscribeAgentRuntime(
+  mode: 'full',
+  onData: (data: AgentRuntimeSnapshot) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void
+export function subscribeAgentRuntime(
+  mode: 'summary',
+  onData: (data: AgentRuntimeSummary) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void
+export function subscribeAgentRuntime(
+  mode: 'full' | 'summary',
+  onData: (data: any) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  let closed = false
+  let es: EventSource | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let backoffMs = 1000
+
+  const url =
+    mode === 'summary' ? '/api/runtime/agents/stream?mode=summary' : '/api/runtime/agents/stream'
+
+  const connect = () => {
+    if (closed) return
+    es = new EventSource(url)
+    es.onopen = () => {
+      backoffMs = 1000
+      onStatus?.(true)
+    }
+    es.onmessage = (evt) => {
+      try {
+        onData(JSON.parse(evt.data))
+      } catch {
+        // ignore keepalive comments
+      }
+    }
+    es.onerror = () => {
+      onStatus?.(false)
+      es?.close()
+      es = null
+      if (closed) return
+      retryTimer = setTimeout(() => {
+        backoffMs = Math.min(backoffMs * 2, 10000)
+        connect()
+      }, backoffMs)
+    }
+  }
+
+  connect()
+
+  return () => {
+    closed = true
+    if (retryTimer) clearTimeout(retryTimer)
+    es?.close()
+    es = null
+    onStatus?.(false)
+  }
+}
+
 // getRandomValues also works on an HTTP-only LAN origin.
 export function clientId() {
   if (crypto.randomUUID) return crypto.randomUUID()
