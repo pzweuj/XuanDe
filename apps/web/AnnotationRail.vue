@@ -138,7 +138,7 @@ async function syncActiveGraph() {
         ['queued', 'running'].includes(g.status) &&
         (g.kind === 'annotations_review' || g.kind === 'revise_local' || g.kind === 'revise_chapter'),
     )
-    if (active) activeGraphId.value = active.id
+    if (active && !activeGraphId.value) activeGraphId.value = active.id
   } catch {
     // ignore background workflow probe errors
   }

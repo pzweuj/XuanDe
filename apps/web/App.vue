@@ -55,7 +55,14 @@ const DiffView = defineAsyncComponent(() => import('./DiffView.vue'))
 const ProposalInbox = defineAsyncComponent(() => import('./ProposalInbox.vue'))
 const BlueprintWizard = defineAsyncComponent(() => import('./BlueprintWizard.vue'))
 const StoryboardEditor = defineAsyncComponent(() => import('./StoryboardEditor.vue'))
-const AnnotationRail = defineAsyncComponent(() => import('./AnnotationRail.vue'))
+const loadAnnotationRail = () => import('./AnnotationRail.vue')
+const AnnotationRail = defineAsyncComponent(loadAnnotationRail)
+
+type AnnotationRailHandle = {
+  refresh: (dedup?: boolean) => Promise<void>
+  triggerAiReview: () => Promise<void>
+  setFilter: (next: AnnotationFilterMode) => void
+}
 
 type AssetTab = keyof Notes | 'lore' | 'proposals' | 'canon' | 'timeline' | 'structure'
 type AnnotationFilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
@@ -72,7 +79,7 @@ const text = ref('')
 const editor = ref<HTMLTextAreaElement>()
 const backdrop = ref<HTMLDivElement>()
 const panel = ref<InstanceType<typeof Assistant>>()
-const annotationRailRef = ref<any>()
+const annotationRailRef = ref<AnnotationRailHandle | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const showAnnotationRail = ref(false)
 const openAnnotationCount = ref(0)
@@ -1201,8 +1208,54 @@ function onAnnotationFilterChanged(f: AnnotationFilterMode) {
   annotationFilter.value = f
 }
 
+function isAnnotationRailReady(inst: unknown): inst is AnnotationRailHandle {
+  return !!inst && typeof (inst as AnnotationRailHandle).triggerAiReview === 'function'
+}
+
+async function waitForAnnotationRail(timeoutMs = 5000): Promise<AnnotationRailHandle | null> {
+  if (isAnnotationRailReady(annotationRailRef.value)) return annotationRailRef.value
+  await loadAnnotationRail()
+  await nextTick()
+  if (isAnnotationRailReady(annotationRailRef.value)) return annotationRailRef.value
+
+  return await new Promise<AnnotationRailHandle | null>((resolve) => {
+    let settled = false
+    let stopRefWatch: (() => void) | undefined
+    let stopMountWatch: (() => void) | undefined
+    const finish = (inst: AnnotationRailHandle | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutId)
+      stopRefWatch?.()
+      stopMountWatch?.()
+      resolve(inst)
+    }
+    const timeoutId = setTimeout(() => finish(null), timeoutMs)
+    stopRefWatch = watch(
+      () => annotationRailRef.value,
+      (inst) => {
+        if (isAnnotationRailReady(inst)) finish(inst)
+      },
+      { flush: 'post' },
+    )
+    stopMountWatch = watch(
+      () => showAnnotationRail.value && chapterMode.value === 'prose' && !!book.value && !!detail.value,
+      (canMount) => {
+        if (!canMount) finish(null)
+      },
+      { flush: 'post' },
+    )
+    if (isAnnotationRailReady(annotationRailRef.value)) {
+      finish(annotationRailRef.value)
+    } else if (!(showAnnotationRail.value && chapterMode.value === 'prose' && !!book.value && !!detail.value)) {
+      finish(null)
+    }
+  })
+}
+
 function requestAiReview() {
   if (!text.value.trim() || aiReviewSubmitting.value) return
+  void loadAnnotationRail().catch(() => {})
   confirmAiReviewOpen.value = true
 }
 
@@ -1215,21 +1268,34 @@ async function confirmAiReview() {
   if (!text.value.trim() || aiReviewSubmitting.value) return
   aiReviewSubmitting.value = true
   try {
+    await flushIfNeeded()
     confirmAiReviewOpen.value = false
     await triggerTopbarAiReview()
+  } catch (e) {
+    caught(e)
   } finally {
     aiReviewSubmitting.value = false
   }
 }
 
 async function triggerTopbarAiReview() {
-  if (!text.value.trim()) return
+  if (!text.value.trim() || !book.value || !detail.value) return
   chapterMode.value = 'prose'
   showAnnotationRail.value = true
   annotationFilter.value = 'all'
-  await nextTick()
-  annotationRailRef.value?.setFilter?.('all')
-  await annotationRailRef.value?.triggerAiReview?.()
+  const rail = await waitForAnnotationRail()
+  if (rail) {
+    rail.setFilter('all')
+    await rail.triggerAiReview()
+    return
+  }
+  if (!showAnnotationRail.value || !book.value || !detail.value) return
+  const res = await api<{ graphId: string }>(
+    `/books/${book.value.id}/chapters/${detail.value.id}/annotations/review`,
+    'POST',
+    {},
+  )
+  setActiveChapterGraph(detail.value.id, res.graphId)
 }
 
 async function handleSelectionAnnotate(issue: string) {
