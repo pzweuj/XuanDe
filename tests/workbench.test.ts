@@ -158,7 +158,32 @@ test('模拟网关的双协议、分场写作、定稿修订与恢复', async (t
     return done((await req(cpath(cid) + '/jobs', 'POST', input)).id)
   }
   const range = await req(bp + '/archive-range', 'POST', { first, last: third })
+  const activeBatch = await req(bp + '/archive-range')
+  assert.deepEqual(activeBatch.ids, range.ids)
+  assert.equal(activeBatch.jobs.length, range.ids.length)
+  assert.equal(activeBatch.first, first)
+  assert.equal(activeBatch.last, third)
   for (const run of range.ids) await done(run)
+  const completedBatch = await req(bp + '/archive-range')
+  assert.deepEqual(completedBatch.ids, range.ids)
+  assert.ok(completedBatch.jobs.every((j: any) => j.status === 'done'))
+  const factsAfterArchive = await req(bp + '/facts')
+  assert.equal(factsAfterArchive.length, 1)
+  // Excluding a canon fact marks downstream chapters stale and clears outdated completed batch banner
+  await req(bp + '/facts/batch', 'POST', { status: 'rejected', ids: [factsAfterArchive[0].id] })
+  const afterExclude = await req(bp + '/archive-range')
+  assert.deepEqual(afterExclude.jobs, [])
+  // Rebuilding stale chapters persists the new batch for recovery across page leaves
+  const rebuild = await req(bp + '/archive-range', 'POST', { first: second, last: third })
+  assert.equal(rebuild.ids.length, 2)
+  const activeRebuild = await req(bp + '/archive-range')
+  assert.deepEqual(activeRebuild.ids, rebuild.ids)
+  assert.equal(activeRebuild.jobs.length, 2)
+  for (const run of rebuild.ids) await done(run)
+  // Restore fact status to accepted so subsequent workbench assertions remain identical
+  await req(bp + '/facts/batch', 'POST', { status: 'accepted', ids: [factsAfterArchive[0].id] })
+  const restoreRebuild = await req(bp + '/archive-range', 'POST', { first: second, last: third })
+  for (const run of restoreRebuild.ids) await done(run)
   assert.equal((await req(bp + '/facts')).length, 1)
   const notes = (await req(bp)).notes
   await req(bp + '/notes', 'PUT', {...notes, world:'潮历世界设定'})

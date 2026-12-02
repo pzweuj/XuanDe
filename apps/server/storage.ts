@@ -414,6 +414,43 @@ export class Book {
     this.db.prepare('UPDATE chapters SET targetWords=? WHERE id=?').run(value, ch.id)
     return value
   }
+  archiveBatch(): { ids: string[]; first: string; last: string; created: number } | null {
+    const row = this.db.prepare("SELECT value FROM book_meta WHERE key='lastArchiveBatch'").get() as
+      | { value?: string }
+      | undefined
+    if (!row?.value) return null
+    try {
+      const parsed = JSON.parse(String(row.value)) as {
+        ids?: unknown
+        first?: unknown
+        last?: unknown
+        created?: unknown
+      }
+      const ids = Array.isArray(parsed.ids)
+        ? parsed.ids.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : []
+      if (!ids.length) return null
+      return {
+        ids,
+        first: typeof parsed.first === 'string' ? parsed.first : '',
+        last: typeof parsed.last === 'string' ? parsed.last : '',
+        created: Number(parsed.created) || 0,
+      }
+    } catch {
+      return null
+    }
+  }
+  saveArchiveBatch(record: { ids: string[]; first: string; last: string; created: number }) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
+      .run('lastArchiveBatch', JSON.stringify(record))
+  }
+  replaceArchiveBatchJob(oldId: string, nextId: string) {
+    const current = this.archiveBatch()
+    if (!current || !current.ids.includes(oldId)) return
+    const nextIds = current.ids.map((x) => (x === oldId ? nextId : x))
+    this.saveArchiveBatch({ ...current, ids: nextIds })
+  }
   private fileSig(path: string): string | null {
     try {
       const st = statSync(path, { bigint: true })

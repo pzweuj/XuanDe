@@ -252,6 +252,72 @@ export class Jobs {
         }
       })
   }
+  activeArchiveBatch(book: Book) {
+    const activeRows = book.db
+      .prepare(
+        `SELECT r.id
+         FROM runs r
+         LEFT JOIN chapters c ON c.id = r.chapter
+         WHERE r.kind = 'archive' AND r.status IN ('queued', 'running')
+         ORDER BY COALESCE(c.position, 999999) ASC, r.rowid ASC`,
+      )
+      .all() as { id: string }[]
+    const activeIds = activeRows.map((r) => String(r.id))
+    const stored = book.archiveBatch()
+    const storedJobs = stored?.ids.length ? this.listByIds(book, stored.ids) : []
+    const storedHasActive = storedJobs.some((j) => ['queued', 'running'].includes(j.status))
+
+    if (stored && storedHasActive) {
+      const mergedIds = [...new Set([...storedJobs.map((j) => j.id), ...activeIds])]
+      const jobs = this.listByIds(book, mergedIds)
+      return {
+        first: stored.first,
+        last: stored.last,
+        ids: jobs.map((j) => j.id),
+        jobs,
+      }
+    }
+
+    if (activeIds.length) {
+      const jobs = this.listByIds(book, activeIds)
+      return {
+        first: jobs[0]?.chapter ?? '',
+        last: jobs.at(-1)?.chapter ?? '',
+        ids: jobs.map((j) => j.id),
+        jobs,
+      }
+    }
+
+    if (stored && storedJobs.length) {
+      const chapterById = new Map(book.chapters().map((c) => [c.id, c]))
+      const hasActionableFailure = storedJobs.some((j) => {
+        if (!['failed', 'cancelled', 'interrupted'].includes(j.status)) return false
+        const ch = chapterById.get(j.chapter)
+        return Boolean(ch && ch.revision && ch.archive !== 'ready')
+      })
+      const allDoneAndStillReady =
+        storedJobs.every((j) => j.status === 'done') &&
+        storedJobs.every((j) => {
+          const ch = chapterById.get(j.chapter)
+          return Boolean(ch && ch.archive === 'ready')
+        })
+      if (hasActionableFailure || allDoneAndStillReady) {
+        return {
+          first: stored.first,
+          last: stored.last,
+          ids: storedJobs.map((j) => j.id),
+          jobs: storedJobs,
+        }
+      }
+    }
+
+    return {
+      first: '',
+      last: '',
+      ids: [] as string[],
+      jobs: [] as ReturnType<Jobs['listByIds']>,
+    }
+  }
   get(book: Book, rid: string, compact = false) {
     const row =
       book.db.prepare('SELECT * FROM runs WHERE id=?').get(uid.parse(rid)) ||

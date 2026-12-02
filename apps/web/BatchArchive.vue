@@ -12,6 +12,13 @@ interface BatchJob {
   result: { accepted?: number; pending?: number; unchanged?: boolean } | null
 }
 
+interface ArchiveBatchResponse {
+  first: string
+  last: string
+  ids: string[]
+  jobs: BatchJob[]
+}
+
 const props = defineProps<{
   bookId: string
   chapters: Chapter[]
@@ -29,7 +36,12 @@ const lastId = ref(finalized.value.at(-1)?.id ?? '')
 const jobIds = ref<string[]>([])
 const jobs = ref<BatchJob[]>([])
 const submitting = ref(false)
+const loadingBatch = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | undefined
+let polling = false
+let unmounted = false
+let loadSeq = 0
+let lastCompletedCount = 0
 
 watch(
   finalized,
@@ -41,33 +53,90 @@ watch(
   { immediate: true },
 )
 
+const hasRunning = computed(() =>
+  jobs.value.some((j) => ['queued', 'running'].includes(j.status)),
+)
+
 const progress = computed(() => {
   if (!jobs.value.length) return { done: 0, total: 0, pct: 0 }
   const done = jobs.value.filter((j) => !['queued', 'running'].includes(j.status)).length
   return { done, total: jobs.value.length, pct: Math.round((done / jobs.value.length) * 100) }
 })
 
+function stopPolling() {
+  clearInterval(pollTimer)
+  pollTimer = undefined
+}
+
 async function poll() {
-  if (!jobIds.value.length) return
-  jobs.value = await api<BatchJob[]>(
-    `/books/${props.bookId}/jobs?ids=${encodeURIComponent(jobIds.value.join(','))}`,
-  )
-  const stillRunning = jobs.value.some((j) => ['queued', 'running'].includes(j.status))
-  if (!stillRunning) {
-    clearInterval(pollTimer)
-    pollTimer = undefined
-    emit('refresh')
+  if (!jobIds.value.length || polling || unmounted) return
+  polling = true
+  const currentBookId = props.bookId
+  const currentIds = [...jobIds.value]
+  try {
+    const next = await api<BatchJob[]>(
+      `/books/${currentBookId}/jobs?ids=${encodeURIComponent(currentIds.join(','))}`,
+    )
+    if (unmounted || props.bookId !== currentBookId) return
+    jobs.value = next
+    const completedCount = next.filter((j) => j.status === 'done').length
+    const stillRunning = next.some((j) => ['queued', 'running'].includes(j.status))
+    if (completedCount > lastCompletedCount) {
+      lastCompletedCount = completedCount
+      emit('refresh')
+    }
+    if (!stillRunning) {
+      stopPolling()
+      emit('refresh')
+    }
+  } finally {
+    polling = false
   }
 }
 
-function startPolling() {
-  clearInterval(pollTimer)
-  void poll()
+function startPolling(immediate = true) {
+  stopPolling()
+  if (immediate) void poll()
   pollTimer = setInterval(() => void poll(), 1200)
 }
 
+async function loadActiveBatch() {
+  stopPolling()
+  const seq = ++loadSeq
+  const currentBookId = props.bookId
+  jobIds.value = []
+  jobs.value = []
+  lastCompletedCount = 0
+  if (!currentBookId) return
+  loadingBatch.value = true
+  try {
+    const res = await api<ArchiveBatchResponse>(`/books/${currentBookId}/archive-range`)
+    if (unmounted || seq !== loadSeq || props.bookId !== currentBookId) return
+    if (!res.jobs.length) return
+    jobIds.value = res.ids
+    jobs.value = res.jobs
+    lastCompletedCount = res.jobs.filter((j) => j.status === 'done').length
+    const stillRunning = res.jobs.some((j) => ['queued', 'running'].includes(j.status))
+    if (stillRunning) {
+      if (res.first && finalized.value.some((c) => c.id === res.first)) firstId.value = res.first
+      if (res.last && finalized.value.some((c) => c.id === res.last)) lastId.value = res.last
+      startPolling(false)
+    }
+  } catch {
+    // Ignore transient load error; user can still trigger archive manually
+  } finally {
+    if (seq === loadSeq) loadingBatch.value = false
+  }
+}
+
+watch(
+  () => props.bookId,
+  () => void loadActiveBatch(),
+  { immediate: true },
+)
+
 async function submit() {
-  if (!firstId.value || !lastId.value || submitting.value) return
+  if (!firstId.value || !lastId.value || submitting.value || hasRunning.value) return
   submitting.value = true
   try {
     const res = await api<{ ids: string[] }>(`/books/${props.bookId}/archive-range`, 'POST', {
@@ -75,12 +144,13 @@ async function submit() {
       last: lastId.value,
     })
     jobIds.value = res.ids
+    lastCompletedCount = 0
     if (!res.ids.length) {
       emit('notice', '所选范围内章节均已归档就绪')
       return
     }
     emit('notice', `已加入 ${res.ids.length} 章归档队列`)
-    startPolling()
+    startPolling(true)
   } finally {
     submitting.value = false
   }
@@ -90,10 +160,13 @@ async function retryJob(j: BatchJob) {
   const res = await api<{ id: string }>(`/books/${props.bookId}/jobs/${j.id}/retry`, 'POST')
   jobIds.value = jobIds.value.map((x) => (x === j.id ? res.id : x))
   emit('notice', `已重新排队归档「${j.chapterTitle}」`)
-  startPolling()
+  startPolling(true)
 }
 
-onBeforeUnmount(() => clearInterval(pollTimer))
+onBeforeUnmount(() => {
+  unmounted = true
+  stopPolling()
+})
 </script>
 <template>
   <section class="batch-archive">
@@ -120,8 +193,12 @@ onBeforeUnmount(() => clearInterval(pollTimer))
         </label>
       </div>
       <div class="actions">
-        <button class="primary" :disabled="!firstId || !lastId || submitting" @click="submit">
-          按顺序提取记录
+        <button
+          class="primary"
+          :disabled="!firstId || !lastId || submitting || hasRunning || loadingBatch"
+          @click="submit"
+        >
+          {{ hasRunning ? '后台归档进行中…' : submitting ? '提交中…' : '按顺序提取记录' }}
         </button>
       </div>
 
@@ -130,6 +207,9 @@ onBeforeUnmount(() => clearInterval(pollTimer))
           <strong>归档进度：{{ progress.done }} / {{ progress.total }} 章</strong>
           <span>{{ progress.pct }}%</span>
         </header>
+        <p v-if="hasRunning" class="batch-hint">
+          归档任务在后台按顺序运行，离开此页不会中断，随时可回来查看进度。
+        </p>
         <div class="progress-track">
           <div class="progress-fill" :style="{ width: progress.pct + '%' }"></div>
         </div>
@@ -178,6 +258,11 @@ onBeforeUnmount(() => clearInterval(pollTimer))
   display: flex;
   justify-content: space-between;
   font-size: 13px;
+}
+.batch-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 .progress-track {
   height: 7px;

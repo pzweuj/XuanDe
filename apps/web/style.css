@@ -1037,6 +1037,12 @@ small,
   border-color: #8a5a14;
   background: #8a5a14;
 }
+.statusbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 .statusbar .save-draft-btn {
   position: relative;
   display: inline-flex;
@@ -1083,6 +1089,11 @@ small,
   color: #e4c17a;
   border-color: #5c4a26;
   background: rgba(212, 177, 106, 0.16);
+}
+.editor[data-paper-theme='night'] .statusbar .mobile-focus-btn {
+  background: #25282d;
+  border-color: #363b42;
+  color: #d6d3cb;
 }
 .pending-revision-bar {
   display: flex;
@@ -5269,18 +5280,38 @@ summary {
     padding: 5px 0 1px;
     border-top: 1px solid var(--line);
     justify-content: flex-start;
-    gap: 6px;
+    gap: 5px;
   }
   .editor-tools.v2-clean-topbar .editor-tools-actions > button {
     height: var(--topbar-control-h);
-    padding: 0 9px;
+    padding: 0 8px;
     font-size: 12px;
+    gap: 3px;
     line-height: 1;
+  }
+  .editor-tools.v2-clean-topbar .editor-tools-actions > button.primary {
+    margin-left: auto;
   }
   .mobile-focus-btn {
     display: inline-flex;
+    align-items: center;
     flex: none;
     white-space: nowrap;
+  }
+  .statusbar .mobile-focus-btn {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 11.5px;
+    gap: 4px;
+    line-height: 1;
+  }
+  .statusbar .mobile-focus-btn .ui-icon {
+    width: 13px;
+    height: 13px;
   }
   .pending-revision-bar {
     padding: 7px 9px;
@@ -5515,6 +5546,27 @@ summary {
   .v2-more-btn {
     min-width: var(--topbar-control-h);
     padding: 0 6px;
+  }
+}
+
+@media (max-width: 430px) {
+  .editor-tools.v2-clean-topbar .editor-tools-actions {
+    gap: 4px;
+  }
+  .editor-tools.v2-clean-topbar .editor-tools-actions > button {
+    padding: 0 6px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+  .editor-tools.v2-clean-topbar .editor-tools-actions > button .ui-icon {
+    width: 12px;
+    height: 12px;
+  }
+}
+
+@media (max-width: 350px) {
+  .editor-tools.v2-clean-topbar .editor-tools-actions > button:not(.primary) .ui-icon {
+    display: none;
   }
 }
 

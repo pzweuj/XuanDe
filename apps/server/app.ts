@@ -533,6 +533,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         .map((c) => c.title),
     }
   })
+  app.get(bp + '/archive-range', async (r) => {
+    const b = book(r)
+    b.sync()
+    return jobs.activeArchiveBatch(b)
+  })
   app.post(bp + '/archive-range', async (r) => {
     const { first, last } = z.object({ first: uid, last: uid }).parse(r.body),
       b = book(r)
@@ -550,9 +555,30 @@ export async function buildApp(root: string, password?: string, web = resolve('d
           c.revision &&
           c.archive !== 'ready',
       )
-    return {
-      ids: chapters.map((c) => jobs.start(b, c.id, taskSchema.parse({ kind: 'archive' }), true)),
+    const ids = chapters.map((c) => jobs.start(b, c.id, taskSchema.parse({ kind: 'archive' }), true))
+    if (ids.length) {
+      const existing = jobs.activeArchiveBatch(b)
+      const existingHasActive = existing.jobs.some((j) => ['queued', 'running'].includes(j.status))
+      const chapterPos = new Map(b.chapters().map((c) => [c.id, c.position]))
+      const preservedDoneIds = existingHasActive
+        ? existing.jobs
+            .filter((j) => {
+              const pos = chapterPos.get(j.chapter)
+              return (
+                j.status === 'done' &&
+                pos !== undefined &&
+                pos >= start.position &&
+                pos <= end.position &&
+                !ids.includes(j.id)
+              )
+            })
+            .map((j) => j.id)
+        : []
+      const batchIds = [...preservedDoneIds, ...ids]
+      b.saveArchiveBatch({ ids: batchIds, first, last, created: Date.now() })
+      return { ids: batchIds }
     }
+    return { ids }
   })
   app.get(bp + '/facts', async (r) => {
     const b = book(r)
@@ -686,7 +712,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       b.sync(String(run.chapter))
       if (run.input.revision !== b.chapter(String(run.chapter)).revision) fail(409, '已有新版，本次归档已跳过')
     }
-    return { id: jobs.start(b, String(run.chapter), taskSchema.parse(run.input)) }
+    const nextId = jobs.start(b, String(run.chapter), taskSchema.parse(run.input))
+    if (run.kind === 'archive') b.replaceArchiveBatchJob(params(r).rid, nextId)
+    return { id: nextId }
   })
   app.post(cp + '/accept/:rid', async (r) => {
     const b = book(r),

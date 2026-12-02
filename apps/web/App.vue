@@ -1718,7 +1718,7 @@ function archiveRange() {
               >
                 ⋯
               </button>
-              <div v-if="showTocMenu" class="v2-dropdown-menu">
+              <div v-if="showTocMenu" class="v2-dropdown-menu v2-dropdown-right">
                 <button type="button" @click="showTocMenu = false; showPage('导入手稿')">
                   <UiIcon name="download" />导入手稿
                 </button>
@@ -2070,16 +2070,6 @@ function archiveRange() {
             </div>
 
             <div v-if="chapterMode === 'prose'" class="actions editor-tools-actions">
-              <button
-                type="button"
-                class="mobile-focus-btn"
-                :aria-pressed="mobileFocus"
-                aria-label="专注写作"
-                @click="toggleMobileFocus"
-              >
-                <UiIcon name="maximize" />专注
-              </button>
-
               <button
                 type="button"
                 :class="{ active: showStoryboardDrawer }"
@@ -2457,17 +2447,30 @@ function archiveRange() {
                 <span>{{ wordBudgetState === 'under' ? '一键扩写' : '一键精简' }}</span>
               </button>
             </div>
-            <button
-              type="button"
-              class="save-draft-btn"
-              :class="{ dirty: saveState === '等待保存' }"
-              :title="`${saveState === '等待保存' ? '有未保存改动，点击立即保存工作稿' : '工作稿已保存（点击立即保存）'} (Ctrl+S)`"
-              :aria-label="saveState === '等待保存' ? '保存工作稿（等待保存）' : '保存工作稿（已保存）'"
-              @click="flush().then(() => notice('工作稿已保存'))"
-            >
-              <UiIcon name="save" />
-              <i v-if="saveState === '等待保存'" class="unsaved-dot" aria-hidden="true"></i>
-            </button>
+            <div class="statusbar-actions">
+              <button
+                v-if="chapterMode === 'prose'"
+                type="button"
+                class="mobile-focus-btn"
+                :aria-pressed="mobileFocus"
+                title="进入专注写作模式"
+                aria-label="专注写作"
+                @click="toggleMobileFocus"
+              >
+                <UiIcon name="maximize" />专注
+              </button>
+              <button
+                type="button"
+                class="save-draft-btn"
+                :class="{ dirty: saveState === '等待保存' }"
+                :title="`${saveState === '等待保存' ? '有未保存改动，点击立即保存工作稿' : '工作稿已保存（点击立即保存）'} (Ctrl+S)`"
+                :aria-label="saveState === '等待保存' ? '保存工作稿（等待保存）' : '保存工作稿（已保存）'"
+                @click="flush().then(() => notice('工作稿已保存'))"
+              >
+                <UiIcon name="save" />
+                <i v-if="saveState === '等待保存'" class="unsaved-dot" aria-hidden="true"></i>
+              </button>
+            </div>
           </footer>
         </section>
 
