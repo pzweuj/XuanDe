@@ -18,6 +18,96 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   }
   return data
 }
+
+const inflightGets = new Map<string, { at: number; promise: Promise<unknown> }>()
+
+/**
+ * Deduplicate simultaneous identical GET requests (e.g. App + ChiefChat + AnnotationRail
+ * fetching the same chapter's annotations or workflow list on chapter switch).
+ */
+export function apiGetDedup<T = any>(path: string, windowMs = 200): Promise<T> {
+  const now = Date.now()
+  const existing = inflightGets.get(path)
+  if (existing && now - existing.at <= windowMs) {
+    return existing.promise as Promise<T>
+  }
+  const promise = api<T>(path, 'GET').finally(() => {
+    setTimeout(() => {
+      if (inflightGets.get(path)?.promise === promise) inflightGets.delete(path)
+    }, windowMs)
+  })
+  inflightGets.set(path, { at: now, promise })
+  return promise
+}
+
+interface SharedGraphChannel {
+  es: EventSource | null
+  last: WorkflowGraph | null
+  listeners: Set<(g: WorkflowGraph) => void>
+}
+const graphChannels = new Map<string, SharedGraphChannel>()
+
+/**
+ * Share a single EventSource per (bookId, graphId) across multiple WorkflowTraceCard instances
+ * (e.g. ChiefChat and AnnotationRail viewing the same running workflow simultaneously).
+ */
+export function subscribeWorkflowGraph(
+  bookId: string,
+  graphId: string,
+  onGraph: (g: WorkflowGraph) => void,
+): () => void {
+  const key = `${bookId}:${graphId}`
+  let ch = graphChannels.get(key)
+  if (!ch) {
+    ch = { es: null, last: null, listeners: new Set() }
+    graphChannels.set(key, ch)
+  }
+  ch.listeners.add(onGraph)
+  if (ch.last) onGraph(ch.last)
+
+  const dispatch = (data: WorkflowGraph) => {
+    if (!ch) return
+    ch.last = data
+    for (const fn of [...ch.listeners]) fn(data)
+    if (!['queued', 'running'].includes(data.status)) {
+      ch.es?.close()
+      ch.es = null
+      graphChannels.delete(key)
+    }
+  }
+
+  if (!ch.es) {
+    const es = new EventSource(`/api/books/${bookId}/workflows/${graphId}/stream`)
+    ch.es = es
+    es.onmessage = (evt) => {
+      try {
+        dispatch(JSON.parse(evt.data) as WorkflowGraph)
+      } catch {
+        // ignore keepalive
+      }
+    }
+    es.onerror = () => {
+      es.close()
+      if (ch) ch.es = null
+      void api<WorkflowGraph>(`/books/${bookId}/workflows/${graphId}`)
+        .then((data) => dispatch(data))
+        .catch(() => {
+          graphChannels.delete(key)
+        })
+    }
+  }
+
+  return () => {
+    const cur = graphChannels.get(key)
+    if (!cur) return
+    cur.listeners.delete(onGraph)
+    if (cur.listeners.size === 0) {
+      cur.es?.close()
+      cur.es = null
+      graphChannels.delete(key)
+    }
+  }
+}
 export function countWords(text: string) {
   let count = 0
   for (let i = 0; i < text.length; i++) {

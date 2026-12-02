@@ -1,7 +1,7 @@
 import { findVerbatimEvidence } from './context.js'
 import type { Book } from './storage.js'
 import type { AnnotationRecord, AnnotationSource } from './story.js'
-import { hash } from './util.js'
+import { hash, transaction } from './util.js'
 
 export interface ReviewReportLike {
   source: Exclude<AnnotationSource, 'author'>
@@ -89,8 +89,17 @@ export function listReconciledAnnotations(book: Book, cid: string): AnnotationRe
   const text = book.draft(ch).text
   const currentHash = hash(text)
   const list = book.annotations(cid)
+  const pendingUpdates: Array<{
+    id: string
+    quote: string
+    draftHash: string
+    startOffset: number
+    endOffset: number
+    updated: number
+  }> = []
+  const now = Date.now()
 
-  return list.map((ann) => {
+  const reconciled = list.map((ann) => {
     if (!ann.quote) {
       return { ...ann, stale: false }
     }
@@ -109,18 +118,41 @@ export function listReconciledAnnotations(book: Book, cid: string): AnnotationRe
         located.endOffset !== ann.endOffset ||
         ann.draftHash !== currentHash
       ) {
-        const updated = book.updateAnnotation(ann.id, {
-          draftHash: currentHash,
+        pendingUpdates.push({
+          id: ann.id,
           quote: located.matchedQuote,
+          draftHash: currentHash,
           startOffset: located.startOffset,
           endOffset: located.endOffset,
+          updated: now,
         })
-        return { ...updated, stale: false }
+        return {
+          ...ann,
+          quote: located.matchedQuote,
+          draftHash: currentHash,
+          startOffset: located.startOffset,
+          endOffset: located.endOffset,
+          updated: now,
+          stale: false,
+        }
       }
       return { ...ann, stale: false }
     }
     return { ...ann, stale: true }
   })
+
+  if (pendingUpdates.length > 0) {
+    const stmt = book.db.prepare(
+      'UPDATE annotations SET quote=?,draft_hash=?,start_offset=?,end_offset=?,updated=? WHERE id=?',
+    )
+    transaction(book.db, () => {
+      for (const u of pendingUpdates) {
+        stmt.run(u.quote, u.draftHash, u.startOffset, u.endOffset, u.updated, u.id)
+      }
+    })
+  }
+
+  return reconciled
 }
 
 /**

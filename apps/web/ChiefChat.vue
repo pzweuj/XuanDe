@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import {
   api,
+  apiGetDedup,
   decisionCategoryNames,
   decisionScopeNames,
   workflowKindNames,
@@ -61,6 +62,7 @@ const activeDecisions = computed(() => decisions.value.filter((d) => d.status ==
 const displayedGraphId = computed(
   () => props.activeGraphId || selectedGraphId.value || recentGraphs.value[0]?.id || '',
 )
+const graphById = computed(() => new Map(recentGraphs.value.map((g) => [g.id, g])))
 
 async function scrollBottom() {
   await nextTick()
@@ -87,11 +89,12 @@ async function loadDecisions() {
   }
 }
 
-async function loadRecentGraphs() {
+async function loadRecentGraphs(force = false) {
   if (!props.bookId) return
   try {
-    const qs = props.chapterId ? `?chapter=${encodeURIComponent(props.chapterId)}` : ''
-    recentGraphs.value = await api<WorkflowGraph[]>(`/books/${props.bookId}/workflows${qs}`)
+    const qs = props.chapterId ? `?chapter=${encodeURIComponent(props.chapterId)}&compact=1` : '?compact=1'
+    const path = `/books/${props.bookId}/workflows${qs}`
+    recentGraphs.value = force ? await api<WorkflowGraph[]>(path) : await apiGetDedup<WorkflowGraph[]>(path)
     const fails = recentGraphs.value.filter(
       (g) => g.status === 'failed' || g.status === 'interrupted',
     ).length
@@ -111,19 +114,33 @@ watch(
   (gid) => {
     if (gid) {
       selectedGraphId.value = gid
-      void loadRecentGraphs()
+      void loadRecentGraphs(true)
     }
   },
+)
+
+watch(
+  () => props.bookId,
+  () => {
+    void loadDecisions()
+  },
+  { immediate: true },
+)
+
+watch(
+  () => [props.bookId, props.chapterId],
+  () => {
+    selectedGraphId.value = ''
+    void loadRecentGraphs()
+  },
+  { immediate: true },
 )
 
 watch(
   () => [props.bookId, props.chapterId, scope.value],
   () => {
     if (!props.chapterId && scope.value === 'chapter') scope.value = 'book'
-    selectedGraphId.value = ''
     void loadMessages()
-    void loadDecisions()
-    void loadRecentGraphs()
   },
   { immediate: true },
 )
@@ -141,19 +158,19 @@ function useQuickPrompt(text: string) {
 }
 
 function handleWorkflowDone(g: WorkflowGraph) {
-  void loadRecentGraphs()
+  void loadRecentGraphs(true)
   emit('workflowDone', g)
 }
 
 function handleWorkflowFailed(g: WorkflowGraph) {
-  void loadRecentGraphs()
+  void loadRecentGraphs(true)
   emit('workflowFailed', g)
 }
 
 function handleWorkflowRetried(gid: string) {
   selectedGraphId.value = gid
   emit('graphDispatched', gid)
-  void loadRecentGraphs()
+  void loadRecentGraphs(true)
 }
 
 async function sendMessage() {
@@ -285,7 +302,7 @@ function refresh() {
   wfRefreshTick.value++
   void loadMessages()
   void loadDecisions()
-  void loadRecentGraphs()
+  void loadRecentGraphs(true)
 }
 
 defineExpose({ prefillPrompt, refresh })
@@ -371,6 +388,7 @@ defineExpose({ prefillPrompt, refresh })
       v-if="displayedGraphId"
       :book-id="bookId"
       :graph-id="displayedGraphId"
+      :initial-graph="graphById.get(displayedGraphId)"
       :compact="!activeGraphId"
       :refresh-tick="wfRefreshTick"
       @done="handleWorkflowDone"
@@ -427,6 +445,7 @@ defineExpose({ prefillPrompt, refresh })
             v-if="m.workflowId && m.workflowId !== activeGraphId"
             :book-id="bookId"
             :graph-id="m.workflowId"
+            :initial-graph="graphById.get(m.workflowId)"
             compact
             :refresh-tick="wfRefreshTick"
             @done="handleWorkflowDone"

@@ -11,6 +11,7 @@ import {
 } from 'vue'
 import {
   api,
+  apiGetDedup,
   ApiError,
   computeWordBudget,
   countWords,
@@ -29,9 +30,10 @@ import {
 } from './client'
 import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
-import CodeOverlay from './CodeOverlay.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import { getTextareaSelectionPosition, type SelectionPosition } from './textarea-caret'
+
+const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
 
 const Settings = defineAsyncComponent(() => import('./Settings.vue'))
 const Import = defineAsyncComponent(() => import('./Import.vue'))
@@ -678,7 +680,7 @@ function isMobileViewport() {
 }
 async function loadChapterAnnotations(bookId: string, chapterId: string) {
   try {
-    const items = await api<AnnotationItem[]>(
+    const items = await apiGetDedup<AnnotationItem[]>(
       `/books/${bookId}/chapters/${chapterId}/annotations`,
     )
     if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
@@ -705,8 +707,8 @@ function isPendingRevisionGraph(g: WorkflowGraph, currentText: string): boolean 
 
 async function loadChapterPendingRevision(bookId: string, chapterId: string) {
   try {
-    const graphs = await api<WorkflowGraph[]>(
-      `/books/${bookId}/workflows?chapter=${encodeURIComponent(chapterId)}`,
+    const graphs = await apiGetDedup<WorkflowGraph[]>(
+      `/books/${bookId}/workflows?chapter=${encodeURIComponent(chapterId)}&compact=1`,
     )
     if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
     const latestRev = graphs.find(
@@ -769,8 +771,27 @@ async function openChapter(id: string) {
 }
 async function refreshBookOnly() {
   if (!book.value) return
-  books.value = await api('/books')
-  book.value = await api<Book>(bp.value)
+  const updated = await api<Book>(bp.value)
+  book.value = updated
+  // Sync current book entry in books list in-place instead of re-fetching GET /books for all books.
+  const idx = books.value.findIndex((b) => b.id === updated.id)
+  if (idx >= 0) {
+    books.value[idx] = {
+      ...books.value[idx],
+      title: updated.title,
+      synopsis: updated.meta.synopsis,
+      genre: updated.meta.genre,
+      targetWords: updated.meta.targetWords,
+      chapterTargetWords: updated.meta.chapterTargetWords,
+      chapterWordTolerance: updated.meta.chapterWordTolerance,
+      chapterCount: updated.stats.chapterCount,
+      finalizedCount: updated.stats.finalizedCount,
+      totalWords: updated.stats.totalWords,
+      characterCount: updated.stats.characterCount,
+      loreCount: updated.stats.loreCount,
+      pendingFacts: updated.stats.pendingFacts,
+    }
+  }
   if (detail.value && !book.value.chapters.some((c) => c.id === detail.value!.id)) {
     detail.value = undefined
     text.value = ''
@@ -882,9 +903,27 @@ type HighlightRange = {
   end: number
 }
 
+const highlightText = ref('')
+let highlightTimer: ReturnType<typeof setTimeout> | undefined
+watch(
+  text,
+  (val) => {
+    clearTimeout(highlightTimer)
+    if (val.length <= 4000 || !chapterAnnotations.value.length || annotationFilter.value === 'clean') {
+      highlightText.value = val
+    } else {
+      highlightTimer = setTimeout(() => {
+        highlightText.value = text.value
+      }, 60)
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => clearTimeout(highlightTimer))
+
 const resolvedAnnotationRanges = computed<HighlightRange[]>(() => {
   if (annotationFilter.value === 'clean' || chapterMode.value !== 'prose') return []
-  const body = text.value
+  const body = highlightText.value
   if (!body) return []
   const ranges: HighlightRange[] = []
   for (const ann of chapterAnnotations.value) {
@@ -921,43 +960,71 @@ function sourcePriority(src: AnnotationItem['source']): number {
 }
 
 const highlightedSegments = computed<HighlightSegment[]>(() => {
-  const body = text.value
+  const body = highlightText.value
   if (!body) return []
   const ranges = resolvedAnnotationRanges.value
   if (!ranges.length) {
     return [{ key: 'plain', text: body, kind: '', active: false }]
   }
-  const points = new Set<number>([0, body.length])
+  // O(R log R) sweep-line instead of O(S * R) nested filtering across every segment.
+  const events: Array<{ pos: number; delta: 1 | -1; range: HighlightRange }> = []
   for (const r of ranges) {
-    points.add(Math.max(0, Math.min(body.length, r.start)))
-    points.add(Math.max(0, Math.min(body.length, r.end)))
-  }
-  const sorted = Array.from(points).sort((a, b) => a - b)
-  const activeId = activeAnnotationId.value
-  const out: HighlightSegment[] = []
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const start = sorted[i]
-    const end = sorted[i + 1]
+    const start = Math.max(0, Math.min(body.length, r.start))
+    const end = Math.max(0, Math.min(body.length, r.end))
     if (end <= start) continue
-    const covering = ranges.filter((r) => r.start <= start && r.end >= end)
-    if (!covering.length) {
+    events.push({ pos: start, delta: 1, range: r })
+    events.push({ pos: end, delta: -1, range: r })
+  }
+  if (!events.length) return [{ key: 'plain', text: body, kind: '', active: false }]
+  events.sort((a, b) => a.pos - b.pos)
+
+  const activeId = activeAnnotationId.value
+  const covering = new Set<HighlightRange>()
+  const out: HighlightSegment[] = []
+  let cursor = 0
+  let ei = 0
+
+  const emitSlice = (start: number, end: number) => {
+    if (end <= start) return
+    if (!covering.size) {
       out.push({ key: `${start}-${end}`, text: body.slice(start, end), kind: '', active: false })
-    } else {
-      covering.sort((a, b) => {
-        if (a.id === activeId && b.id !== activeId) return -1
-        if (b.id === activeId && a.id !== activeId) return 1
-        return sourcePriority(b.source) - sourcePriority(a.source)
-      })
-      const top = covering[0]
-      const kind = top.source === 'author' ? 'author' : top.source === 'continuity' ? 'continuity' : 'editor'
-      out.push({
-        key: `${start}-${end}-${top.id}`,
-        text: body.slice(start, end),
-        kind,
-        active: covering.some((c) => c.id === activeId),
-      })
+      return
+    }
+    let top: HighlightRange | null = null
+    let hasActive = false
+    for (const r of covering) {
+      if (r.id === activeId) hasActive = true
+      if (!top) {
+        top = r
+      } else {
+        const rAct = r.id === activeId
+        const tAct = top.id === activeId
+        if (rAct && !tAct) top = r
+        else if (rAct === tAct && sourcePriority(r.source) > sourcePriority(top.source)) top = r
+      }
+    }
+    const kind = top!.source === 'author' ? 'author' : top!.source === 'continuity' ? 'continuity' : 'editor'
+    out.push({
+      key: `${start}-${end}-${top!.id}`,
+      text: body.slice(start, end),
+      kind,
+      active: hasActive,
+    })
+  }
+
+  while (ei < events.length) {
+    const pos = events[ei].pos
+    if (pos > cursor) {
+      emitSlice(cursor, pos)
+      cursor = pos
+    }
+    while (ei < events.length && events[ei].pos === pos) {
+      const ev = events[ei++]
+      if (ev.delta === 1) covering.add(ev.range)
+      else covering.delete(ev.range)
     }
   }
+  if (cursor < body.length) emitSlice(cursor, body.length)
   return out
 })
 

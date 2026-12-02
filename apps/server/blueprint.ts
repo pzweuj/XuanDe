@@ -101,11 +101,15 @@ export class BlueprintService {
     validate: (text: string) => T,
     withSlot: <R>(gw: string, maxConc: number | undefined, fn: () => Promise<R>) => Promise<R>,
     ctx?: import('./scheduler.js').NodeContext,
+    sessionSuffix?: string,
   ): Promise<T> {
     const cfg = this.settings.profile(role)
     const sys = systemText(role, cfg, '', this.settings.rolePrompt(role))
     const msg = JSON.stringify(payload)
     const thinkingLevel = this.settings.roleThinking(role)
+    const sessionId = sessionSuffix
+      ? `xuande:${book.bookId}:${role}:${cfg.id}:${sessionSuffix}`
+      : `xuande:${book.bookId}:${role}:${cfg.id}`
     const res = await withSlot(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, () => {
       ctx?.setLiveState({
         phase: 'connecting',
@@ -120,7 +124,7 @@ export class BlueprintService {
         timeoutSec: cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
         thinkingLevel,
         cacheRetention: 'short',
-        sessionId: `xuande:${book.bookId}:${role}:${cfg.id}`,
+        sessionId,
         tools: [],
         maxTurns: 2,
         validate,
@@ -302,10 +306,6 @@ export class BlueprintService {
                   book,
                   'planner',
                   {
-                    task:
-                      '请为本批次指定章节逐章撰写详实、可直接指导创作的章节小纲。' +
-                      '紧扣本卷卷纲与首尾锚点，顺畅承接上一批末尾章节的剧情落点，避免后半段敷衍缩水。' +
-                      '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
                     bookTitle: book.title,
                     masterOutline: input.masterOutline.slice(0, 6000),
                     volume: {
@@ -329,6 +329,10 @@ export class BlueprintService {
                       title: t.title,
                       brief: t.brief,
                     })),
+                    task:
+                      '请为本批次指定章节逐章撰写详实、可直接指导创作的章节小纲。' +
+                      '紧扣本卷卷纲与首尾锚点，顺畅承接上一批末尾章节的剧情落点，避免后半段敷衍缩水。' +
+                      '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
                   },
                   ctx.signal,
                   (t) => {
@@ -337,6 +341,7 @@ export class BlueprintService {
                   },
                   ctx.withGatewaySlot,
                   ctx,
+                  volName,
                 )
 
                 const writtenInBatch: Array<{ title: string; outline: string }> = []
@@ -467,9 +472,6 @@ export class BlueprintService {
             book,
             'planner',
             {
-              task:
-                '请为目标章节批量撰写或局部重排章节小纲，严格承接前文落点并贴合卷纲与作者要求。' +
-                '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲"}]}。',
               bookTitle: book.title,
               masterOutline: masterOutline.slice(0, 5000),
               volume: {
@@ -483,6 +485,9 @@ export class BlueprintService {
                 title: c.title,
                 existingOutline: book.chapterOutline(c.id).slice(0, 400),
               })),
+              task:
+                '请为目标章节批量撰写或局部重排章节小纲，严格承接前文落点并贴合卷纲与作者要求。' +
+                '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲"}]}。',
             },
             ctx.signal,
             (t) => {
@@ -491,6 +496,7 @@ export class BlueprintService {
             },
             ctx.withGatewaySlot,
             ctx,
+            volName,
           )
 
           const written: Array<{ title: string; outline: string }> = []

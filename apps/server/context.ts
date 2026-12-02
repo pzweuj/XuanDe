@@ -345,6 +345,15 @@ export function buildChiefPayload(
   return payload
 }
 
+export interface PreloadedMaterialContext {
+  records?: ReturnType<Book['facts']>
+  cards?: ReturnType<Book['characters']>
+  loreEntries?: ReturnType<Book['lore']>
+  canonical?: Map<string, string>
+  chapterBudget?: WordBudget | null
+  tolerancePct?: number
+}
+
 export function material(
   book: Book,
   cid: string,
@@ -353,10 +362,11 @@ export function material(
   extra: RecordFact[] = [],
   previousExcerpt = '',
   sceneCount?: number,
+  preloaded?: PreloadedMaterialContext,
 ) {
-  const records = book.facts(cid)
-  const cards = book.characters()
-  const canonical = buildAliasMap(cards)
+  const records = preloaded?.records ?? book.facts(cid)
+  const cards = preloaded?.cards ?? book.characters()
+  const canonical = preloaded?.canonical ?? buildAliasMap(cards)
   const norm = (name: string) => canonical.get(name.trim()) ?? name.trim()
   const present = new Set([norm(scene.pov), ...scene.characters.map(norm)])
 
@@ -375,12 +385,12 @@ export function material(
 
   // Strictly expose ONLY public lore entries explicitly relevant to the scene's goal, topics, or visible clues.
   const terms = [scene.goal, ...scene.topics, ...scene.visible].join(' ')
-  const lore = book
-    .lore()
+  const allLore = preloaded?.loreEntries ?? book.lore()
+  const lore = allLore
     .filter(
       (l) =>
         l.visibility === 'public' &&
-        ([l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && terms.includes(k.trim()))),
+        [l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && terms.includes(k.trim())),
     )
     .map((l) => ({
       title: l.title,
@@ -396,7 +406,28 @@ export function material(
     visible: scene.visible,
   }
   const count = sceneCount ?? Math.max(1, (JSON.parse(book.chapter(cid).scenes) as Scene[]).length)
-  const wordBudget = resolveSceneWordBudget(book, cid, scene, count)
+  let wordBudget: ReturnType<typeof resolveSceneWordBudget>
+  if (preloaded && 'chapterBudget' in preloaded) {
+    const cb = preloaded.chapterBudget ?? null
+    const tolerancePct = cb?.tolerancePct ?? preloaded.tolerancePct ?? 20
+    const target =
+      scene.targetWords && scene.targetWords > 0
+        ? scene.targetWords
+        : cb
+          ? Math.max(150, Math.round(cb.target / Math.max(1, count)))
+          : 0
+    wordBudget = target
+      ? {
+          target,
+          tolerancePct,
+          min: Math.max(100, Math.round((target * (100 - tolerancePct)) / 100)),
+          max: Math.round((target * (100 + tolerancePct)) / 100),
+          ...(cb ? { chapterTarget: cb.target, chapterMin: cb.min, chapterMax: cb.max } : {}),
+        }
+      : null
+  } else {
+    wordBudget = resolveSceneWordBudget(book, cid, scene, count)
+  }
   if (wordBudget) {
     scenePack.targetWords = wordBudget.target
     scenePack.wordBudget = {
@@ -448,9 +479,23 @@ function collectIsolatedChapterContext(
   const loreMap = new Map<string, { title: string; category: string; summary: string }>()
   const usedSources = new Set<string>()
 
+  const cards = book.characters()
+  const loreEntries = book.lore()
   if (scenes.length) {
+    const records = book.facts(cid)
+    const canonical = buildAliasMap(cards)
+    const chapterBudget = resolveChapterWordBudget(book, cid)
+    const tolerancePct = chapterBudget?.tolerancePct ?? book.bookMeta().chapterWordTolerance
+    const preloaded: PreloadedMaterialContext = {
+      records,
+      cards,
+      loreEntries,
+      canonical,
+      chapterBudget,
+      tolerancePct,
+    }
     for (let i = 0; i < scenes.length; i++) {
-      const pack = material(book, cid, scenes[i], days[i] ?? null, [], '', scenes.length)
+      const pack = material(book, cid, scenes[i], days[i] ?? null, [], '', scenes.length, preloaded)
       sceneMaterials.push({
         index: i + 1,
         ...pack.scene,
@@ -469,7 +514,7 @@ function collectIsolatedChapterContext(
   // Always supplement with public observable character traits and public lore mentioned in sourceText
   // (covers imported/auto-archived chapters whose scene markers lack detailed characters/topics),
   // while strictly keeping secrets/backgrounds isolated.
-  for (const c of book.characters()) {
+  for (const c of cards) {
     if (charMap.has(c.name)) continue
     const mentioned = [c.name, ...c.aliases].some((n) => n.trim() && sourceText.includes(n.trim()))
     if (!mentioned) continue
@@ -480,7 +525,7 @@ function collectIsolatedChapterContext(
     if (c.personality.trim()) entry.personality = c.personality.trim()
     if (Object.keys(entry).length > 1) charMap.set(c.name, entry)
   }
-  for (const l of book.lore()) {
+  for (const l of loreEntries) {
     if (l.visibility !== 'public' || loreMap.has(l.title)) continue
     const mentioned = [l.title, ...l.aliases, ...l.tags].some(
       (k) => k.trim() && sourceText.includes(k.trim()),

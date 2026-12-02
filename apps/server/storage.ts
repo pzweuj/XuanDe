@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { stringify } from 'yaml'
 import { atomic, closeDb, fail, hash, id, migrate, openDb, read, transaction, uid } from './util.js'
 import {
   chapterStoryboardSchema,
@@ -155,6 +154,42 @@ function compareSortKey(a: [number, number, number], b: [number, number, number]
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
 }
 
+const yamlPlainSafe = /^[A-Za-z0-9_\u4e00-\u9fff./-]+$/
+const yamlReservedWords = /^(?:true|false|null|yes|no|on|off|~)$/i
+function yamlScalar(value: string): string {
+  if (
+    value.length > 0 &&
+    yamlPlainSafe.test(value) &&
+    !yamlReservedWords.test(value) &&
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value)
+  ) {
+    return value
+  }
+  return JSON.stringify(value)
+}
+
+function stringifyBookManifest(data: {
+  id: string
+  title: string
+  chapters: Array<{ id: string; title: string; volume: string; file: string }>
+}): string {
+  const lines = [`id: ${yamlScalar(data.id)}`, `title: ${yamlScalar(data.title)}`]
+  if (!data.chapters.length) {
+    lines.push('chapters: []')
+  } else {
+    lines.push('chapters:')
+    for (const c of data.chapters) {
+      lines.push(
+        `  - id: ${yamlScalar(c.id)}`,
+        `    title: ${yamlScalar(c.title)}`,
+        `    volume: ${yamlScalar(c.volume)}`,
+        `    file: ${yamlScalar(c.file)}`,
+      )
+    }
+  }
+  return lines.join('\n') + '\n'
+}
+
 export class Book {
   db
   meta: string
@@ -173,6 +208,7 @@ export class Book {
     readonly root: string,
     readonly bookId: string,
     title?: string,
+    opts?: { lightOpen?: boolean },
   ) {
     uid.parse(bookId)
     this.meta = join(root, '.xuande')
@@ -291,6 +327,8 @@ export class Book {
          title TEXT NOT NULL, subtitle TEXT NOT NULL, chapter TEXT, section TEXT,
          body TEXT NOT NULL, folded TEXT NOT NULL, PRIMARY KEY(kind,id));
        CREATE INDEX search_order ON search_docs(seq);`,
+      `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(kind UNINDEXED, id UNINDEXED, folded, tokenize='trigram');
+       INSERT INTO search_fts(kind, id, folded) SELECT kind, id, folded FROM search_docs;`,
     ])
     if (title && !this.db.prepare('SELECT title FROM info').get()) {
       this.db.prepare('INSERT INTO info VALUES(?)').run(title)
@@ -298,15 +336,17 @@ export class Book {
         mkdirSync(join(root, dir), { recursive: true })
       atomic(join(root, 'style.md'), '')
     }
-    this.db.exec(
-      "UPDATE runs SET status='interrupted',error='进程重启，可查看已有输出并重试' WHERE status IN ('queued','running');" +
-        "UPDATE workflow_graphs SET status='interrupted',updated=" +
-        String(Date.now()) +
-        " WHERE status IN ('queued','running');" +
-        "UPDATE workflow_nodes SET status='failed',error='进程重启' WHERE status='running';",
-    )
-    this.sync()
-    this.manifest()
+    if (!opts?.lightOpen) {
+      this.db.exec(
+        "UPDATE runs SET status='interrupted',error='进程重启，可查看已有输出并重试' WHERE status IN ('queued','running');" +
+          "UPDATE workflow_graphs SET status='interrupted',updated=" +
+          String(Date.now()) +
+          " WHERE status IN ('queued','running');" +
+          "UPDATE workflow_nodes SET status='failed',error='进程重启' WHERE status='running';",
+      )
+      this.sync()
+      this.manifest()
+    }
   }
   get title() {
     return String(this.db.prepare('SELECT title FROM info').get()?.title)
@@ -435,13 +475,27 @@ export class Book {
   }
   chapterSummaries(precomputedFacts?: (RecordFact & { chapterTitle?: string })[]) {
     const list = this.chapters()
-    const allFacts = precomputedFacts ?? this.facts()
     const factsByCh = new Map<string, { total: number; pending: number }>()
-    for (const f of allFacts) {
-      const cur = factsByCh.get(f.chapter) ?? { total: 0, pending: 0 }
-      cur.total++
-      if (f.status === 'pending') cur.pending++
-      factsByCh.set(f.chapter, cur)
+    if (precomputedFacts) {
+      for (const f of precomputedFacts) {
+        const cur = factsByCh.get(f.chapter) ?? { total: 0, pending: 0 }
+        cur.total++
+        if (f.status === 'pending') cur.pending++
+        factsByCh.set(f.chapter, cur)
+      }
+    } else {
+      const factRows = this.db
+        .prepare(
+          `SELECT f.chapter AS chapter, COUNT(*) AS total,
+                  SUM(CASE WHEN f.status='pending' THEN 1 ELSE 0 END) AS pending
+           FROM facts f JOIN chapters c ON c.id=f.chapter
+           WHERE f.revision='manual' OR (c.revision=f.revision AND c.archive='ready')
+           GROUP BY f.chapter`,
+        )
+        .all() as { chapter: string; total: number; pending: number }[]
+      for (const r of factRows) {
+        factsByCh.set(String(r.chapter), { total: Number(r.total), pending: Number(r.pending ?? 0) })
+      }
     }
     const openAnnRows = this.db
       .prepare("SELECT chapter, COUNT(*) AS n FROM annotations WHERE status IN ('open','accepted') GROUP BY chapter")
@@ -551,6 +605,9 @@ export class Book {
       .all(ch.id) as { id: string }[]
     transaction(this.db, () => {
       this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM runs WHERE chapter=?)').run(ch.id)
+      this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
+      this.db.prepare('DELETE FROM workflow_nodes WHERE graph_id IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
+      this.db.prepare('DELETE FROM workflow_graphs WHERE chapter=?').run(ch.id)
       this.db.prepare('DELETE FROM runs WHERE chapter=?').run(ch.id)
       this.db.prepare('DELETE FROM dependencies WHERE chapter=?').run(ch.id)
       this.db.prepare('DELETE FROM asset_proposals WHERE chapter=?').run(ch.id)
@@ -753,7 +810,7 @@ export class Book {
   manifest() {
     atomic(
       join(this.root, 'book.yaml'),
-      stringify({
+      stringifyBookManifest({
         id: this.bookId,
         title: this.title,
         chapters: this.chapters().map((c) => ({
@@ -1030,6 +1087,29 @@ export class Book {
       .run(fid, ch.id, 'manual', day, 'accepted', JSON.stringify(record))
     return { ...record, chapterTitle: ch.title }
   }
+  private getActiveFactRow(fid: string) {
+    const r = this.db
+      .prepare(
+        `SELECT f.*, c.title AS chapterTitle, c.position AS chapterPos
+         FROM facts f JOIN chapters c ON c.id=f.chapter
+         WHERE f.id=? AND (f.revision='manual' OR (c.revision=f.revision AND c.archive='ready'))`,
+      )
+      .get(fid)
+    if (!r) return null
+    return {
+      chapterPos: Number(r.chapterPos),
+      fact: {
+        ...JSON.parse(String(r.data)),
+        id: String(r.id),
+        chapter: String(r.chapter),
+        chapterTitle: String(r.chapterTitle),
+        revision: String(r.revision),
+        day: r.day === null ? null : Number(r.day),
+        status: String(r.status),
+        manual: String(r.revision) === 'manual',
+      } as RecordFact & { chapterTitle?: string },
+    }
+  }
   updateFact(
     fid: string,
     patch: Partial<{
@@ -1045,8 +1125,9 @@ export class Book {
       windowDays: number | null
     }>,
   ) {
-    const f = this.facts().find((x) => x.id === fid)
-    if (!f) fail(404, '记录已失效')
+    const found = this.getActiveFactRow(fid)
+    if (!found) fail(404, '记录已失效')
+    const f = found.fact
     const nextStatus = patch.status ?? f.status
     const nextData = {
       ...f,
@@ -1065,9 +1146,43 @@ export class Book {
       this.db
         .prepare('UPDATE facts SET status=?,data=? WHERE id=?')
         .run(nextStatus, JSON.stringify(nextData), f.id)
-      if (!f.manual) this.invalidate(this.chapter(f.chapter).position + 1)
+      if (!f.manual) this.invalidate(found.chapterPos + 1)
     })
     return nextData
+  }
+  batchUpdateFactsStatus(ids: string[], status: 'accepted' | 'rejected'): number {
+    const unique = [...new Set(ids)]
+    if (!unique.length) return 0
+    const placeholders = unique.map(() => '?').join(',')
+    const rows = this.db
+      .prepare(
+        `SELECT f.*, c.title AS chapterTitle, c.position AS chapterPos
+         FROM facts f JOIN chapters c ON c.id=f.chapter
+         WHERE f.id IN (${placeholders}) AND (f.revision='manual' OR (c.revision=f.revision AND c.archive='ready'))`,
+      )
+      .all(...unique)
+    if (!rows.length) return 0
+    const stmt = this.db.prepare('UPDATE facts SET status=?,data=? WHERE id=?')
+    let minInvalidPos = Infinity
+    transaction(this.db, () => {
+      for (const r of rows) {
+        const manual = String(r.revision) === 'manual'
+        const nextData = {
+          ...JSON.parse(String(r.data)),
+          id: String(r.id),
+          chapter: String(r.chapter),
+          chapterTitle: String(r.chapterTitle),
+          revision: String(r.revision),
+          day: r.day === null ? null : Number(r.day),
+          status,
+          manual,
+        }
+        stmt.run(status, JSON.stringify(nextData), String(r.id))
+        if (!manual) minInvalidPos = Math.min(minInvalidPos, Number(r.chapterPos) + 1)
+      }
+      if (minInvalidPos < Infinity) this.invalidate(minInvalidPos)
+    })
+    return rows.length
   }
   deleteFact(fid: string) {
     const row = this.db.prepare('SELECT id,chapter,revision FROM facts WHERE id=?').get(fid) as
@@ -1284,22 +1399,51 @@ export class Book {
   timeline() {
     const chapters = this.chapters()
     const allFacts = this.facts()
+    const factsByChapter = new Map<string, (RecordFact & { chapterTitle?: string })[]>()
+    for (const f of allFacts) {
+      if (f.status === 'rejected') continue
+      const list = factsByChapter.get(f.chapter)
+      if (list) list.push(f)
+      else factsByChapter.set(f.chapter, [f])
+    }
+    const revs = chapters.map((c) => c.revision).filter(Boolean)
+    const spansByRev = new Map<
+      string,
+      { id: string; pov: string; time: string; day: number | null; start: number; end: number }[]
+    >()
+    if (revs.length) {
+      const placeholders = revs.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(
+          `SELECT revision,id,pov,time,day,start,end FROM scene_spans WHERE revision IN (${placeholders}) ORDER BY start`,
+        )
+        .all(...revs) as {
+        revision: string
+        id: string
+        pov: string
+        time: string
+        day: number | null
+        start: number
+        end: number
+      }[]
+      for (const r of rows) {
+        const rev = String(r.revision)
+        const item = {
+          id: String(r.id),
+          pov: String(r.pov),
+          time: String(r.time),
+          day: r.day === null ? null : Number(r.day),
+          start: Number(r.start),
+          end: Number(r.end),
+        }
+        const list = spansByRev.get(rev)
+        if (list) list.push(item)
+        else spansByRev.set(rev, [item])
+      }
+    }
     return chapters.map((ch) => {
-      const spans = ch.revision
-        ? (this.db
-            .prepare(
-              'SELECT id,pov,time,day,start,end FROM scene_spans WHERE revision=? ORDER BY start',
-            )
-            .all(ch.revision) as {
-            id: string
-            pov: string
-            time: string
-            day: number | null
-            start: number
-            end: number
-          }[])
-        : []
-      const chFacts = allFacts.filter((f) => f.chapter === ch.id && f.status !== 'rejected')
+      const spans = ch.revision ? (spansByRev.get(ch.revision) ?? []) : []
+      const chFacts = factsByChapter.get(ch.id) ?? []
       const planned = JSON.parse(ch.scenes) as Scene[]
       return {
         chapterId: ch.id,
@@ -1322,13 +1466,14 @@ export class Book {
     const needle = q.toLowerCase()
     type Kind = 'chapter' | 'outline' | 'character' | 'lore' | 'fact' | 'note'
     type Entry = { kind: Kind; id: string; title: string; subtitle: string; chapter?: string; section?: string }
-    const previous = new Map(this.db.prepare('SELECT kind,id,signature,seq,title,subtitle FROM search_docs').all()
-      .map(row => [row.kind + '/' + row.id, row]))
-    const upsert = this.db.prepare(`INSERT INTO search_docs(kind,id,signature,seq,title,subtitle,chapter,section,body,folded)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET signature=excluded.signature,
-      seq=excluded.seq,title=excluded.title,subtitle=excluded.subtitle,chapter=excluded.chapter,
-      section=excluded.section,body=excluded.body,folded=excluded.folded`)
-    const move = this.db.prepare('UPDATE search_docs SET seq=?,title=?,subtitle=? WHERE kind=? AND id=?')
+    const previous = new Map(
+      this.db
+        .prepare('SELECT kind,id,signature,seq,title,subtitle FROM search_docs')
+        .all()
+        .map((row) => [row.kind + '/' + row.id, row]),
+    )
+    const toUpsert: Array<{ entry: Entry; signature: string; seq: number; body: string; folded: string }> = []
+    const toMove: Array<{ seq: number; title: string; subtitle: string; kind: Kind; id: string }> = []
     let seq = 0
     const index = (entry: Entry, signature: string, content: () => string) => {
       const key = entry.kind + '/' + entry.id
@@ -1336,62 +1481,161 @@ export class Book {
       previous.delete(key)
       seq++
       if (old?.signature === signature) {
-        if (old.seq !== seq || old.title !== entry.title || old.subtitle !== entry.subtitle)
-          move.run(seq, entry.title, entry.subtitle, entry.kind, entry.id)
+        if (old.seq !== seq || old.title !== entry.title || old.subtitle !== entry.subtitle) {
+          toMove.push({ seq, title: entry.title, subtitle: entry.subtitle, kind: entry.kind, id: entry.id })
+        }
         return
       }
       const body = content()
-      upsert.run(entry.kind, entry.id, signature, seq, entry.title, entry.subtitle,
-        entry.chapter ?? null, entry.section ?? null, body, body.toLowerCase())
+      toUpsert.push({ entry, signature, seq, body, folded: body.toLowerCase() })
     }
     const signature = (path: string) => {
       const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
       return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : ''
     }
-    transaction(this.db, () => {
-      for (const ch of this.chapters()) {
-        const entry = { id: ch.id, chapter: ch.id, title: ch.title }
-        index({ ...entry, kind: 'chapter', subtitle: ch.volume + ' · 正文' },
-          signature(this.draftPath(ch.id)) + '/' + ch.revision, () => this.draft(ch).text)
-        const outline = join(this.root, 'planning', 'chapter-outlines', ch.id + '.md')
-        index({ ...entry, kind: 'outline', subtitle: ch.volume + ' · 章节小纲' }, signature(outline), () => read(outline))
-      }
-      for (const c of this.characters()) {
-        index({ kind: 'character', id: c.id, title: c.name, subtitle: c.identity || '人物档案' }, c.version,
-          () => [c.name, ...c.aliases, c.faction, c.identity, c.appearance, c.personality, c.motivation,
-            c.relationships, c.background].filter(Boolean).join(' · '))
-      }
-      const categories: Record<string,string> = { location: '地点地理', faction: '势力组织', item: '重要道具',
-        rule: '世界规则', term: '专有名词', plot: '伏笔与暗线', other: '其他词条' }
-      for (const l of this.lore()) {
-        index({ kind: 'lore', id: l.id, title: l.title, subtitle: '词条百科 · ' + (categories[l.category] ?? l.category) },
-          l.version, () => [l.title, ...l.aliases, ...l.tags, l.summary, l.content].filter(Boolean).join(' · '))
-      }
-      for (const f of this.facts()) {
-        const body = [f.subject, f.key, f.value, f.evidence].filter(Boolean).join(' · ')
-        index({ kind: 'fact', id: f.id, chapter: f.chapter, title: f.subject + ' · ' + f.key,
-          subtitle: (f.chapterTitle ?? '正史') + ' · ' + f.value }, hash(body), () => body)
-      }
-      const notes = { world: '世界观', outline: '全书大纲', characters: '原有人物设定', notes: '作者笔记', style: '作品文风' }
-      for (const [key, title] of Object.entries(notes)) {
-        const path = key === 'style' ? join(this.root, 'style.md') : join(this.root, 'planning', key + '.md')
-        index({ kind: 'note', id: key, section: key, title, subtitle: '作品设定' }, signature(path), () => read(path))
-      }
+    for (const ch of this.chapters()) {
+      const entry = { id: ch.id, chapter: ch.id, title: ch.title }
+      index(
+        { ...entry, kind: 'chapter', subtitle: ch.volume + ' · 正文' },
+        signature(this.draftPath(ch.id)) + '/' + ch.revision,
+        () => this.draft(ch).text,
+      )
+      const outline = join(this.root, 'planning', 'chapter-outlines', ch.id + '.md')
+      index({ ...entry, kind: 'outline', subtitle: ch.volume + ' · 章节小纲' }, signature(outline), () => read(outline))
+    }
+    for (const c of this.characters()) {
+      index(
+        { kind: 'character', id: c.id, title: c.name, subtitle: c.identity || '人物档案' },
+        c.version,
+        () =>
+          [
+            c.name,
+            ...c.aliases,
+            c.faction,
+            c.identity,
+            c.appearance,
+            c.personality,
+            c.motivation,
+            c.relationships,
+            c.background,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+      )
+    }
+    const categories: Record<string, string> = {
+      location: '地点地理',
+      faction: '势力组织',
+      item: '重要道具',
+      rule: '世界规则',
+      term: '专有名词',
+      plot: '伏笔与暗线',
+      other: '其他词条',
+    }
+    for (const l of this.lore()) {
+      index(
+        { kind: 'lore', id: l.id, title: l.title, subtitle: '词条百科 · ' + (categories[l.category] ?? l.category) },
+        l.version,
+        () => [l.title, ...l.aliases, ...l.tags, l.summary, l.content].filter(Boolean).join(' · '),
+      )
+    }
+    for (const f of this.facts()) {
+      const body = [f.subject, f.key, f.value, f.evidence].filter(Boolean).join(' · ')
+      index(
+        {
+          kind: 'fact',
+          id: f.id,
+          chapter: f.chapter,
+          title: f.subject + ' · ' + f.key,
+          subtitle: (f.chapterTitle ?? '正史') + ' · ' + f.value,
+        },
+        hash(body),
+        () => body,
+      )
+    }
+    const notes = { world: '世界观', outline: '全书大纲', characters: '原有人物设定', notes: '作者笔记', style: '作品文风' }
+    for (const [key, title] of Object.entries(notes)) {
+      const path = key === 'style' ? join(this.root, 'style.md') : join(this.root, 'planning', key + '.md')
+      index({ kind: 'note', id: key, section: key, title, subtitle: '作品设定' }, signature(path), () => read(path))
+    }
+
+    if (toUpsert.length || toMove.length || previous.size) {
+      const upsert = this.db.prepare(`INSERT INTO search_docs(kind,id,signature,seq,title,subtitle,chapter,section,body,folded)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET signature=excluded.signature,
+        seq=excluded.seq,title=excluded.title,subtitle=excluded.subtitle,chapter=excluded.chapter,
+        section=excluded.section,body=excluded.body,folded=excluded.folded`)
+      const move = this.db.prepare('UPDATE search_docs SET seq=?,title=?,subtitle=? WHERE kind=? AND id=?')
       const remove = this.db.prepare('DELETE FROM search_docs WHERE kind=? AND id=?')
-      for (const row of previous.values()) remove.run(row.kind, row.id)
-    })
-    return this.db.prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80').all(needle)
-      .map(row => {
-        const body = String(row.body)
-        const idx = String(row.folded).indexOf(needle)
-        const start = Math.max(0, idx - 36)
-        const end = Math.min(body.length, idx + q.length + 54)
-        return { type: row.kind as Kind, id: String(row.id), title: String(row.title), subtitle: String(row.subtitle),
-          chapterId: row.chapter === null ? undefined : String(row.chapter),
-          section: row.section === null ? undefined : String(row.section),
-          snippet: (start ? '…' : '') + body.slice(start, end).replace(/\s+/g, ' ') + (end < body.length ? '…' : ''),
-          matchText: body.slice(idx, idx + q.length) }
+      const ftsDel = this.db.prepare('DELETE FROM search_fts WHERE kind=? AND id=?')
+      const ftsIns = this.db.prepare('INSERT INTO search_fts(kind,id,folded) VALUES(?,?,?)')
+      transaction(this.db, () => {
+        for (const item of toUpsert) {
+          const { entry, signature: sig, seq: itemSeq, body, folded } = item
+          upsert.run(
+            entry.kind,
+            entry.id,
+            sig,
+            itemSeq,
+            entry.title,
+            entry.subtitle,
+            entry.chapter ?? null,
+            entry.section ?? null,
+            body,
+            folded,
+          )
+          ftsDel.run(entry.kind, entry.id)
+          ftsIns.run(entry.kind, entry.id, folded)
+        }
+        for (const m of toMove) {
+          move.run(m.seq, m.title, m.subtitle, m.kind, m.id)
+        }
+        for (const row of previous.values()) {
+          remove.run(row.kind, row.id)
+          ftsDel.run(row.kind, row.id)
+        }
       })
+    }
+
+    let matchedRows: Record<string, unknown>[]
+    if (Array.from(needle).length >= 3) {
+      try {
+        const ftsExpr = '"' + needle.replaceAll('"', '""') + '"'
+        matchedRows = this.db
+          .prepare(
+            `SELECT d.* FROM search_fts f
+             JOIN search_docs d ON d.kind=f.kind AND d.id=f.id
+             WHERE f.folded MATCH ?
+             ORDER BY d.seq LIMIT 80`,
+          )
+          .all(ftsExpr) as Record<string, unknown>[]
+      } catch {
+        matchedRows = this.db
+          .prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80')
+          .all(needle) as Record<string, unknown>[]
+      }
+    } else {
+      matchedRows = this.db
+        .prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80')
+        .all(needle) as Record<string, unknown>[]
+    }
+
+    return matchedRows.map((row) => {
+      const body = String(row.body)
+      const idx = String(row.folded).indexOf(needle)
+      const safeIdx = idx >= 0 ? idx : 0
+      const start = Math.max(0, safeIdx - 36)
+      const end = Math.min(body.length, safeIdx + q.length + 54)
+      return {
+        type: row.kind as Kind,
+        id: String(row.id),
+        title: String(row.title),
+        subtitle: String(row.subtitle),
+        chapterId: row.chapter === null ? undefined : String(row.chapter),
+        section: row.section === null ? undefined : String(row.section),
+        snippet: (start ? '…' : '') + body.slice(start, end).replace(/\s+/g, ' ') + (end < body.length ? '…' : ''),
+        matchText: idx >= 0 ? body.slice(idx, idx + q.length) : q,
+      }
+    })
   }
   exportBook(format: 'md' | 'txt') {
     const meta = this.bookMeta()
@@ -1424,22 +1668,14 @@ export class Book {
     }
     return out.join('\n').trim() + '\n'
   }
-  proposals(status?: string): AssetProposal[] {
-    const chapters = new Map(this.chapters().map((c) => [c.id, c.title]))
-    const rows = status
-      ? this.db
-          .prepare('SELECT * FROM asset_proposals WHERE status=? ORDER BY created DESC,rowid DESC')
-          .all(status)
-      : this.db
-          .prepare('SELECT * FROM asset_proposals ORDER BY CASE status WHEN \'pending\' THEN 0 WHEN \'accepted\' THEN 1 ELSE 2 END, created DESC, rowid DESC')
-          .all()
-    return rows.map((r) => ({
+  private mapProposalRow(r: Record<string, unknown>, chapterTitle: string): AssetProposal {
+    return {
       id: String(r.id),
       kind: String(r.kind) as AssetProposal['kind'],
       mode: String(r.mode) as AssetProposal['mode'],
       targetId: String(r.target_id),
       chapter: String(r.chapter),
-      chapterTitle: chapters.get(String(r.chapter)) ?? '',
+      chapterTitle,
       reason: String(r.reason),
       evidence: String(r.evidence),
       status: String(r.status) as AssetProposal['status'],
@@ -1449,7 +1685,28 @@ export class Book {
         String(r.mode) === 'update',
       ),
       created: Number(r.created),
-    }))
+    }
+  }
+  getProposal(pid: string): AssetProposal | null {
+    const r = this.db
+      .prepare(
+        'SELECT p.*, c.title AS chapterTitle FROM asset_proposals p LEFT JOIN chapters c ON c.id=p.chapter WHERE p.id=?',
+      )
+      .get(uid.parse(pid)) as Record<string, unknown> | undefined
+    return r ? this.mapProposalRow(r, String(r.chapterTitle ?? '')) : null
+  }
+  proposals(status?: string): AssetProposal[] {
+    const chapters = new Map(this.chapters().map((c) => [c.id, c.title]))
+    const rows = status
+      ? this.db
+          .prepare('SELECT * FROM asset_proposals WHERE status=? ORDER BY created DESC,rowid DESC')
+          .all(status)
+      : this.db
+          .prepare(
+            "SELECT * FROM asset_proposals ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END, created DESC, rowid DESC",
+          )
+          .all()
+    return rows.map((r) => this.mapProposalRow(r as Record<string, unknown>, chapters.get(String(r.chapter)) ?? ''))
   }
   addProposal(input: {
     kind: 'character' | 'lore'
@@ -1494,14 +1751,22 @@ export class Book {
     const labelName = rawLabel
 
     // Deduplicate pending proposals with the same kind & name/title.
-    const dup = this.proposals('pending').find((p) => {
-      if (p.kind !== input.kind) return false
+    const pendingSameKind = this.db
+      .prepare("SELECT * FROM asset_proposals WHERE status='pending' AND kind=? ORDER BY created DESC,rowid DESC")
+      .all(input.kind) as Record<string, unknown>[]
+    let dup: AssetProposal | undefined
+    for (const row of pendingSameKind) {
+      const mapped = this.mapProposalRow(row, ch.title)
       const existingLabel =
-        p.kind === 'character' ? String(p.data.name ?? '').trim() : String(p.data.title ?? '').trim()
-      return existingLabel === labelName
-    })
+        mapped.kind === 'character' ? String(mapped.data.name ?? '').trim() : String(mapped.data.title ?? '').trim()
+      if (existingLabel === labelName) {
+        dup = mapped
+        break
+      }
+    }
     if (dup) {
       const merged = normalizeProposalData(input.kind, { ...dup.data, ...normalizedData }, mode === 'update')
+      const now = Date.now()
       this.db
         .prepare('UPDATE asset_proposals SET mode=?,target_id=?,reason=?,evidence=?,data=?,created=? WHERE id=?')
         .run(
@@ -1510,10 +1775,10 @@ export class Book {
           input.reason,
           input.evidence ?? dup.evidence,
           JSON.stringify(merged),
-          Date.now(),
+          now,
           dup.id,
         )
-      return this.proposals().find((p) => p.id === dup.id)!
+      return this.getProposal(dup.id)!
     }
 
     const pid = id()
@@ -1532,17 +1797,30 @@ export class Book {
         JSON.stringify(normalizedData),
         now,
       )
-    return this.proposals().find((p) => p.id === pid)!
+    return {
+      id: pid,
+      kind: input.kind,
+      mode,
+      targetId,
+      chapter: ch.id,
+      chapterTitle: ch.title,
+      reason: input.reason,
+      evidence: input.evidence ?? '',
+      status: 'pending',
+      data: normalizedData,
+      created: now,
+    }
   }
   acceptProposal(pid: string, overrideData?: Record<string, unknown>) {
-    const prop = this.proposals().find((p) => p.id === uid.parse(pid))
+    const prop = this.getProposal(pid)
     if (!prop) fail(404, '资产提案不存在')
     const raw = normalizeProposalData(prop.kind, { ...prop.data, ...(overrideData ?? {}) })
     let saved: unknown
     if (prop.kind === 'character') {
+      const chars = this.characters()
       const existing =
-        (prop.targetId && this.characters().find((c) => c.id === prop.targetId)) ||
-        this.characters().find(
+        (prop.targetId && chars.find((c) => c.id === prop.targetId)) ||
+        chars.find(
           (c) =>
             c.name === String(raw.name ?? '').trim() ||
             c.aliases.includes(String(raw.name ?? '').trim()),
@@ -1565,9 +1843,10 @@ export class Book {
         saved = this.saveCharacter(id(), fields, '')
       }
     } else {
+      const entries = this.lore()
       const existing =
-        (prop.targetId && this.lore().find((l) => l.id === prop.targetId)) ||
-        this.lore().find(
+        (prop.targetId && entries.find((l) => l.id === prop.targetId)) ||
+        entries.find(
           (l) =>
             l.title === String(raw.title ?? '').trim() ||
             l.aliases.includes(String(raw.title ?? '').trim()),
@@ -1597,12 +1876,11 @@ export class Book {
       }
     }
     this.db.prepare("UPDATE asset_proposals SET status='accepted',data=? WHERE id=?").run(JSON.stringify(raw), prop.id)
-    return { proposal: this.proposals().find((p) => p.id === prop.id)!, saved }
+    return { proposal: { ...prop, status: 'accepted' as const, data: raw }, saved }
   }
   dismissProposal(pid: string) {
-    const prop = this.proposals().find((p) => p.id === uid.parse(pid))
-    if (!prop) fail(404, '资产提案不存在')
-    this.db.prepare("UPDATE asset_proposals SET status='dismissed' WHERE id=?").run(prop.id)
+    const res = this.db.prepare("UPDATE asset_proposals SET status='dismissed' WHERE id=?").run(uid.parse(pid))
+    if (!res.changes) fail(404, '资产提案不存在')
   }
   deleteProposal(pid: string) {
     const res = this.db.prepare('DELETE FROM asset_proposals WHERE id=?').run(uid.parse(pid))
@@ -1614,23 +1892,44 @@ export class Book {
     characterCount?: number
     loreCount?: number
   }) {
-    const facts = precomputed?.facts ?? this.facts()
-    const chapters = precomputed?.chapters ?? this.chapterSummaries(facts)
     let acceptedCount = 0
     let pendingCount = 0
     let activeThreads = 0
-    for (const f of facts) {
-      if (f.status === 'accepted') {
-        acceptedCount++
-        if (f.action !== 'end' && (f.kind === 'disclosure' || f.kind === 'open_action'))
-          activeThreads++
-      } else if (f.status === 'pending') {
-        pendingCount++
+    if (precomputed?.facts) {
+      for (const f of precomputed.facts) {
+        if (f.status === 'accepted') {
+          acceptedCount++
+          if (f.action !== 'end' && (f.kind === 'disclosure' || f.kind === 'open_action'))
+            activeThreads++
+        } else if (f.status === 'pending') {
+          pendingCount++
+        }
       }
+    } else {
+      const agg = this.db
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN f.status='accepted' THEN 1 ELSE 0 END) AS accepted,
+             SUM(CASE WHEN f.status='pending' THEN 1 ELSE 0 END) AS pending,
+             SUM(CASE WHEN f.status='accepted'
+                       AND COALESCE(json_extract(f.data,'$.action'),'set') <> 'end'
+                       AND json_extract(f.data,'$.kind') IN ('disclosure','open_action')
+                      THEN 1 ELSE 0 END) AS activeThreads
+           FROM facts f JOIN chapters c ON c.id=f.chapter
+           WHERE f.revision='manual' OR (c.revision=f.revision AND c.archive='ready')`,
+        )
+        .get() as { accepted?: number | null; pending?: number | null; activeThreads?: number | null } | undefined
+      acceptedCount = Number(agg?.accepted ?? 0)
+      pendingCount = Number(agg?.pending ?? 0)
+      activeThreads = Number(agg?.activeThreads ?? 0)
     }
     const pendingProposals = Number(
       this.db.prepare("SELECT COUNT(*) AS n FROM asset_proposals WHERE status='pending'").get()?.n ?? 0,
     )
+    const chapters = precomputed?.chapters ?? this.chapters().map((ch) => ({
+      ...ch,
+      wordCount: this.chapterWordCount(ch),
+    }))
     let totalWords = 0
     let finalizedCount = 0
     let readyCount = 0
@@ -1675,6 +1974,105 @@ export class Book {
          )`,
       )
       .run(cid, cid, keepRuns)
+  }
+  pruneWorkflows(cid?: string, keepGraphs = 60, keepFullDetails = 15) {
+    const scopeClause = cid ? 'chapter=? AND ' : ''
+    const scopeArgs = cid ? [cid] : []
+    const rows = this.db
+      .prepare(
+        `SELECT id, kind, status, summary_json
+         FROM workflow_graphs
+         WHERE ${scopeClause}status NOT IN ('queued','running')
+         ORDER BY created DESC, rowid DESC`,
+      )
+      .all(...scopeArgs) as Array<{ id: string; kind: string; status: string; summary_json: string }>
+
+    const isUnresolvedCandidate = (r: { kind: string; status: string; summary_json: string }) => {
+      if (r.status !== 'done') return false
+      if (r.kind !== 'revise_local' && r.kind !== 'revise_chapter' && r.kind !== 'draft_generate') return false
+      try {
+        const s = JSON.parse(r.summary_json || '{}')
+        if (s.resolution === 'applied' || s.resolution === 'discarded') return false
+        if (r.kind === 'draft_generate' && s.appliedToDraft !== false) return false
+        return typeof s.text === 'string' && s.text.trim().length > 0
+      } catch {
+        return false
+      }
+    }
+
+    const toCompact: string[] = []
+    const toDelete: string[] = []
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]
+      if (isUnresolvedCandidate(r)) continue
+      if (i >= keepGraphs) toDelete.push(r.id)
+      else if (i >= keepFullDetails) toCompact.push(r.id)
+    }
+
+    transaction(this.db, () => {
+      if (toCompact.length) {
+        const placeholders = toCompact.map(() => '?').join(',')
+        this.db.prepare(`DELETE FROM calls WHERE run IN (${placeholders})`).run(...toCompact)
+        const heavyNodes = this.db
+          .prepare(
+            `SELECT id, result_json FROM workflow_nodes
+             WHERE graph_id IN (${placeholders}) AND length(result_json) > 4096`,
+          )
+          .all(...toCompact) as Array<{ id: string; result_json: string }>
+        const updNode = this.db.prepare('UPDATE workflow_nodes SET result_json=? WHERE id=?')
+        for (const n of heavyNodes) {
+          try {
+            const parsed = JSON.parse(n.result_json) as Record<string, unknown>
+            let changed = false
+            for (const key of ['writerMaterials', 'candidate', 'text', 'baseText']) {
+              if (key in parsed) {
+                delete parsed[key]
+                changed = true
+              }
+            }
+            if (changed) updNode.run(JSON.stringify(parsed), n.id)
+          } catch {
+            // ignore non-JSON
+          }
+        }
+        const heavyGraphs = this.db
+          .prepare(
+            `SELECT id, summary_json FROM workflow_graphs
+             WHERE id IN (${placeholders}) AND length(summary_json) > 4096`,
+          )
+          .all(...toCompact) as Array<{ id: string; summary_json: string }>
+        const updGraph = this.db.prepare('UPDATE workflow_graphs SET summary_json=? WHERE id=?')
+        for (const g of heavyGraphs) {
+          try {
+            const parsed = JSON.parse(g.summary_json) as Record<string, unknown>
+            let changed = false
+            for (const key of ['text', 'baseText']) {
+              if (key in parsed) {
+                delete parsed[key]
+                changed = true
+              }
+            }
+            if (changed) updGraph.run(JSON.stringify(parsed), g.id)
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (toDelete.length) {
+        const placeholders = toDelete.map(() => '?').join(',')
+        this.db.prepare(`DELETE FROM calls WHERE run IN (${placeholders})`).run(...toDelete)
+        this.db.prepare(`DELETE FROM workflow_nodes WHERE graph_id IN (${placeholders})`).run(...toDelete)
+        this.db.prepare(`DELETE FROM workflow_graphs WHERE id IN (${placeholders})`).run(...toDelete)
+      }
+      // Keep only the latest 40 chief_chat call payloads per book.
+      this.db
+        .prepare(
+          `DELETE FROM calls WHERE run LIKE 'chief_chat:%' AND id NOT IN (
+             SELECT id FROM calls WHERE run LIKE 'chief_chat:%' ORDER BY id DESC LIMIT 40
+           )`,
+        )
+        .run()
+    })
   }
   style() {
     return read(join(this.root, 'style.md'))
@@ -2143,12 +2541,26 @@ export class Book {
 }
 export class Library {
   cache = new Map<string, Book>()
+  private shelfCache = new Map<string, { sig: string; summary: Record<string, unknown> }>()
   isBusy: (bid: string) => boolean = () => false
   constructor(
     readonly path: string,
     readonly maxOpen = 8,
   ) {
     mkdirSync(path, { recursive: true })
+  }
+  private dirSig(p: string): string {
+    const st = statSync(p, { bigint: true, throwIfNoEntry: false })
+    return st ? `${st.mtimeNs}:${st.size}` : ''
+  }
+  private bookShelfSig(bookDir: string): string {
+    return [
+      this.dirSig(join(bookDir, '.xuande', 'story.sqlite')),
+      this.dirSig(join(bookDir, '.xuande', 'story.sqlite-wal')),
+      this.dirSig(join(bookDir, '.xuande', 'drafts')),
+      this.dirSig(join(bookDir, 'planning', 'characters')),
+      this.dirSig(join(bookDir, 'planning', 'lore')),
+    ].join('|')
   }
   private evictIfNeeded(protect?: string) {
     if (this.cache.size <= this.maxOpen) return
@@ -2160,20 +2572,28 @@ export class Library {
     }
   }
   list() {
-    return readdirSync(this.path, { withFileTypes: true })
-      .filter(
-        (f) =>
-          f.isDirectory() &&
-          uid.safeParse(f.name).success &&
-          existsSync(join(this.path, f.name, '.xuande', 'story.sqlite')),
-      )
-      .map((f) => {
-        const cached = this.cache.get(f.name)
-        const b = cached ?? new Book(join(this.path, f.name), f.name)
+    const dirs = readdirSync(this.path, { withFileTypes: true }).filter(
+      (f) =>
+        f.isDirectory() &&
+        uid.safeParse(f.name).success &&
+        existsSync(join(this.path, f.name, '.xuande', 'story.sqlite')),
+    )
+    const activeIds = new Set(dirs.map((d) => d.name))
+    for (const k of this.shelfCache.keys()) {
+      if (!activeIds.has(k)) this.shelfCache.delete(k)
+    }
+    return dirs.map((f) => {
+      const bookDir = join(this.path, f.name)
+      const cached = this.cache.get(f.name)
+      if (!cached) {
+        const sig = this.bookShelfSig(bookDir)
+        const hit = this.shelfCache.get(f.name)
+        if (hit && hit.sig === sig) return hit.summary
+        const b = new Book(bookDir, f.name, undefined, { lightOpen: true })
         try {
           const s = b.stats()
           const m = b.bookMeta()
-          return {
+          const summary = {
             id: f.name,
             title: b.title,
             synopsis: m.synopsis,
@@ -2189,16 +2609,31 @@ export class Library {
             pendingFacts: s.pendingFacts,
             pendingProposals: s.pendingProposals,
           }
+          this.shelfCache.set(f.name, { sig, summary })
+          return summary
         } finally {
-          if (!cached) {
-            if (this.cache.size < this.maxOpen) {
-              this.cache.set(f.name, b)
-            } else {
-              closeDb(b.db)
-            }
-          }
+          b.db.close()
         }
-      })
+      }
+      const s = cached.stats()
+      const m = cached.bookMeta()
+      return {
+        id: f.name,
+        title: cached.title,
+        synopsis: m.synopsis,
+        genre: m.genre,
+        targetWords: m.targetWords,
+        chapterTargetWords: m.chapterTargetWords,
+        chapterWordTolerance: m.chapterWordTolerance,
+        chapterCount: s.chapterCount,
+        finalizedCount: s.finalizedCount,
+        totalWords: s.totalWords,
+        characterCount: s.characterCount,
+        loreCount: s.loreCount,
+        pendingFacts: s.pendingFacts,
+        pendingProposals: s.pendingProposals,
+      }
+    })
   }
   get(bid: string) {
     uid.parse(bid)

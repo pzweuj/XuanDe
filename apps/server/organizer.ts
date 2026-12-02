@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -821,11 +822,13 @@ function buildSandboxPreview(
 }
 
 export class AssetOrganizer {
+  readonly events = new EventEmitter()
   private jobs = new Map<string, OrganizeJobState>()
   private controllers = new Map<string, AbortController>()
   private activeSandboxes = new Set<OrganizerSandbox>()
 
   constructor(private settings: Settings) {
+    this.events.setMaxListeners(50)
     cleanupStaleOrganizerSandboxes()
   }
 
@@ -889,11 +892,13 @@ export class AssetOrganizer {
       },
       created: now,
     }
+    const emitUpdate = () => this.events.emit(oid)
     const pushEvent = (item: PiActivityLogItem) => {
       state.activity.events.push(item)
       if (state.activity.events.length > 40) {
         state.activity.events.splice(0, state.activity.events.length - 40)
       }
+      emitUpdate()
     }
     this.jobs.set(oid, state)
     const ac = new AbortController()
@@ -910,10 +915,6 @@ export class AssetOrganizer {
 
     const rolePrompt = this.settings.rolePrompt('organizer') ?? instructions.organizer
     const sys = systemText('organizer', cfg, '', rolePrompt)
-    const isTransient = (msg: string) =>
-      /UND_ERR_SOCKET|other side closed|terminated|ECONNRESET|ETIMEDOUT|fetch failed|socket/i.test(
-        msg,
-      )
 
     void (async () => {
       let sandbox: OrganizerSandbox | undefined
@@ -974,80 +975,63 @@ export class AssetOrganizer {
             return organizePlanSchema.parse(jsonResult(text))
           }
 
-          let runResult: { data: OrganizePlan; usage: TokenUsage } | undefined
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              runResult = await runAgent(cfg, sys, userInput, ac.signal, {
-                maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
-                temperature: roleTemperatures.organizer,
-                timeoutSec,
-                thinkingLevel,
-                tools: sandbox.tools,
-                maxTurns: 12,
-                allowEmptyWithTools: true,
-                validate: validateSandboxOrText,
-                onToolEvent: (evt) => {
-                  const a = (evt.args && typeof evt.args === 'object' ? evt.args : {}) as Record<
-                    string,
-                    unknown
-                  >
-                  if (evt.phase === 'start') {
-                    if (evt.toolName === 'run_python') {
-                      state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
-                      pushEvent({
-                        at: Date.now(),
-                        kind: 'tool',
-                        text: '调用工具：在临时沙箱执行 Python 3 解析脚本',
-                      })
-                    } else if (evt.toolName === 'read_inbox_file') {
-                      const p = String(a.path ?? '')
-                      const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
-                      state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
-                      pushEvent({
-                        at: Date.now(),
-                        kind: 'tool',
-                        text: `调用工具：读取沙箱文件 ${p}${sl}`,
-                      })
-                    }
-                  } else if (evt.phase === 'end') {
-                    const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
-                    const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
-                    pushEvent({
-                      at: Date.now(),
-                      kind: evt.isError ? 'error' : 'tool',
-                      text: `${label}${brief}`,
-                    })
-                  }
-                },
-                onActivity: (evt) => {
-                  state.activity.phase = evt.phase
-                  if (evt.thinkingChars !== undefined)
-                    state.activity.thinkingChars = evt.thinkingChars
-                  if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
-                  if (evt.thinkingPreview !== undefined)
-                    state.activity.thinkingPreview = evt.thinkingPreview
-                  if (evt.log) pushEvent(evt.log)
-                },
-              })
-              break
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err)
-              if (attempt < 2 && !ac.signal.aborted && isTransient(msg)) {
-                state.stage = `网关连接波动，正在自动重试（第 ${attempt + 2} 次）…`
+          // runAgent() already performs bounded transient network retries internally.
+          const runResult = await runAgent(cfg, sys, userInput, ac.signal, {
+            maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
+            temperature: roleTemperatures.organizer,
+            timeoutSec,
+            thinkingLevel,
+            tools: sandbox.tools,
+            maxTurns: 12,
+            allowEmptyWithTools: true,
+            validate: validateSandboxOrText,
+            onToolEvent: (evt) => {
+              const a = (evt.args && typeof evt.args === 'object' ? evt.args : {}) as Record<
+                string,
+                unknown
+              >
+              if (evt.phase === 'start') {
+                if (evt.toolName === 'run_python') {
+                  state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
+                  pushEvent({
+                    at: Date.now(),
+                    kind: 'tool',
+                    text: '调用工具：在临时沙箱执行 Python 3 解析脚本',
+                  })
+                } else if (evt.toolName === 'read_inbox_file') {
+                  const p = String(a.path ?? '')
+                  const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
+                  state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
+                  pushEvent({
+                    at: Date.now(),
+                    kind: 'tool',
+                    text: `调用工具：读取沙箱文件 ${p}${sl}`,
+                  })
+                }
+              } else if (evt.phase === 'end') {
+                const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
+                const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
                 pushEvent({
                   at: Date.now(),
-                  kind: 'retry',
-                  text: `连接波动，自动重试（第 ${attempt + 2} 次）`,
+                  kind: evt.isError ? 'error' : 'tool',
+                  text: `${label}${brief}`,
                 })
-                await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
-                continue
               }
-              throw err
-            }
-          }
+            },
+            onActivity: (evt) => {
+              state.activity.phase = evt.phase
+              if (evt.thinkingChars !== undefined)
+                state.activity.thinkingChars = evt.thinkingChars
+              if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
+              if (evt.thinkingPreview !== undefined)
+                state.activity.thinkingPreview = evt.thinkingPreview
+              if (evt.log) pushEvent(evt.log)
+              else emitUpdate()
+            },
+          })
 
-          state.plan = resolveNoteSources(runResult!.data, input.files)
-          state.usage = runResult!.usage
+          state.plan = resolveNoteSources(runResult.data, input.files)
+          state.usage = runResult.usage
         } else {
           const batchPlans: OrganizePlan[] = []
           let totalUsage = emptyUsage()
@@ -1078,48 +1062,30 @@ export class AssetOrganizer {
               uploadedFiles: batches[bIdx],
             })
 
-            let batchResult: { data: OrganizePlan; usage: TokenUsage } | undefined
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                batchResult = await runAgent(cfg, sys, userInput, ac.signal, {
-                  maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
-                  temperature: roleTemperatures.organizer,
-                  timeoutSec,
-                  thinkingLevel,
-                  validate: (text) => organizePlanSchema.parse(jsonResult(text)),
-                  onActivity: (evt) => {
-                    state.activity.phase = evt.phase
-                    if (evt.thinkingChars !== undefined)
-                      state.activity.thinkingChars = evt.thinkingChars
-                    if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
-                    if (evt.thinkingPreview !== undefined)
-                      state.activity.thinkingPreview = evt.thinkingPreview
-                    if (evt.log) pushEvent(evt.log)
-                  },
-                })
-                break
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err)
-                if (attempt < 2 && !ac.signal.aborted && isTransient(msg)) {
-                  state.stage = `网关连接波动，正在自动重试第 ${bIdx + 1} / ${batches.length} 批（第 ${attempt + 2} 次）…`
-                  pushEvent({
-                    at: Date.now(),
-                    kind: 'retry',
-                    text: `第 ${bIdx + 1} 批连接波动，自动重试（第 ${attempt + 2} 次）`,
-                  })
-                  await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
-                  continue
-                }
-                throw err
-              }
-            }
-            batchPlans.push(batchResult!.data)
+            const batchResult = await runAgent(cfg, sys, userInput, ac.signal, {
+              maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
+              temperature: roleTemperatures.organizer,
+              timeoutSec,
+              thinkingLevel,
+              validate: (text) => organizePlanSchema.parse(jsonResult(text)),
+              onActivity: (evt) => {
+                state.activity.phase = evt.phase
+                if (evt.thinkingChars !== undefined)
+                  state.activity.thinkingChars = evt.thinkingChars
+                if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
+                if (evt.thinkingPreview !== undefined)
+                  state.activity.thinkingPreview = evt.thinkingPreview
+                if (evt.log) pushEvent(evt.log)
+                else emitUpdate()
+              },
+            })
+            batchPlans.push(batchResult.data)
             totalUsage = {
-              input: totalUsage.input + batchResult!.usage.input,
-              output: totalUsage.output + batchResult!.usage.output,
-              cacheRead: totalUsage.cacheRead + batchResult!.usage.cacheRead,
-              cacheWrite: totalUsage.cacheWrite + batchResult!.usage.cacheWrite,
-              totalTokens: totalUsage.totalTokens + batchResult!.usage.totalTokens,
+              input: totalUsage.input + batchResult.usage.input,
+              output: totalUsage.output + batchResult.usage.output,
+              cacheRead: totalUsage.cacheRead + batchResult.usage.cacheRead,
+              cacheWrite: totalUsage.cacheWrite + batchResult.usage.cacheWrite,
+              totalTokens: totalUsage.totalTokens + batchResult.usage.totalTokens,
             }
           }
           state.plan = resolveNoteSources(mergeOrganizePlans(batchPlans), input.files)
@@ -1129,15 +1095,15 @@ export class AssetOrganizer {
         state.status = 'done'
         state.activity.phase = 'done'
         state.activity.finishedAt = Date.now()
-        pushEvent({ at: Date.now(), kind: 'done', text: '全部材料归类完成，等待作者核对入库' })
         state.stage = '归类完成，请核对后一键入库'
+        pushEvent({ at: Date.now(), kind: 'done', text: '全部材料归类完成，等待作者核对入库' })
       } catch (err) {
         state.status = 'failed'
         state.error = err instanceof Error ? err.message : String(err)
         state.activity.phase = 'failed'
         state.activity.finishedAt = Date.now()
-        pushEvent({ at: Date.now(), kind: 'error', text: state.error.slice(0, 120) })
         state.stage = '归类失败'
+        pushEvent({ at: Date.now(), kind: 'error', text: state.error.slice(0, 120) })
       } finally {
         if (sandbox) {
           sandbox.cleanup()
@@ -1145,6 +1111,7 @@ export class AssetOrganizer {
           pushEvent({ at: Date.now(), kind: 'done', text: '临时 Python 沙箱已销毁，无残留文件' })
         }
         this.controllers.delete(oid)
+        emitUpdate()
       }
     })()
 

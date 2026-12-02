@@ -1,6 +1,7 @@
 import Fastify, { type FastifyRequest } from 'fastify'
 import { extname, join, resolve } from 'node:path'
-import { existsSync, createReadStream, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { z, ZodError } from 'zod'
 import { Library } from './storage.js'
 import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels } from './settings.js'
@@ -79,6 +80,37 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       if (r.headers['sec-fetch-site'] === 'cross-site') fail(403, '请求来源不匹配')
     }
     if (path !== '/api/login' && !settings.authenticated(cookie(r))) fail(401, '请登录')
+  })
+  app.addHook('onSend', async (r, p, payload) => {
+    const path = r.routeOptions.url ?? ''
+    if (!path.startsWith('/api/')) return payload
+    if (p.getHeader('content-encoding')) return payload
+    const ct = String(p.getHeader('content-type') ?? '')
+    if (ct.includes('text/event-stream')) return payload
+    if (!ct.includes('json') && !ct.startsWith('text/')) return payload
+    const buf =
+      typeof payload === 'string'
+        ? Buffer.from(payload, 'utf8')
+        : Buffer.isBuffer(payload)
+          ? payload
+          : null
+    if (!buf || buf.byteLength < 2048) return payload
+    const ae = String(r.headers['accept-encoding'] ?? '')
+    if (ae.includes('br')) {
+      p.header('Content-Encoding', 'br')
+      p.header('Vary', 'Accept-Encoding')
+      p.removeHeader('content-length')
+      return brotliCompressSync(buf, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      })
+    }
+    if (ae.includes('gzip')) {
+      p.header('Content-Encoding', 'gzip')
+      p.header('Vary', 'Accept-Encoding')
+      p.removeHeader('content-length')
+      return gzipSync(buf, { level: 6 })
+    }
+    return payload
   })
   app.get('/health', async () => ({ ok: true }))
   const attempts = new Map<string, { since: number; count: number }>()
@@ -426,6 +458,46 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const b = book(r)
     return organizer.get(b.bookId, uid.parse(params(r).oid))
   })
+  app.get(bp + '/organize-assets/:oid/stream', async (r, p) => {
+    const b = book(r)
+    const oid = uid.parse(params(r).oid)
+    organizer.get(b.bookId, oid)
+    p.hijack()
+    p.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    })
+    let closed = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      clearInterval(heartbeat)
+      organizer.events.off(oid, send)
+    }
+    const send = () => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      const state = organizer.get(b.bookId, oid)
+      p.raw.write('data: ' + JSON.stringify(state) + '\n\n')
+      if (state.status !== 'running') {
+        cleanup()
+        p.raw.end()
+      }
+    }
+    const heartbeat = setInterval(() => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write(': ping\n\n')
+    }, 15000)
+    organizer.events.on(oid, send)
+    p.raw.on('close', cleanup)
+    send()
+  })
   app.post(bp + '/organize-assets/apply', async (r) => {
     const b = book(r)
     const { plan, noteMode, files } = organizeApplySchema.parse(r.body)
@@ -501,15 +573,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         ids: z.array(z.string().trim().min(1).max(128)).min(1).max(500),
       })
       .parse(r.body)
-    let count = 0
-    for (const fid of body.ids) {
-      try {
-        b.updateFact(fid, { status: body.status })
-        count++
-      } catch {
-        // Skip deleted or invalid IDs gracefully in batch operations
-      }
-    }
+    const count = b.batchUpdateFactsStatus(body.ids, body.status)
     return { ok: true, count }
   })
   app.put(bp + '/facts/:fid', async (r) => {
@@ -987,10 +1051,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
 
   // 8. DAG Workflow Graphs & Real-time SSE Stream
   app.get(bp + '/workflows', async (r) => {
-    const chapter = (r.query as Record<string, string>)?.chapter
-    return scheduler.listGraphs(book(r), chapter || undefined)
+    const q = r.query as Record<string, string>
+    const chapter = q?.chapter
+    const compact = q?.compact === '1'
+    return scheduler.listGraphs(book(r), chapter || undefined, 30, compact)
   })
-  app.get(bp + '/workflows/:graphId', async (r) => scheduler.getGraph(book(r), params(r).graphId))
+  app.get(bp + '/workflows/:graphId', async (r) =>
+    scheduler.getGraph(book(r), params(r).graphId, (r.query as Record<string, string>)?.compact === '1'),
+  )
   app.post(bp + '/workflows/:graphId/cancel', async (r) => {
     scheduler.getGraph(book(r), params(r).graphId)
     return { ok: true, cancelled: scheduler.cancelGraph(params(r).graphId) }
@@ -1008,7 +1076,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const limit = Math.max(5, Math.min(80, Number.parseInt(q?.limit || '30', 10) || 30))
     const chapterTitles = new Map(b.chapters().map((c) => [c.id, c.title]))
 
-    const workflows = scheduler.listGraphs(b, chapterFilter, limit).map((g) => ({
+    const workflows = scheduler.listGraphs(b, chapterFilter, limit, true).map((g) => ({
       ...g,
       chapterTitle: g.chapter ? (chapterTitles.get(g.chapter) ?? '') : '',
     }))
@@ -1146,9 +1214,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         cleanup()
         return
       }
-      const graph = scheduler.getGraph(b, graphId)
-      p.raw.write('data: ' + JSON.stringify(graph) + '\n\n')
-      if (!['queued', 'running'].includes(graph.status)) {
+      const compactGraph = scheduler.getGraph(b, graphId, true)
+      const isTerminal = !['queued', 'running'].includes(compactGraph.status)
+      const payloadGraph = isTerminal ? scheduler.getGraph(b, graphId, false) : compactGraph
+      p.raw.write('data: ' + JSON.stringify(payloadGraph) + '\n\n')
+      if (isTerminal) {
         cleanup()
         p.raw.end()
       }
@@ -1166,13 +1236,34 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
 
   if (existsSync(join(web, 'index.html'))) {
+    const compressibleMime = (mime: string) =>
+      mime.startsWith('text/') || mime === 'application/manifest+json' || mime === 'image/svg+xml'
+    const makeStaticHandler = (filePath: string, mime: string, cacheControl: string) => {
+      const raw = readFileSync(filePath)
+      const etag = '"' + hash(raw.toString('latin1')).slice(0, 16) + '"'
+      const canCompress = compressibleMime(mime) && raw.byteLength >= 512
+      const br = canCompress
+        ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 } })
+        : null
+      const gz = canCompress ? gzipSync(raw, { level: 9 }) : null
+      return async (r: FastifyRequest, p: any) => {
+        p.header('Cache-Control', cacheControl).header('ETag', etag)
+        if (r.headers['if-none-match'] === etag) {
+          return p.code(304).send()
+        }
+        if (canCompress) {
+          p.header('Vary', 'Accept-Encoding')
+          const ae = String(r.headers['accept-encoding'] ?? '')
+          if (br && ae.includes('br')) return p.header('Content-Encoding', 'br').type(mime).send(br)
+          if (gz && ae.includes('gzip')) return p.header('Content-Encoding', 'gzip').type(mime).send(gz)
+        }
+        return p.type(mime).send(raw)
+      }
+    }
+
+    const indexHandler = makeStaticHandler(join(web, 'index.html'), 'text/html; charset=utf-8', 'no-cache')
     for (const path of ['/', '/settings']) {
-      app.get(path, async (_r, p) =>
-        p
-          .header('Cache-Control', 'no-cache')
-          .type('text/html; charset=utf-8')
-          .send(createReadStream(join(web, 'index.html'))),
-      )
+      app.get(path, indexHandler)
     }
     for (const [name, mime] of Object.entries({
       'manifest.webmanifest': 'application/manifest+json',
@@ -1181,20 +1272,30 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       'xuande-192.png': 'image/png',
       'xuande-512.png': 'image/png',
     })) {
-      app.get('/' + name, async (_r, p) =>
-        p.header('Cache-Control', 'no-cache').type(mime).send(createReadStream(join(web, name))),
-      )
+      const fullPath = join(web, name)
+      if (existsSync(fullPath)) {
+        app.get('/' + name, makeStaticHandler(fullPath, mime, 'no-cache'))
+      }
     }
-    const assetTypes: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.jpg': 'image/jpeg' }
-    for (const asset of readdirSync(join(web, 'assets'))) {
-      const type = assetTypes[extname(asset)]
-      if (type)
-        app.get('/assets/' + asset, async (_r, p) =>
-          p
-            .header('Cache-Control', 'public, max-age=31536000, immutable')
-            .type(type)
-            .send(createReadStream(join(web, 'assets', asset))),
-        )
+    const assetTypes: Record<string, string> = {
+      '.js': 'text/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.jpg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.png': 'image/png',
+      '.svg': 'image/svg+xml',
+    }
+    const assetsDir = join(web, 'assets')
+    if (existsSync(assetsDir)) {
+      for (const asset of readdirSync(assetsDir)) {
+        const type = assetTypes[extname(asset)]
+        if (type) {
+          app.get(
+            '/assets/' + asset,
+            makeStaticHandler(join(assetsDir, asset), type, 'public, max-age=31536000, immutable'),
+          )
+        }
+      }
     }
   }
   app.addHook('onClose', async () => {

@@ -196,6 +196,7 @@ export class Orchestrator {
       maxTokens?: number
       maxThinkingLevel?: ThinkingLevel
       allowEmptyWithTools?: boolean
+      alreadySanitized?: boolean
       delta?: (chunk: string) => void
       onToolDesc?: (desc: string) => void
     } = {},
@@ -215,7 +216,7 @@ export class Orchestrator {
 
     // Hard-isolation sanitizer firewall on EVERY writer invocation
     const effectivePayload =
-      isEphemeralWriter && payload && typeof payload === 'object'
+      isEphemeralWriter && !opts.alreadySanitized && payload && typeof payload === 'object'
         ? sanitizeWriterPayload(
             payload as Record<string, unknown>,
             collectBookSecrets(book, cid),
@@ -434,32 +435,34 @@ export class Orchestrator {
     const notes = book.notes()
 
     const runChunk = async (chunk: (typeof chunks)[number]) => {
+      // Static chapter-level fields come FIRST to maximize LLM prompt-prefix cache hit rate across chunks;
+      // volatile per-chunk text and task instructions come LAST.
       const payload: Record<string, unknown> = {
         reviewRole: role,
-        task: isChunked
-          ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 输出 JSON 数组，每项含 quote、severity(critical|major|minor)、type、issue、evidence、suggestion、edit(allowedEdits)。没有问题输出 []。`
-          : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type、issue、evidence、suggestion、edit（allowedEdits 中的一项）。聚焦真正影响逻辑成立或阅读体验的明确问题，没有问题输出 []。',
         allowedEdits: editActions,
-        text: chunk.text,
+        ...(role === 'continuity' && notes.world.trim() ? { world: notes.world.slice(0, 6000) } : {}),
         scenes,
         facts: role === 'continuity' ? continuityFacts : editorFacts,
         priorDependencies,
         ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
       }
-      if (isChunked) {
-        payload.chunk = { index: chunk.index + 1, total: chunk.total }
-        if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
+      if (role === 'continuity') {
+        const { characterCards, lore } = buildContinuityAssets(book, cid, chunk.text, scenes)
+        payload.characterCards = characterCards
+        if (lore.length) payload.lore = lore
       }
       if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
         payload.chapterWordBudget = chapterWordBudget
         payload.actualWords = actualWords
       }
-      if (role === 'continuity') {
-        const { characterCards, lore } = buildContinuityAssets(book, cid, chunk.text, scenes)
-        payload.characterCards = characterCards
-        if (lore.length) payload.lore = lore
-        if (notes.world.trim()) payload.world = notes.world.slice(0, 6000)
+      if (isChunked) {
+        payload.chunk = { index: chunk.index + 1, total: chunk.total }
+        if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
       }
+      payload.text = chunk.text
+      payload.task = isChunked
+        ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 输出 JSON 数组，每项含 quote、severity(critical|major|minor)、type、issue、evidence、suggestion、edit(allowedEdits)。没有问题输出 []。`
+        : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type、issue、evidence、suggestion、edit（allowedEdits 中的一项）。聚焦真正影响逻辑成立或阅读体验的明确问题，没有问题输出 []。'
       const { data } = await this.invokeRole(book, cid, role, payload, signal, {
         ctx,
         tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
@@ -770,6 +773,7 @@ export class Orchestrator {
                   const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
                     ctx,
                     maxTokens: roleMaxTokens.writer,
+                    alreadySanitized: true,
                   })
                   outputs[idx] = text
                   for (const f of pack.facts) {
@@ -783,30 +787,33 @@ export class Orchestrator {
                 completed.add(compiledScenes[idx].id)
               }
 
-              // Extract lightweight inter-scene temp state if more waves remain
+              // Extract lightweight inter-scene temp state concurrently if more waves remain
               if (pendingIndices.size > 0) {
-                for (const idx of ready) {
-                  const part = { scene: compiledScenes[idx].id, day: days[idx], text: outputs[idx] }
-                  try {
-                    const { data: proposed } = await this.invokeRole(
-                      book,
-                      cid,
-                      'archivist',
-                      { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
-                      ctx.signal,
-                      {
-                        ctx,
-                        maxThinkingLevel: 'low',
-                        maxTokens: 4096,
-                        validate: (t) =>
-                          verifyFacts(factListSchema.parse(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
-                      },
-                    )
-                    tempFacts.push(...proposed)
-                  } catch {
-                    // Inter-scene temp extraction is best-effort
-                  }
-                }
+                const waveExtracted = await Promise.all(
+                  ready.map(async (idx) => {
+                    const part = { scene: compiledScenes[idx].id, day: days[idx], text: outputs[idx] }
+                    try {
+                      const { data: proposed } = await this.invokeRole(
+                        book,
+                        cid,
+                        'archivist',
+                        { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
+                        ctx.signal,
+                        {
+                          ctx,
+                          maxThinkingLevel: 'low',
+                          maxTokens: 4096,
+                          validate: (t) =>
+                            verifyFacts(factListSchema.parse(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                        },
+                      )
+                      return proposed
+                    } catch {
+                      return [] as RecordFact[]
+                    }
+                  }),
+                )
+                for (const list of waveExtracted) tempFacts.push(...list)
               }
             }
           } else {
@@ -825,6 +832,7 @@ export class Orchestrator {
               const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
                 ctx,
                 maxTokens: roleMaxTokens.writer,
+                alreadySanitized: true,
               })
               outputs[i] = text
               for (const f of pack.facts) {
@@ -1253,7 +1261,7 @@ export class Orchestrator {
    * Refreshes AI annotations anchored on the latest working draft.
    */
   startReviewAnnotations(book: Book, cid: string): { graphId: string; done: Promise<void> } {
-    book.sync()
+    book.sync(cid)
     const ch = book.chapter(cid)
     const text = book.draft(ch).text
     if (!text.trim()) fail(400, '本章正文为空，无法执行 AI 复审')
@@ -1435,7 +1443,7 @@ export class Orchestrator {
       instruction?: string
     },
   ): { graphId: string; done: Promise<void> } {
-    book.sync()
+    book.sync(cid)
     const ch = book.chapter(cid)
     const baseText = book.draft(ch).text
     if (!baseText.trim()) fail(400, '本章正文为空，无法执行修订')

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { defineAsyncComponent, onBeforeUnmount, ref } from 'vue'
 import ChiefChat from './ChiefChat.vue'
-import ChiefDebugDrawer from './ChiefDebugDrawer.vue'
 import UiIcon from './UiIcon.vue'
 import type { Detail, WorkflowGraph } from './client'
+
+const ChiefDebugDrawer = defineAsyncComponent(() => import('./ChiefDebugDrawer.vue'))
 
 const props = withDefaults(
   defineProps<{

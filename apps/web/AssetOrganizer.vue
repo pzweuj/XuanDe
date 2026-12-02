@@ -138,7 +138,15 @@ const noteLabels: Record<'world' | 'outline' | 'style' | 'notes', string> = {
 }
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined
-onBeforeUnmount(() => clearTimeout(pollTimer))
+let orgStream: EventSource | null = null
+function closeOrgStream() {
+  if (orgStream) {
+    orgStream.close()
+    orgStream = null
+  }
+  clearTimeout(pollTimer)
+}
+onBeforeUnmount(closeOrgStream)
 
 const totalWords = computed(() => docs.value.reduce((s, d) => s + countWords(d.content), 0))
 const docMap = computed(() => new Map(docs.value.map((d) => [d.name, d.content])))
@@ -378,11 +386,61 @@ async function startAnalyze() {
     )
     stage.value = started.stage
     if (started.activity) jobActivity.value = started.activity
-    await pollJob(started.id)
+    watchJobStream(started.id)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
     jobStatus.value = 'failed'
     analyzing.value = false
+  }
+}
+
+function handleJobPayload(res: {
+  status: 'running' | 'done' | 'failed'
+  stage: string
+  error: string
+  plan?: OrganizePlan
+  activity?: PiActivityState
+  usage?: { input: number; output: number; cacheRead: number }
+}): boolean {
+  stage.value = res.stage
+  jobStatus.value = res.status
+  if (res.activity) jobActivity.value = res.activity
+  if (res.status === 'running') return false
+  closeOrgStream()
+  analyzing.value = false
+  if (res.status === 'failed' || !res.plan) {
+    error.value = res.error || '整理任务失败'
+    return true
+  }
+  plan.value = res.plan
+  initSelections(res.plan)
+  if (res.usage && (res.usage.input || res.usage.output)) {
+    const totalIn = (res.usage.input || 0) + (res.usage.cacheRead || 0)
+    usageText.value = `Token：输入 ${totalIn.toLocaleString()} · 输出 ${(res.usage.output || 0).toLocaleString()}`
+  }
+  emit('notice', '收件箱整理已完成归类，请核对后点击确认入库')
+  return true
+}
+
+function watchJobStream(oid: string) {
+  closeOrgStream()
+  if (typeof EventSource === 'undefined') {
+    void pollJob(oid)
+    return
+  }
+  const es = new EventSource(`/api/books/${props.bookId}/organize-assets/${oid}/stream`)
+  orgStream = es
+  es.onmessage = (evt) => {
+    try {
+      const res = JSON.parse(evt.data)
+      handleJobPayload(res)
+    } catch {
+      // ignore keepalive
+    }
+  }
+  es.onerror = () => {
+    closeOrgStream()
+    if (analyzing.value) void pollJob(oid)
   }
 }
 
@@ -396,25 +454,9 @@ async function pollJob(oid: string) {
       activity?: PiActivityState
       usage?: { input: number; output: number; cacheRead: number }
     }>(`/books/${props.bookId}/organize-assets/${oid}`)
-    stage.value = res.stage
-    jobStatus.value = res.status
-    if (res.activity) jobActivity.value = res.activity
-    if (res.status === 'running') {
+    if (!handleJobPayload(res)) {
       pollTimer = setTimeout(() => void pollJob(oid), 1000)
-      return
     }
-    analyzing.value = false
-    if (res.status === 'failed' || !res.plan) {
-      error.value = res.error || '整理任务失败'
-      return
-    }
-    plan.value = res.plan
-    initSelections(res.plan)
-    if (res.usage && (res.usage.input || res.usage.output)) {
-      const totalIn = (res.usage.input || 0) + (res.usage.cacheRead || 0)
-      usageText.value = `Token：输入 ${totalIn.toLocaleString()} · 输出 ${(res.usage.output || 0).toLocaleString()}`
-    }
-    emit('notice', '收件箱整理已完成归类，请核对后点击确认入库')
   } catch (e) {
     analyzing.value = false
     jobStatus.value = 'failed'

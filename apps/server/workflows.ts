@@ -1233,13 +1233,32 @@ export class Jobs {
           ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 中真正影响故事成立或阅读体验的明确问题，按影响从重到轻输出 JSON 数组（本段聚焦最关键问题，严禁在思考中逐段复述原文或凑条数），每项含 quote（本段 text 中的逐字原句）、severity（critical、major 或 minor）、type（类别）、issue（问题）、evidence（依据及可用来源）、suggestion（最小修改建议）、edit（allowedEdits 中的一项）。没有问题输出 []。`
           : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type（类别）、issue（问题）、evidence（依据及可用来源）、suggestion（最小修改建议）、edit（allowedEdits 中的一项）。请聚焦真正影响逻辑成立或阅读体验的明确问题，快速定位后直接输出紧凑 JSON，无需在内部思考中逐段复述原文。没有问题输出 []。'
 
+        // Static chapter-level fields come FIRST for LLM prompt-prefix cache hit rate across chunks;
+        // per-chunk volatile fields come LAST.
         const payload: Record<string, unknown> = {
-          task: taskInstruction,
           allowedEdits: editActions,
-          text: chunk.text,
           scenes,
           facts: role === 'continuity' ? continuityFacts : editorFacts,
           priorDependencies,
+        }
+        if (role === 'continuity') {
+          const worldNote = getNotes().world
+          if (worldNote.trim()) payload.world = worldNote.slice(0, 6000)
+          const { characterCards: cards, lore: loreEntries, compacted } = buildContinuityAssets(
+            book,
+            cid,
+            chunk.text,
+            scenes,
+          )
+          if (cards.length) payload.characterCards = cards
+          if (loreEntries.length) payload.lore = loreEntries
+          if (compacted)
+            payload.assetHint =
+              '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
+        }
+        if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
+          payload.chapterWordBudget = chapterWordBudget
+          payload.actualWords = actualWords
         }
         if (isChunked) {
           payload.chunk = {
@@ -1249,25 +1268,8 @@ export class Jobs {
           }
           if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
         }
-        if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
-          payload.chapterWordBudget = chapterWordBudget
-          payload.actualWords = actualWords
-        }
-        if (role === 'continuity') {
-          const { characterCards: cards, lore: loreEntries, compacted } = buildContinuityAssets(
-            book,
-            cid,
-            chunk.text,
-            scenes,
-          )
-          if (cards.length) payload.characterCards = cards
-          if (loreEntries.length) payload.lore = loreEntries
-          const worldNote = getNotes().world
-          if (worldNote.trim()) payload.world = worldNote.slice(0, 6000)
-          if (compacted)
-            payload.assetHint =
-              '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
-        }
+        payload.text = chunk.text
+        payload.task = taskInstruction
         const { data: result } = await call(role, payload, {
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
           maxTokens: isChunked ? 16384 : undefined,

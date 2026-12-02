@@ -2,11 +2,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import { Library, wordCount } from '../apps/server/storage.js'
+import { diffText } from '../apps/web/diff.js'
 import {
   buildArchiveExtractionUnits,
   buildArchiveSources,
@@ -1623,4 +1625,321 @@ test('归档提速：中短章单轮合并分场与抽取（1次LLM调用）+ st
   assert.equal(combinedCalls, beforeCombined, 'stale重建且revision未变时应复用scene_spans跳过第1步分场')
   assert.equal(step2Calls, 1, '复用scene_spans后直接执行第2步抽取')
   assert.equal(book.chapter(ch2.id).archive, 'ready')
+})
+
+test('FTS5 trigram 全文检索、批量正史更新、V2 工作流裁剪与级联清理', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-storage-opt-'))
+  const lib = new Library(dir, 4)
+  t.after(() => {
+    lib.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // Book title with YAML special chars tests inline stringifyBookManifest
+  const created = lib.create('风起：黑水渡 "外传"')
+  const book = lib.get(created.id)
+  const manifest = readFileSync(join(book.root, 'book.yaml'), 'utf8')
+  assert.match(manifest, /title: "风起：黑水渡 \\"外传\\""/)
+
+  const c1 = book.add('第一章：雨夜渡口', '第一卷')
+  const c2 = book.add('第二章：旧账房', '第一卷')
+  book.saveDraft(c1.id, '林远在黑水渡口拾起半枚青铜印，又翻开“旧账册”核对。', '', '')
+  book.saveDraft(c2.id, '苏晴提着灯笼走进旧账房，听见屋檐滴雨。', '', '')
+
+  // >= 3 chars hits FTS5 trigram index
+  const hitLong = book.search('青铜印')
+  assert.equal(hitLong.length, 1)
+  assert.equal(hitLong[0].id, c1.id)
+  // Quoted/punctuation query works cleanly with FTS5 escaping
+  const hitQuoted = book.search('“旧账册”')
+  assert.equal(hitQuoted.length, 1)
+  assert.equal(hitQuoted[0].id, c1.id)
+  // < 3 chars falls back to instr
+  const hitShort = book.search('灯笼')
+  assert.equal(hitShort.length, 1)
+  assert.equal(hitShort[0].id, c2.id)
+
+  // Incremental update refreshes search_fts
+  const d1 = book.draft(book.chapter(c1.id))
+  book.saveDraft(c1.id, '林远在渡口换成了铁钥匙。', '', d1.version)
+  assert.equal(book.search('青铜印').length, 0)
+  assert.equal(book.search('铁钥匙').length, 1)
+
+  // Batch fact status update + single-row updateFact + SQL aggregated summaries/stats
+  const f1 = book.addManualFact({
+    chapter: c1.id,
+    kind: 'item',
+    subject: '林远',
+    key: '铁钥匙',
+    value: '带在身上',
+    evidence: '换成了铁钥匙',
+    topics: [],
+    certainty: 'explicit',
+    audience: 'visible',
+    action: 'set',
+    windowDays: null,
+  })
+  const f2 = book.addManualFact({
+    chapter: c1.id,
+    kind: 'event',
+    subject: '林远',
+    key: '夜行',
+    value: '冒雨赴约',
+    evidence: '渡口',
+    topics: [],
+    certainty: 'explicit',
+    audience: 'visible',
+    action: 'set',
+    windowDays: null,
+  })
+  assert.equal(book.chapterSummaries()[0].factCount, 2)
+  assert.equal(book.stats().acceptedFacts, 2)
+  assert.equal(book.batchUpdateFactsStatus([f1.id, f2.id], 'rejected'), 2)
+  assert.equal(book.stats().acceptedFacts, 0)
+  const updated = book.updateFact(f1.id, { status: 'accepted', value: '贴身藏好' })
+  assert.equal(updated.value, '贴身藏好')
+  assert.equal(book.stats().acceptedFacts, 1)
+
+  // V2 workflow pruning: keep active + unresolved revision candidate, compact older graphs, prune excess
+  const now = Date.now()
+  const insertGraph = (id: string, chapter: string, status: string, kind: string, updated: number, summary: any, nodeRes: any) => {
+    book.db
+      .prepare(
+        'INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
+      )
+      .run(id, created.id, chapter, kind, status, '{}', JSON.stringify(summary), updated - 10, updated)
+    const nid = randomUUID()
+    book.db
+      .prepare(
+        'INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(nid, id, 'draft_scenes', 'writer', '执笔', '[]', status, '', JSON.stringify(nodeRes), '', '[]', updated - 10, updated)
+    book.db
+      .prepare("INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,'writer','{}','sys','huge-mat','[]')")
+      .run(id)
+    return nid
+  }
+
+  const gVeryOldResolved = randomUUID()
+  insertGraph(
+    gVeryOldResolved,
+    c1.id,
+    'done',
+    'draft_generate',
+    now - 60000,
+    { text: '很早的旧正文', resolution: 'applied', appliedToDraft: true },
+    { text: '很早节点正文', writerMaterials: [{ huge: 'z'.repeat(5000) }] },
+  )
+  const gPending = randomUUID()
+  insertGraph(
+    gPending,
+    c1.id,
+    'done',
+    'revise_local',
+    now - 50000,
+    { text: '待确认修订稿正文' },
+    { text: '节点正文', writerMaterials: [{ huge: 'x'.repeat(5000) }] },
+  )
+  const gOldResolved = randomUUID()
+  insertGraph(
+    gOldResolved,
+    c1.id,
+    'done',
+    'draft_generate',
+    now - 40000,
+    { text: '已采纳旧正文', resolution: 'applied', appliedToDraft: true },
+    { text: '旧节点正文', writerMaterials: [{ huge: 'y'.repeat(5000) }], candidate: '旧候选' },
+  )
+  const gRecent = randomUUID()
+  insertGraph(
+    gRecent,
+    c1.id,
+    'done',
+    'draft_generate',
+    now - 1000,
+    { text: '最新正文', resolution: 'applied', appliedToDraft: true },
+    { text: '最新节点正文', writerMaterials: [{ kept: true }] },
+  )
+  const gOtherCh = randomUUID()
+  insertGraph(gOtherCh, c2.id, 'done', 'draft_generate', now - 2000, { text: '第二章正文', appliedToDraft: true }, { text: 'c2' })
+
+  // keepGraphs = 2, keepFullDetails = 1 ->
+  // index 0 (gRecent): kept in full; index 1 (gOldResolved): compacted;
+  // index 2 (gPending): protected unresolved candidate; index 3 (gVeryOldResolved): deleted with calls.
+  book.pruneWorkflows(c1.id, 2, 1)
+  const remaining = book.db.prepare('SELECT id, summary_json FROM workflow_graphs WHERE chapter=?').all(c1.id) as any[]
+  const ids = remaining.map((r) => r.id)
+  assert.ok(ids.includes(gRecent), 'recent graph must stay')
+  assert.ok(ids.includes(gOldResolved), 'mid-age graph stays compacted')
+  assert.ok(ids.includes(gPending), 'unresolved revision candidate must be protected from pruning')
+  assert.ok(!ids.includes(gVeryOldResolved), 'excess old resolved graph should be pruned')
+  assert.equal(JSON.parse(remaining.find((r) => r.id === gPending).summary_json).text, '待确认修订稿正文')
+  const compactedNode = book.db.prepare('SELECT result_json FROM workflow_nodes WHERE graph_id=?').get(gOldResolved) as any
+  assert.equal(JSON.parse(compactedNode.result_json).writerMaterials, undefined, 'mid-age graph heavy payloads should be compacted')
+  const gOldCalls = book.db.prepare('SELECT COUNT(*) AS n FROM calls WHERE run=?').get(gVeryOldResolved) as any
+  assert.equal(Number(gOldCalls.n), 0, 'pruned graph calls must be deleted')
+
+  // deleteChapter cascades workflow_graphs, workflow_nodes, calls and search_fts
+  book.deleteChapter(c2.id)
+  const c2Graphs = book.db.prepare('SELECT COUNT(*) AS n FROM workflow_graphs WHERE chapter=?').get(c2.id) as any
+  assert.equal(Number(c2Graphs.n), 0)
+  assert.equal(book.search('灯笼').length, 0)
+})
+
+test('HTTP 响应压缩、静态资源 ETag 缓存、compact 工作流查询与 Myers Diff', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'xuande-http-opt-'))
+  const webDir = join(tmp, 'web')
+  mkdirSync(join(webDir, 'assets'), { recursive: true })
+  const bigHtml = '<!doctype html><html><body>' + '玄德静态资源测试'.repeat(300) + '</body></html>'
+  writeFileSync(join(webDir, 'index.html'), bigHtml, 'utf8')
+  const service = await buildApp(join(tmp, 'data'), 'opt-password', webDir)
+  t.after(async () => {
+    await service.app.close()
+    rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const { app, library } = service
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/login',
+    payload: { password: 'opt-password' },
+  })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+
+  // 1. Static asset pre-compressed brotli + ETag + 304 Not Modified
+  const rStatic = await app.inject({
+    method: 'GET',
+    url: '/',
+    headers: { 'accept-encoding': 'br, gzip' },
+  })
+  assert.equal(rStatic.statusCode, 200)
+  assert.equal(rStatic.headers['content-encoding'], 'br')
+  assert.ok(rStatic.headers.etag)
+  assert.equal(brotliDecompressSync(rStatic.rawPayload).toString('utf8'), bigHtml)
+
+  const r304 = await app.inject({
+    method: 'GET',
+    url: '/',
+    headers: { 'if-none-match': String(rStatic.headers.etag) },
+  })
+  assert.equal(r304.statusCode, 304)
+
+  // 2. Dynamic /api/ JSON response >= 2048 bytes compressed with br / gzip
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/books',
+    headers: { cookie },
+    payload: { title: '压缩测试书' },
+  })
+  const bid = created.json().id
+  const book = library.get(bid)
+  const ch = book.add('第一章', '第一卷')
+  book.saveDraft(ch.id, '江面雾气很重，渡船靠岸时木桩发出沉闷的撞击声。'.repeat(120), '', '')
+
+  const rBr = await app.inject({
+    method: 'GET',
+    url: `/api/books/${bid}/chapters/${ch.id}`,
+    headers: { cookie, 'accept-encoding': 'br' },
+  })
+  assert.equal(rBr.statusCode, 200)
+  assert.equal(rBr.headers['content-encoding'], 'br')
+  const parsedBr = JSON.parse(brotliDecompressSync(rBr.rawPayload).toString('utf8'))
+  assert.match(parsedBr.draft.text, /江面雾气很重/)
+
+  const rGz = await app.inject({
+    method: 'GET',
+    url: `/api/books/${bid}/chapters/${ch.id}`,
+    headers: { cookie, 'accept-encoding': 'gzip' },
+  })
+  assert.equal(rGz.statusCode, 200)
+  assert.equal(rGz.headers['content-encoding'], 'gzip')
+  const parsedGz = JSON.parse(gunzipSync(rGz.rawPayload).toString('utf8'))
+  assert.equal(parsedGz.draft.text, parsedBr.draft.text)
+
+  // 3. compact=1 on /workflows strips heavy writerMaterials while keeping unresolved revision candidate
+  const gResolved = randomUUID()
+  const gPending = randomUUID()
+  const now = Date.now()
+  book.db
+    .prepare(
+      'INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
+    )
+    .run(gResolved, bid, ch.id, 'draft_generate', 'done', '{}', JSON.stringify({ text: '已采纳全文', resolution: 'applied', appliedToDraft: true }), now - 20, now - 10)
+  book.db
+    .prepare(
+      'INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    )
+    .run(randomUUID(), gResolved, 'draft_scenes', 'writer', '执笔', '[]', 'done', '', JSON.stringify({ text: '大正文', writerMaterials: [{ a: 1 }] }), '', '[]', now - 20, now - 10)
+  book.db
+    .prepare(
+      'INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
+    )
+    .run(gPending, bid, ch.id, 'revise_local', 'done', '{}', JSON.stringify({ text: '未决修订正文' }), now - 5, now)
+  book.db
+    .prepare(
+      'INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    )
+    .run(randomUUID(), gPending, 'revise_apply', 'writer', '改写', '[]', 'done', '', JSON.stringify({ candidate: '大候选', baseText: '原稿' }), '', '[]', now - 5, now)
+
+  const compactList = (
+    await app.inject({
+      method: 'GET',
+      url: `/api/books/${bid}/workflows?chapter=${ch.id}&compact=1`,
+      headers: { cookie },
+    })
+  ).json()
+  const resItem = compactList.find((g: any) => g.id === gResolved)
+  const penItem = compactList.find((g: any) => g.id === gPending)
+  assert.equal(resItem.summary.text, undefined, 'resolved graph summary.text should be omitted in compact mode')
+  assert.equal(resItem.nodes[0].result.writerMaterials, undefined)
+  assert.equal(resItem.nodes[0].result.text, undefined)
+  // Full uncompacted endpoint still returns full writerMaterials
+  const fullGraph = (
+    await app.inject({
+      method: 'GET',
+      url: `/api/books/${bid}/workflows/${gResolved}`,
+      headers: { cookie },
+    })
+  ).json()
+  assert.equal(fullGraph.nodes[0].result.writerMaterials.length, 1)
+  assert.equal(penItem.summary.text, '未决修订正文', 'pending revision candidate summary.text must be kept in compact mode')
+  assert.equal(penItem.nodes[0].result.candidate, undefined)
+
+  // 4. Myers diffText exactness on Chinese prose (small + large multi-paragraph)
+  const before = '林远推开木门。\n雨下得很大，街上无人。\n他摸出铜钥匙。'
+  const after = '林远轻轻推开木门。\n雨下得很大，街上无人。\n他摸出旧铁钥匙，转身关灯。'
+  const diff = diffText(before, after)
+  assert.equal(
+    diff.segments
+      .filter((p) => p.type !== 'add')
+      .map((p) => p.text)
+      .join(''),
+    before,
+  )
+  assert.equal(
+    diff.segments
+      .filter((p) => p.type !== 'del')
+      .map((p) => p.text)
+      .join(''),
+    after,
+  )
+  assert.ok(diff.added > 0 && diff.removed > 0)
+
+  const bigA = Array.from({ length: 120 }, (_, i) => `第${i + 1}段：林远沿着黑水渡口缓步前行，听着雨声。`).join('\n')
+  const bigB = bigA.replace('第60段：林远沿着黑水渡口缓步前行，听着雨声。', '第60段：苏晴提灯迎面走来，神色凝重。')
+  const bigDiff = diffText(bigA, bigB)
+  assert.equal(
+    bigDiff.segments
+      .filter((p) => p.type !== 'add')
+      .map((p) => p.text)
+      .join(''),
+    bigA,
+  )
+  assert.equal(
+    bigDiff.segments
+      .filter((p) => p.type !== 'del')
+      .map((p) => p.text)
+      .join(''),
+    bigB,
+  )
 })

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   roleNames,
+  subscribeWorkflowGraph,
   thinkingLevelNames,
   workflowKindNames,
   type ThinkingLevel,
@@ -14,6 +15,7 @@ import UiIcon from './UiIcon.vue'
 const props = defineProps<{
   bookId: string
   graphId: string
+  initialGraph?: WorkflowGraph | null
   compact?: boolean
   refreshTick?: number
 }>()
@@ -34,7 +36,7 @@ const cancelling = ref(false)
 const retrying = ref(false)
 const retryErr = ref('')
 const now = ref(Date.now())
-let es: EventSource | null = null
+let unsubscribeStream: (() => void) | null = null
 let ticker: ReturnType<typeof setInterval> | undefined
 let notifiedTerminal = false
 
@@ -75,9 +77,9 @@ function syncTicker() {
 watch(isRunning, syncTicker, { immediate: true })
 
 function closeStream() {
-  if (es) {
-    es.close()
-    es = null
+  if (unsubscribeStream) {
+    unsubscribeStream()
+    unsubscribeStream = null
   }
 }
 
@@ -85,45 +87,41 @@ function connect(gid: string) {
   closeStream()
   notifiedTerminal = false
   if (!gid || !props.bookId) return
-  es = new EventSource(`/api/books/${props.bookId}/workflows/${gid}/stream`)
-  es.onmessage = (evt) => {
-    try {
-      const data = JSON.parse(evt.data) as WorkflowGraph
-      graph.value = data
-      emit('updated', data)
-      if (!['queued', 'running'].includes(data.status)) {
-        closeStream()
-        if (!notifiedTerminal) {
-          notifiedTerminal = true
-          if (data.status === 'done') emit('done', data)
-          else emit('failed', data)
-        }
-      }
-    } catch {
-      // ignore malformed keepalive
+  if (props.initialGraph && props.initialGraph.id === gid) {
+    graph.value = props.initialGraph
+    // Already finished: render immediately without opening an unnecessary EventSource SSE connection.
+    if (!['queued', 'running'].includes(props.initialGraph.status)) {
+      notifiedTerminal = true
+      return
     }
   }
-  es.onerror = () => {
-    // Fallback to one-shot poll if SSE closes prematurely
-    closeStream()
-    void api<WorkflowGraph>(`/books/${props.bookId}/workflows/${gid}`)
-      .then((data) => {
-        graph.value = data
-        emit('updated', data)
-        if (!notifiedTerminal && !['queued', 'running'].includes(data.status)) {
-          notifiedTerminal = true
-          if (data.status === 'done') emit('done', data)
-          else emit('failed', data)
-        }
-      })
-      .catch(() => {})
-  }
+  unsubscribeStream = subscribeWorkflowGraph(props.bookId, gid, (data) => {
+    graph.value = data
+    emit('updated', data)
+    if (!['queued', 'running'].includes(data.status)) {
+      closeStream()
+      if (!notifiedTerminal) {
+        notifiedTerminal = true
+        if (data.status === 'done') emit('done', data)
+        else emit('failed', data)
+      }
+    }
+  })
 }
 
 watch(
   () => [props.bookId, props.graphId],
   ([, gid]) => connect(gid),
   { immediate: true },
+)
+
+watch(
+  () => props.initialGraph,
+  (g) => {
+    if (g && g.id === props.graphId && !isRunning.value) {
+      graph.value = g
+    }
+  },
 )
 
 watch(
@@ -272,8 +270,23 @@ function thinkingLabel(level?: string) {
   return thinkingLevelNames[level as ThinkingLevel] ?? level
 }
 
-function toggleInspect(key: string) {
-  inspectNodeKey.value = inspectNodeKey.value === key ? '' : key
+async function toggleInspect(key: string) {
+  if (inspectNodeKey.value === key) {
+    inspectNodeKey.value = ''
+    return
+  }
+  inspectNodeKey.value = key
+  // Lazy-fetch full uncompacted graph details (e.g. writerMaterials) if the card was hydrated from a compact list.
+  if (graph.value && !isRunning.value && props.bookId && props.graphId) {
+    const node = graph.value.nodes.find((n) => n.nodeKey === key)
+    if (node && node.nodeKey === 'draft_scenes' && !node.result?.writerMaterials) {
+      try {
+        graph.value = await api<WorkflowGraph>(`/books/${props.bookId}/workflows/${props.graphId}`)
+      } catch {
+        // keep current snapshot
+      }
+    }
+  }
 }
 
 async function cancel() {

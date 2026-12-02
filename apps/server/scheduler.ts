@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { DEFAULT_GATEWAY_CONCURRENCY } from './settings.js'
 import type { Book } from './storage.js'
-import { fail, id, uid } from './util.js'
+import { fail, id, transaction, uid } from './util.js'
 
 export type WorkflowNodeStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 export type WorkflowGraphStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
@@ -282,6 +282,7 @@ interface ActiveGraphHandle {
   promise: Promise<void>
   liveActivities: Map<string, string>
   liveStates: Map<string, WorkflowNodeLiveState>
+  snapshot?: WorkflowGraphRecord
 }
 
 export class WorkflowScheduler {
@@ -403,12 +404,16 @@ export class WorkflowScheduler {
     this.validateDag(spec.nodes)
     const graphId = id()
     const now = Date.now()
-    book.db
-      .prepare(
-        `INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated)
-         VALUES(?,?,?,?,?,?,?,?,?)`,
-      )
-      .run(
+    const insGraph = book.db.prepare(
+      `INSERT INTO workflow_graphs(id,book_id,chapter,kind,status,input_json,summary_json,created,updated)
+       VALUES(?,?,?,?,?,?,?,?,?)`,
+    )
+    const insNode = book.db.prepare(
+      `INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json)
+       VALUES(?,?,?,?,?,?,'pending',?,'{}','','[]')`,
+    )
+    transaction(book.db, () => {
+      insGraph.run(
         graphId,
         book.bookId,
         spec.chapter ?? '',
@@ -419,13 +424,8 @@ export class WorkflowScheduler {
         now,
         now,
       )
-    for (const node of spec.nodes) {
-      book.db
-        .prepare(
-          `INSERT INTO workflow_nodes(id,graph_id,node_key,role,label,depends_on_json,status,input_summary,result_json,error,call_ids_json)
-           VALUES(?,?,?,?,?,?,'pending',?,'{}','','[]')`,
-        )
-        .run(
+      for (const node of spec.nodes) {
+        insNode.run(
           id(),
           graphId,
           node.nodeKey,
@@ -434,7 +434,8 @@ export class WorkflowScheduler {
           JSON.stringify(node.dependsOn ?? []),
           node.inputSummary ?? '',
         )
-    }
+      }
+    })
 
     const done = this.executeGraph(book, graphId, spec, new Map())
     return { graphId, done }
@@ -516,17 +517,30 @@ export class WorkflowScheduler {
       this.events.emit('graph:' + graphId, graphId)
     }
 
+    const syncSnapshotFromDb = () => {
+      handle.snapshot = this.readGraphFromDb(book, graphId, handle)
+    }
+    const patchSnapshotNode = (nodeKey: string, patch: Partial<WorkflowNodeRecord>) => {
+      const node = handle.snapshot?.nodes.find((n) => n.nodeKey === nodeKey)
+      if (node) Object.assign(node, patch)
+    }
+    const patchSnapshotGraph = (patch: Partial<WorkflowGraphRecord>) => {
+      if (handle.snapshot) Object.assign(handle.snapshot, patch)
+    }
+
     const runBody = async () => {
       const executeInner = async () => {
         controller.signal.throwIfAborted()
+        const runStartedAt = Date.now()
         book.db
           .prepare("UPDATE workflow_graphs SET status='running',updated=? WHERE id=?")
-          .run(Date.now(), graphId)
+          .run(runStartedAt, graphId)
+        patchSnapshotGraph({ status: 'running', updated: runStartedAt })
         emitUpdate()
 
         const results = new Map<string, Record<string, unknown>>(preservedResults)
         const statuses = new Map<string, WorkflowNodeStatus>()
-        const existingNodes = this.getGraph(book, graphId).nodes
+        const existingNodes = (handle.snapshot ?? this.readGraphFromDb(book, graphId, handle)).nodes
         for (const n of existingNodes) {
           statuses.set(n.nodeKey, n.status)
         }
@@ -537,11 +551,19 @@ export class WorkflowScheduler {
           if (cur === 'done' || cur === 'running' || cur === 'failed') return
           statuses.set(key, 'skipped')
           const now = Date.now()
+          const skipRes = { skipped: true, reason }
           book.db
             .prepare(
               "UPDATE workflow_nodes SET status='skipped',result_json=?,started_at=COALESCE(started_at,?),finished_at=? WHERE graph_id=? AND node_key=?",
             )
-            .run(JSON.stringify({ skipped: true, reason }), now, now, graphId, key)
+            .run(JSON.stringify(skipRes), now, now, graphId, key)
+          const existingNode = handle.snapshot?.nodes.find((n) => n.nodeKey === key)
+          patchSnapshotNode(key, {
+            status: 'skipped',
+            result: skipRes,
+            startedAt: existingNode?.startedAt ?? now,
+            finishedAt: now,
+          })
           emitUpdate()
         }
 
@@ -597,6 +619,7 @@ export class WorkflowScheduler {
                 "UPDATE workflow_nodes SET status='running',started_at=?,error='' WHERE graph_id=? AND node_key=?",
               )
               .run(startedAt, graphId, nodeSpec.nodeKey)
+            patchSnapshotNode(nodeSpec.nodeKey, { status: 'running', startedAt, error: '' })
             emitUpdate()
 
             const callIds: number[] = []
@@ -609,6 +632,7 @@ export class WorkflowScheduler {
                 book.db
                   .prepare('UPDATE workflow_nodes SET input_summary=? WHERE graph_id=? AND node_key=?')
                   .run(text, graphId, nodeSpec.nodeKey)
+                patchSnapshotNode(nodeSpec.nodeKey, { inputSummary: text })
                 emitUpdate()
               },
               setActivity: (text: string) => {
@@ -635,6 +659,7 @@ export class WorkflowScheduler {
                 book.db
                   .prepare('UPDATE workflow_nodes SET call_ids_json=? WHERE graph_id=? AND node_key=?')
                   .run(JSON.stringify(callIds), graphId, nodeSpec.nodeKey)
+                patchSnapshotNode(nodeSpec.nodeKey, { callIds: [...callIds] })
               },
               skipNode: (targetKey: string, reason?: string) => {
                 if (specByKey.has(targetKey)) markSkipped(targetKey, reason)
@@ -647,6 +672,7 @@ export class WorkflowScheduler {
               try {
                 const res = (await nodeSpec.run(ctx)) ?? {}
                 controller.signal.throwIfAborted()
+                const finishedAt = Date.now()
                 results.set(nodeSpec.nodeKey, res)
                 statuses.set(nodeSpec.nodeKey, 'done')
                 liveActivities.delete(nodeSpec.nodeKey)
@@ -656,7 +682,14 @@ export class WorkflowScheduler {
                   .prepare(
                     "UPDATE workflow_nodes SET status='done',result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
                   )
-                  .run(JSON.stringify(res), Date.now(), graphId, nodeSpec.nodeKey)
+                  .run(JSON.stringify(res), finishedAt, graphId, nodeSpec.nodeKey)
+                patchSnapshotNode(nodeSpec.nodeKey, {
+                  status: 'done',
+                  result: res,
+                  finishedAt,
+                  liveActivity: undefined,
+                  liveState: undefined,
+                })
                 emitUpdate()
               } catch (err) {
                 const errObj = err instanceof Error ? err : new Error(String(err))
@@ -668,6 +701,8 @@ export class WorkflowScheduler {
                     role: nodeSpec.role,
                   }
                 }
+                const finishedAt = Date.now()
+                const errResult = { _error: serializeErr(errObj) }
                 statuses.set(nodeSpec.nodeKey, 'failed')
                 liveActivities.delete(nodeSpec.nodeKey)
                 liveStates.delete(nodeSpec.nodeKey)
@@ -678,11 +713,19 @@ export class WorkflowScheduler {
                   )
                   .run(
                     errObj.message,
-                    JSON.stringify({ _error: serializeErr(errObj) }),
-                    Date.now(),
+                    JSON.stringify(errResult),
+                    finishedAt,
                     graphId,
                     nodeSpec.nodeKey,
                   )
+                patchSnapshotNode(nodeSpec.nodeKey, {
+                  status: 'failed',
+                  error: errObj.message,
+                  result: errResult,
+                  finishedAt,
+                  liveActivity: undefined,
+                  liveState: undefined,
+                })
                 emitUpdate()
               } finally {
                 inFlight.delete(nodeSpec.nodeKey)
@@ -707,40 +750,43 @@ export class WorkflowScheduler {
         }
 
         if (controller.signal.aborted) {
+          const now = Date.now()
           book.db
             .prepare("UPDATE workflow_graphs SET status='cancelled',updated=? WHERE id=?")
-            .run(Date.now(), graphId)
+            .run(now, graphId)
+          patchSnapshotGraph({ status: 'cancelled', updated: now })
           emitUpdate()
           return
         }
 
         if (firstError) {
           const failedInfo = firstFailedMeta as { nodeKey: string; label: string; role: string } | null
+          const failedSummary: Record<string, unknown> = {
+            error: (firstError as Error).message,
+            ...(failedInfo
+              ? {
+                  failedNodeKey: failedInfo.nodeKey,
+                  failedNodeLabel: failedInfo.label,
+                  failedRole: failedInfo.role,
+                }
+              : {}),
+          }
+          const now = Date.now()
           book.db
             .prepare("UPDATE workflow_graphs SET status='failed',summary_json=?,updated=? WHERE id=?")
-            .run(
-              JSON.stringify({
-                error: (firstError as Error).message,
-                ...(failedInfo
-                  ? {
-                      failedNodeKey: failedInfo.nodeKey,
-                      failedNodeLabel: failedInfo.label,
-                      failedRole: failedInfo.role,
-                    }
-                  : {}),
-              }),
-              Date.now(),
-              graphId,
-            )
+            .run(JSON.stringify(failedSummary), now, graphId)
+          patchSnapshotGraph({ status: 'failed', summary: failedSummary, updated: now })
           emitUpdate()
           return
         }
 
-        const finalNodes = this.getGraph(book, graphId).nodes
+        const finalNodes = (handle.snapshot ?? this.readGraphFromDb(book, graphId, handle)).nodes
         const summary = spec.onComplete?.(results, finalNodes) ?? {}
+        const doneAt = Date.now()
         book.db
           .prepare("UPDATE workflow_graphs SET status='done',summary_json=?,updated=? WHERE id=?")
-          .run(JSON.stringify(summary), Date.now(), graphId)
+          .run(JSON.stringify(summary), doneAt, graphId)
+        patchSnapshotGraph({ status: 'done', summary, updated: doneAt })
         emitUpdate()
       }
 
@@ -754,9 +800,12 @@ export class WorkflowScheduler {
       } catch (err) {
         const status: WorkflowGraphStatus = controller.signal.aborted ? 'cancelled' : 'failed'
         const msg = err instanceof Error ? err.message : String(err)
+        const errSummary = { error: msg }
+        const now = Date.now()
         book.db
           .prepare('UPDATE workflow_graphs SET status=?,summary_json=?,updated=? WHERE id=?')
-          .run(status, JSON.stringify({ error: msg }), Date.now(), graphId)
+          .run(status, JSON.stringify(errSummary), now, graphId)
+        patchSnapshotGraph({ status, summary: errSummary, updated: now })
         emitUpdate()
       } finally {
         this.activeGraphs.delete(graphId)
@@ -764,6 +813,11 @@ export class WorkflowScheduler {
         if (count <= 0) this.activeBooks.delete(book.bookId)
         else this.activeBooks.set(book.bookId, count)
         emitUpdate()
+        try {
+          book.pruneWorkflows(spec.chapter || undefined)
+        } catch {
+          // best-effort retention cleanup
+        }
       }
     }
 
@@ -774,6 +828,7 @@ export class WorkflowScheduler {
       liveActivities,
       liveStates,
     }
+    syncSnapshotFromDb()
     this.activeGraphs.set(graphId, handle)
     handle.promise = runBody()
     return handle.promise
@@ -786,53 +841,161 @@ export class WorkflowScheduler {
     return true
   }
 
-  getGraph(book: Book, graphId: string): WorkflowGraphRecord {
-    const g = book.db.prepare('SELECT * FROM workflow_graphs WHERE id=?').get(uid.parse(graphId))
+  private mapNodeRow(
+    r: Record<string, unknown>,
+    handle?: ActiveGraphHandle,
+    compact = false,
+  ): WorkflowNodeRecord {
+    const rawResult = JSON.parse(String(r.result_json || '{}')) as Record<string, unknown>
+    let result = rawResult
+    if (compact && rawResult && typeof rawResult === 'object') {
+      if ('writerMaterials' in rawResult || 'candidate' in rawResult || 'text' in rawResult || 'baseText' in rawResult) {
+        const { writerMaterials: _w, candidate: _c, text: _t, baseText: _b, ...slim } = rawResult
+        result = slim
+      }
+    }
+    return {
+      id: String(r.id),
+      graphId: String(r.graph_id),
+      nodeKey: String(r.node_key),
+      role: String(r.role),
+      label: String(r.label),
+      dependsOn: JSON.parse(String(r.depends_on_json || '[]')) as string[],
+      status: String(r.status) as WorkflowNodeStatus,
+      inputSummary: String(r.input_summary || ''),
+      result,
+      error: String(r.error || ''),
+      callIds: JSON.parse(String(r.call_ids_json || '[]')) as number[],
+      startedAt: r.started_at === null ? null : Number(r.started_at),
+      finishedAt: r.finished_at === null ? null : Number(r.finished_at),
+      liveActivity: handle?.liveActivities.get(String(r.node_key)),
+      liveState: handle?.liveStates.get(String(r.node_key)),
+    }
+  }
+
+  private compactSummaryIfResolved(
+    kind: string,
+    status: string,
+    summary: Record<string, unknown>,
+  ): Record<string, unknown> {
+    if (!summary || typeof summary !== 'object') return summary
+    const isRevisionKind =
+      kind === 'revise_local' ||
+      kind === 'revise_chapter' ||
+      (kind === 'draft_generate' && summary.appliedToDraft === false)
+    const keepCandidateText =
+      status === 'done' &&
+      isRevisionKind &&
+      summary.resolution !== 'applied' &&
+      summary.resolution !== 'discarded'
+    if (keepCandidateText) return summary
+    if ('text' in summary || 'baseText' in summary) {
+      const { text: _t, baseText: _b, ...slim } = summary
+      return slim
+    }
+    return summary
+  }
+
+  private readGraphFromDb(
+    book: Book,
+    graphId: string,
+    handle?: ActiveGraphHandle,
+    compact = false,
+  ): WorkflowGraphRecord {
+    const g = book.db.prepare('SELECT * FROM workflow_graphs WHERE id=?').get(graphId) as
+      | Record<string, unknown>
+      | undefined
     if (!g) fail(404, '工作流不存在')
-    const handle = this.activeGraphs.get(graphId)
     const nodes = book.db
       .prepare('SELECT * FROM workflow_nodes WHERE graph_id=? ORDER BY rowid ASC')
       .all(graphId)
-      .map((r) => ({
-        id: String(r.id),
-        graphId: String(r.graph_id),
-        nodeKey: String(r.node_key),
-        role: String(r.role),
-        label: String(r.label),
-        dependsOn: JSON.parse(String(r.depends_on_json || '[]')) as string[],
-        status: String(r.status) as WorkflowNodeStatus,
-        inputSummary: String(r.input_summary || ''),
-        result: JSON.parse(String(r.result_json || '{}')) as Record<string, unknown>,
-        error: String(r.error || ''),
-        callIds: JSON.parse(String(r.call_ids_json || '[]')) as number[],
-        startedAt: r.started_at === null ? null : Number(r.started_at),
-        finishedAt: r.finished_at === null ? null : Number(r.finished_at),
-        liveActivity: handle?.liveActivities.get(String(r.node_key)),
-        liveState: handle?.liveStates.get(String(r.node_key)),
-      }))
+      .map((r) => this.mapNodeRow(r as Record<string, unknown>, handle, compact))
+    const kind = String(g.kind)
+    const status = String(g.status) as WorkflowGraphStatus
+    const parsedSummary = JSON.parse(String(g.summary_json || '{}')) as Record<string, unknown>
     return {
       id: String(g.id),
       bookId: String(g.book_id),
       chapter: String(g.chapter),
-      kind: String(g.kind),
-      status: String(g.status) as WorkflowGraphStatus,
+      kind,
+      status,
       input: JSON.parse(String(g.input_json || '{}')),
-      summary: JSON.parse(String(g.summary_json || '{}')),
+      summary: compact ? this.compactSummaryIfResolved(kind, status, parsedSummary) : parsedSummary,
       created: Number(g.created),
       updated: Number(g.updated),
       nodes,
     }
   }
 
-  listGraphs(book: Book, chapter?: string, limit = 30): WorkflowGraphRecord[] {
-    const rows = chapter
-      ? book.db
-          .prepare('SELECT id FROM workflow_graphs WHERE chapter=? ORDER BY created DESC, rowid DESC LIMIT ?')
-          .all(uid.parse(chapter), limit)
-      : book.db
-          .prepare('SELECT id FROM workflow_graphs ORDER BY created DESC, rowid DESC LIMIT ?')
-          .all(limit)
-    return rows.map((r) => this.getGraph(book, String(r.id)))
+  getGraph(book: Book, graphId: string, compact = false): WorkflowGraphRecord {
+    const idClean = uid.parse(graphId)
+    const handle = this.activeGraphs.get(idClean)
+    if (handle?.snapshot) {
+      const snap = handle.snapshot
+      return {
+        ...snap,
+        summary: compact ? this.compactSummaryIfResolved(snap.kind, snap.status, snap.summary) : snap.summary,
+        nodes: snap.nodes.map((n) => ({
+          ...n,
+          result:
+            compact && ('writerMaterials' in n.result || 'candidate' in n.result || 'text' in n.result || 'baseText' in n.result)
+              ? (({ writerMaterials: _w, candidate: _c, text: _t, baseText: _b, ...slim }) => slim)(n.result)
+              : n.result,
+          liveActivity: handle.liveActivities.get(n.nodeKey),
+          liveState: handle.liveStates.get(n.nodeKey),
+        })),
+      }
+    }
+    return this.readGraphFromDb(book, idClean, handle, compact)
+  }
+
+  listGraphs(book: Book, chapter?: string, limit = 30, compact = false): WorkflowGraphRecord[] {
+    const graphRows = (
+      chapter
+        ? book.db
+            .prepare('SELECT * FROM workflow_graphs WHERE chapter=? ORDER BY created DESC, rowid DESC LIMIT ?')
+            .all(uid.parse(chapter), limit)
+        : book.db
+            .prepare('SELECT * FROM workflow_graphs ORDER BY created DESC, rowid DESC LIMIT ?')
+            .all(limit)
+    ) as Record<string, unknown>[]
+    if (!graphRows.length) return []
+
+    const ids = graphRows.map((g) => String(g.id))
+    const placeholders = ids.map(() => '?').join(',')
+    const nodeRows = book.db
+      .prepare(`SELECT * FROM workflow_nodes WHERE graph_id IN (${placeholders}) ORDER BY rowid ASC`)
+      .all(...ids) as Record<string, unknown>[]
+    const nodesByGraph = new Map<string, WorkflowNodeRecord[]>()
+    for (const r of nodeRows) {
+      const gid = String(r.graph_id)
+      const handle = this.activeGraphs.get(gid)
+      const mapped = this.mapNodeRow(r, handle, compact)
+      const list = nodesByGraph.get(gid)
+      if (list) list.push(mapped)
+      else nodesByGraph.set(gid, [mapped])
+    }
+
+    return graphRows.map((g) => {
+      const gid = String(g.id)
+      const handle = this.activeGraphs.get(gid)
+      if (handle?.snapshot) return this.getGraph(book, gid, compact)
+      const kind = String(g.kind)
+      const status = String(g.status) as WorkflowGraphStatus
+      const parsedSummary = JSON.parse(String(g.summary_json || '{}')) as Record<string, unknown>
+      return {
+        id: gid,
+        bookId: String(g.book_id),
+        chapter: String(g.chapter),
+        kind,
+        status,
+        input: JSON.parse(String(g.input_json || '{}')),
+        summary: compact ? this.compactSummaryIfResolved(kind, status, parsedSummary) : parsedSummary,
+        created: Number(g.created),
+        updated: Number(g.updated),
+        nodes: nodesByGraph.get(gid) ?? [],
+      }
+    })
   }
 
   updateGraphSummary(book: Book, graphId: string, summary: Record<string, unknown>): WorkflowGraphRecord {
@@ -841,6 +1004,11 @@ export class WorkflowScheduler {
     book.db
       .prepare('UPDATE workflow_graphs SET summary_json=?,updated=? WHERE id=?')
       .run(JSON.stringify(summary), now, existing.id)
+    const handle = this.activeGraphs.get(existing.id)
+    if (handle?.snapshot) {
+      handle.snapshot.summary = summary
+      handle.snapshot.updated = now
+    }
     this.events.emit('graph:' + existing.id)
     return this.getGraph(book, existing.id)
   }

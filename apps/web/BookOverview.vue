@@ -584,7 +584,7 @@ async function removeBook() {
   border-radius: 14px;
   background:
     linear-gradient(100deg, rgba(247, 243, 234, 0.94) 0%, rgba(242, 237, 227, 0.8) 54%, rgba(235, 229, 218, 0.35) 100%),
-    url('./art/book-pages.jpg') center right / cover no-repeat;
+    url('./art/book-pages.webp') center right / cover no-repeat;
   color: #1f2d38;
 }
 .cover-top {

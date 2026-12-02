@@ -92,6 +92,12 @@ export type ModelConfig = {
 export class Settings {
   db
   private secret: Buffer
+  private sessionCache = new Map<string, number>()
+  private stmtAuth: ReturnType<Settings['db']['prepare']>
+  private stmtRolePrompt: ReturnType<Settings['db']['prepare']>
+  private stmtRoleThinking: ReturnType<Settings['db']['prepare']>
+  private stmtBinding: ReturnType<Settings['db']['prepare']>
+  private stmtResolve: ReturnType<Settings['db']['prepare']>
   constructor(root: string, password?: string) {
     this.db = openDb(join(root, 'app.sqlite'))
     migrate(this.db, [
@@ -129,6 +135,13 @@ export class Settings {
         .run(salt, scryptSync(password, salt, 64).toString('hex'))
     }
     this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now())
+    this.stmtAuth = this.db.prepare('SELECT expires FROM sessions WHERE token=? AND expires>?')
+    this.stmtRolePrompt = this.db.prepare('SELECT prompt FROM role_prompts WHERE role=?')
+    this.stmtRoleThinking = this.db.prepare('SELECT level FROM role_thinking WHERE role=?')
+    this.stmtBinding = this.db.prepare('SELECT profile FROM bindings WHERE role=?')
+    this.stmtResolve = this.db.prepare(
+      'SELECT p.id,p.gateway AS gatewayId,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
+    )
   }
   login(password: string) {
     const user = this.db.prepare('SELECT * FROM author').get()!
@@ -142,18 +155,37 @@ export class Settings {
     const now = Date.now()
     this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(now)
     const token = randomBytes(32).toString('base64url')
-    this.db.prepare('INSERT INTO sessions VALUES(?,?)').run(hash(token), now + 7 * 86400000)
+    const digest = hash(token)
+    const expires = now + 7 * 86400000
+    this.db.prepare('INSERT INTO sessions VALUES(?,?)').run(digest, expires)
+    this.cacheSession(digest, Math.min(expires, now + 30_000))
     return token
   }
+  private cacheSession(digest: string, validUntil: number) {
+    if (this.sessionCache.size >= 200 && !this.sessionCache.has(digest)) {
+      const oldest = this.sessionCache.keys().next().value
+      if (oldest) this.sessionCache.delete(oldest)
+    }
+    this.sessionCache.set(digest, validUntil)
+  }
   authenticated(token: string) {
-    return Boolean(
-      this.db
-        .prepare('SELECT token FROM sessions WHERE token=? AND expires>?')
-        .get(hash(token), Date.now()),
-    )
+    if (!token) return false
+    const now = Date.now()
+    const digest = hash(token)
+    const cachedUntil = this.sessionCache.get(digest)
+    if (cachedUntil !== undefined) {
+      if (cachedUntil > now) return true
+      this.sessionCache.delete(digest)
+    }
+    const row = this.stmtAuth.get(digest, now) as { expires: number } | undefined
+    if (!row) return false
+    this.cacheSession(digest, Math.min(Number(row.expires), now + 30_000))
+    return true
   }
   logout(token: string) {
-    this.db.prepare('DELETE FROM sessions WHERE token=?').run(hash(token))
+    const digest = hash(token)
+    this.sessionCache.delete(digest)
+    this.db.prepare('DELETE FROM sessions WHERE token=?').run(digest)
   }
   private encrypt(key: string) {
     const iv = randomBytes(12),
@@ -248,16 +280,12 @@ export class Settings {
     this.db.prepare('INSERT OR REPLACE INTO bindings VALUES(?,?)').run(role, mid)
   }
   profile(role: Role) {
-    const row = this.db.prepare('SELECT profile FROM bindings WHERE role=?').get(role)
+    const row = this.stmtBinding.get(role)
     if (!row) fail(400, '请先在模型设置里配置网关和模型')
     return this.resolve(String(row.profile))
   }
   resolve(mid: string): ModelConfig {
-    const row = this.db
-      .prepare(
-        'SELECT p.id,p.gateway AS gatewayId,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
-      )
-      .get(mid)
+    const row = this.stmtResolve.get(mid)
     if (!row) fail(404, '模型配置不存在')
     const { secret, maxTokens, maxConcurrency, ...rest } = row
     return {
@@ -268,7 +296,7 @@ export class Settings {
     } as ModelConfig
   }
   rolePrompt(role: Role) {
-    const row = this.db.prepare('SELECT prompt FROM role_prompts WHERE role=?').get(role)
+    const row = this.stmtRolePrompt.get(role)
     return row ? String(row.prompt) : undefined
   }
   setRolePrompt(role: Role, prompt: string | null) {
@@ -276,7 +304,7 @@ export class Settings {
     else this.db.prepare('INSERT OR REPLACE INTO role_prompts VALUES(?,?)').run(role,prompt)
   }
   roleThinking(role: Role): ThinkingLevel {
-    const row = this.db.prepare('SELECT level FROM role_thinking WHERE role=?').get(role)
+    const row = this.stmtRoleThinking.get(role)
     const val = row ? String(row.level) : ''
     return (thinkingLevels as readonly string[]).includes(val)
       ? (val as ThinkingLevel)

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
+  apiGetDedup,
   type AnnotationItem,
   type RevisionPlanResult,
   type WorkflowGraph,
@@ -127,8 +128,8 @@ function emitAnnotationsSnapshot() {
 async function syncActiveGraph() {
   if (!props.bookId || !props.chapterId) return
   try {
-    const list = await api<WorkflowGraph[]>(
-      `/books/${props.bookId}/workflows?chapter=${encodeURIComponent(props.chapterId)}`,
+    const list = await apiGetDedup<WorkflowGraph[]>(
+      `/books/${props.bookId}/workflows?chapter=${encodeURIComponent(props.chapterId)}&compact=1`,
     )
     const active = list.find(
       (g) =>
@@ -141,14 +142,13 @@ async function syncActiveGraph() {
   }
 }
 
-async function refresh() {
+async function refresh(dedup = false) {
   if (!props.bookId || !props.chapterId) return
   loading.value = true
   wfRefreshTick.value++
   try {
-    annotations.value = await api<AnnotationItem[]>(
-      `/books/${props.bookId}/chapters/${props.chapterId}/annotations`,
-    )
+    const path = `/books/${props.bookId}/chapters/${props.chapterId}/annotations`
+    annotations.value = dedup ? await apiGetDedup<AnnotationItem[]>(path) : await api<AnnotationItem[]>(path)
     emitAnnotationsSnapshot()
   } catch (e: any) {
     errorMsg.value = e?.message || '读取批注失败'
@@ -210,7 +210,7 @@ watch(
     mobileViewMode.value = 'card'
     mutationSeq.clear()
     pendingIds.value = {}
-    void refresh()
+    void refresh(true)
     void syncActiveGraph()
   },
   { immediate: true },
