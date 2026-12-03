@@ -428,8 +428,8 @@ async function remove(card: CharacterCard) {
   transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 .char-card.is-clickable:hover {
-  border-color: #b7cad7;
-  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
+  border-color: var(--info-border);
+  box-shadow: var(--shadow-card-hover);
 }
 .char-title {
   min-width: 0;
@@ -457,16 +457,16 @@ async function remove(card: CharacterCard) {
   font-weight: 600;
 }
 .role-badge {
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .role-badge[data-role='protagonist'] {
-  background: #233e52;
-  color: #fff;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
 }
 .role-badge[data-role='antagonist'] {
-  background: #fae8e6;
-  color: #933126;
+  background: var(--err-bg);
+  color: var(--err-ink);
 }
 .faction-badge {
   background: var(--field);
@@ -474,12 +474,12 @@ async function remove(card: CharacterCard) {
   font-weight: 500;
 }
 .status-badge[data-status='deceased'] {
-  background: #eae7e2;
-  color: #6d6860;
+  background: var(--neutral-pill-bg);
+  color: var(--neutral-pill-ink);
 }
 .status-badge[data-status='active'] {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .entry-card p {
   margin: 4px 18px 8px;
@@ -584,8 +584,8 @@ async function remove(card: CharacterCard) {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
   margin-right: 6px;
 }
 @media (max-width: 700px) {

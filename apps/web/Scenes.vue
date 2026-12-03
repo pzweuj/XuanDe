@@ -238,9 +238,9 @@ const filteredCallbacks = computed(() => {
   padding: 3px 10px;
 }
 .chip.selected {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
 }
 .cb-box {
   border: 1px solid var(--line);

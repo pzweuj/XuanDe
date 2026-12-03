@@ -954,18 +954,18 @@ function usageSummary(item: AgentRuntimeItem) {
   border: 1px solid var(--line);
 }
 .as-conn-pill[data-live='true'] {
-  background: #e9f3ee;
-  color: #1f5c41;
-  border-color: #c2dfd0;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  border-color: var(--ok-border);
 }
 .as-conn-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #a99f91;
+  background: var(--muted-weak);
 }
 .as-conn-pill[data-live='true'] .as-conn-dot {
-  background: #2e6b54;
+  background: var(--ok-dot);
 }
 .as-head-actions {
   display: flex;
@@ -987,16 +987,16 @@ function usageSummary(item: AgentRuntimeItem) {
   background: var(--sheet);
 }
 .as-kpi-card[data-highlight='active'] {
-  border-color: #b7cad7;
-  background: #f5f9fc;
+  border-color: var(--info-border);
+  background: var(--info-soft-bg);
 }
 .as-kpi-card[data-highlight='warn'] {
-  border-color: #e4cca0;
-  background: #fdf9ef;
+  border-color: var(--warn-border);
+  background: var(--warn-soft-bg);
 }
 .as-kpi-card[data-highlight='error'] {
-  border-color: #e5bbb6;
-  background: #fdf5f4;
+  border-color: var(--err-border);
+  background: var(--err-soft-bg);
 }
 .as-kpi-label {
   font-size: 12px;
@@ -1012,10 +1012,10 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--accent);
 }
 .as-kpi-card[data-highlight='warn'] .as-kpi-value {
-  color: #8a5a14;
+  color: var(--warn-ink);
 }
 .as-kpi-card[data-highlight='error'] .as-kpi-value {
-  color: #9c362b;
+  color: var(--err-ink);
 }
 .as-kpi-card small {
   font-size: 11.5px;
@@ -1051,8 +1051,8 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--muted);
 }
 .as-count-pill[data-active='true'] {
-  background: #e5eff6;
-  color: var(--accent);
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .as-view-switch {
   display: inline-flex;
@@ -1070,8 +1070,8 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--muted);
 }
 .as-view-switch button.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
 }
 .as-empty {
   padding: 20px;
@@ -1111,16 +1111,16 @@ function usageSummary(item: AgentRuntimeItem) {
   overflow: hidden;
 }
 .as-agent-card[data-status='running'] {
-  border-color: #b7cad7;
-  background: #f8fbfd;
+  border-color: var(--info-border);
+  background: var(--info-soft-bg);
 }
 .as-agent-card[data-status='queued'] {
-  border-color: #e4cca0;
-  background: #fdfbf4;
+  border-color: var(--warn-border);
+  background: var(--warn-soft-bg);
 }
 .as-agent-card[data-status='failed'],
 .as-agent-card[data-status='interrupted'] {
-  border-color: #e4c0bc;
+  border-color: var(--err-border);
 }
 .as-card-main {
   display: grid;
@@ -1131,7 +1131,7 @@ function usageSummary(item: AgentRuntimeItem) {
   cursor: pointer;
 }
 .as-card-main:hover {
-  background: rgba(36, 75, 102, 0.025);
+  background: var(--hover-soft);
 }
 .as-col-loc {
   display: flex;
@@ -1152,29 +1152,29 @@ function usageSummary(item: AgentRuntimeItem) {
   border-radius: 50%;
   flex: none;
   background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(36, 75, 102, 0.16);
+  box-shadow: 0 0 0 3px var(--info-ring);
   animation: as-pulse 1.5s ease-in-out infinite;
 }
 .as-live-dot[data-phase='queued'] {
-  background: #b6761c;
-  box-shadow: 0 0 0 3px rgba(182, 118, 28, 0.16);
+  background: var(--warn-dot);
+  box-shadow: 0 0 0 3px var(--warn-ring);
 }
 .as-static-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex: none;
-  background: #9e9689;
+  background: var(--muted-weak);
 }
 .as-static-dot[data-state='done'] {
-  background: #2e6b54;
+  background: var(--ok-dot);
 }
 .as-static-dot[data-state='failed'],
 .as-static-dot[data-state='interrupted'] {
-  background: #c44134;
+  background: var(--err-dot);
 }
 .as-static-dot[data-state='cancelled'] {
-  background: #a99f91;
+  background: var(--muted-weak);
 }
 @keyframes as-pulse {
   0%,
@@ -1252,8 +1252,8 @@ function usageSummary(item: AgentRuntimeItem) {
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 5px;
-  background: #e5eff6;
-  color: var(--accent);
+  background: var(--info-bg);
+  color: var(--info-ink);
   flex: none;
 }
 .as-wf-chip {
@@ -1284,7 +1284,7 @@ function usageSummary(item: AgentRuntimeItem) {
   text-overflow: ellipsis;
 }
 .as-meta-sep {
-  color: #b7afa2;
+  color: var(--muted-weak);
 }
 .as-meta-item {
   font-size: 12px;
@@ -1292,7 +1292,7 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--muted);
 }
 .as-err-inline {
-  color: #9c362b;
+  color: var(--err-ink);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -1314,7 +1314,7 @@ function usageSummary(item: AgentRuntimeItem) {
   padding-right: 4px;
 }
 .as-timer.is-queued {
-  color: #8a5a14;
+  color: var(--warn-ink);
 }
 .as-meta-time {
   display: inline-flex;
@@ -1336,18 +1336,18 @@ function usageSummary(item: AgentRuntimeItem) {
   height: 13px;
 }
 .as-btn-danger {
-  color: #9c362b;
-  border-color: #e2bab5;
+  color: var(--err-ink);
+  border-color: var(--err-border);
 }
 .as-btn-danger:hover {
-  background: #fbece9;
+  background: var(--err-bg);
 }
 .as-btn-retry {
   color: var(--accent);
-  border-color: #b7cad7;
+  border-color: var(--info-border);
 }
 .as-btn-retry:hover {
-  background: #edf4f9;
+  background: var(--info-bg);
 }
 .as-card-detail {
   border-top: 1px solid var(--line);
@@ -1371,7 +1371,7 @@ function usageSummary(item: AgentRuntimeItem) {
   padding: 8px 10px;
   border-radius: 7px;
   background: var(--sheet);
-  border: 1px dashed #d3cab9;
+  border: 1px dashed var(--line-dashed);
 }
 .as-thinking-box small {
   display: block;
@@ -1389,9 +1389,9 @@ function usageSummary(item: AgentRuntimeItem) {
 .as-error-box {
   padding: 9px 11px;
   border-radius: 7px;
-  background: #fdf1ef;
-  border: 1px solid #e6bfba;
-  color: #8f2d23;
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err-ink);
   font-size: 12.5px;
 }
 .as-error-box p {
@@ -1425,7 +1425,7 @@ function usageSummary(item: AgentRuntimeItem) {
   color: var(--accent);
 }
 .as-tool-trace li[data-error='true'] span {
-  color: #9c362b;
+  color: var(--err-ink);
 }
 .as-events {
   list-style: none;
@@ -1450,15 +1450,15 @@ function usageSummary(item: AgentRuntimeItem) {
   font-family: 'IBM Plex Mono', ui-monospace, monospace;
 }
 .as-events li[data-kind='error'] span {
-  color: #9c362b;
+  color: var(--err-ink);
 }
 .as-events li[data-kind='done'] span {
-  color: #1f5c41;
+  color: var(--ok-ink);
   font-weight: 600;
 }
 .as-events li[data-kind='repair'] span,
 .as-events li[data-kind='retry'] span {
-  color: #8a5a14;
+  color: var(--warn-ink);
 }
 .as-history-controls {
   display: flex;
@@ -1644,7 +1644,7 @@ function usageSummary(item: AgentRuntimeItem) {
   .as-live-dot {
     width: 7px;
     height: 7px;
-    box-shadow: 0 0 0 2px rgba(36, 75, 102, 0.16);
+    box-shadow: 0 0 0 2px var(--info-ring);
   }
   .as-loc-link {
     font-size: 12px;

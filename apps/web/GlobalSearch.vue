@@ -148,7 +148,7 @@ onMounted(async () => {
 }
 .hit-row:hover {
   border-color: var(--accent);
-  background: #f9f6f0;
+  background: var(--hover-soft);
 }
 .hit-top {
   display: flex;
@@ -161,20 +161,20 @@ onMounted(async () => {
   padding: 2px 8px;
   border-radius: 99px;
   font-weight: 600;
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .hit-type[data-type='character'] {
-  background: #eee7f6;
-  color: #533a7e;
+  background: var(--purple-bg);
+  color: var(--purple-ink);
 }
 .hit-type[data-type='lore'] {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .hit-type[data-type='fact'] {
-  background: #f6eadc;
-  color: #885319;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .hit-snippet {
   margin: 0;

@@ -569,9 +569,9 @@ async function removeManual(f: CanonFact) {
   flex: 2 1 240px;
 }
 .warn-chip {
-  background: #fdf2dc;
-  border-color: #e4c58a;
-  color: #825317;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
   font-weight: 600;
 }
 .fact-cards {
@@ -579,7 +579,7 @@ async function removeManual(f: CanonFact) {
   gap: 12px;
 }
 .canon-card {
-  background: var(--sheet, #fff);
+  background: var(--sheet);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   border-radius: 10px;
@@ -595,17 +595,17 @@ async function removeManual(f: CanonFact) {
 }
 .canon-card.is-clickable:hover,
 .possession-card.is-clickable:hover {
-  border-color: #b7cad7;
-  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
+  border-color: var(--info-border);
+  box-shadow: var(--shadow-card-hover);
 }
 .thread-item.is-clickable:hover {
-  background: #f3f7fa;
+  background: var(--info-soft-bg);
 }
 .canon-card[data-status='pending'] {
-  border-left-color: #c28727;
+  border-left-color: var(--warn-dot);
 }
 .canon-card[data-status='rejected'] {
-  border-left-color: #b4b0a8;
+  border-left-color: var(--muted-weak);
   opacity: 0.72;
 }
 .canon-card-head,
@@ -636,7 +636,7 @@ async function removeManual(f: CanonFact) {
 .canon-quote {
   margin: 0;
   padding: 6px 12px;
-  border-left: 2px solid #cdc6b8;
+  border-left: 2px solid var(--line-hover);
   background: var(--paper);
   color: var(--muted);
   font-size: 13px;
@@ -657,28 +657,28 @@ async function removeManual(f: CanonFact) {
   font-weight: 600;
 }
 .kind-pill {
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .kind-pill[data-kind='temporary'] {
-  background: #f6eadc;
-  color: #885319;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .kind-pill[data-kind='possession'] {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .kind-pill[data-kind='knowledge'] {
-  background: #eee7f6;
-  color: #533a7e;
+  background: var(--purple-bg);
+  color: var(--purple-ink);
 }
 .kind-pill[data-kind='disclosure'] {
-  background: #fae8e6;
-  color: #933126;
+  background: var(--err-bg);
+  color: var(--err-ink);
 }
 .kind-pill[data-kind='open_action'] {
-  background: #fdf2dc;
-  color: #8a5a14;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .key-tag {
   background: var(--field);
@@ -686,28 +686,28 @@ async function removeManual(f: CanonFact) {
   font-weight: 500;
 }
 .status-pill[data-status='accepted'] {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .status-pill[data-status='pending'] {
-  background: #fdf2dc;
-  color: #8a5a14;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .status-pill[data-status='rejected'] {
-  background: #eceae5;
+  background: var(--neutral-pill-bg);
   color: var(--muted);
 }
 .mini-pill.ended {
-  background: #eceae5;
+  background: var(--neutral-pill-bg);
   color: var(--muted);
 }
 .mini-pill.private {
-  background: #eee7f6;
-  color: #533a7e;
+  background: var(--purple-bg);
+  color: var(--purple-ink);
 }
 .mini-pill.manual {
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .possession-card {
   padding: 14px 16px;
@@ -724,11 +724,11 @@ async function removeManual(f: CanonFact) {
 }
 .holder-badge {
   margin-left: auto;
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .holder-badge.inactive {
-  background: #eceae5;
+  background: var(--neutral-pill-bg);
   color: var(--muted);
 }
 .pos-state {

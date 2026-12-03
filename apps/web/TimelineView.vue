@@ -136,19 +136,19 @@ async function saveTime(ch: TimelineChapter, sceneId: string) {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  background: #b5afa4;
+  background: var(--muted-weak);
   border: 2px solid var(--paper);
-  box-shadow: 0 0 0 2px #d7d0c4;
+  box-shadow: 0 0 0 2px var(--line-strong);
   flex: none;
 }
 .tl-dot[data-state='ready'] {
-  background: #2e6b54;
-  box-shadow: 0 0 0 2px #c2dfd3;
+  background: var(--ok-dot);
+  box-shadow: 0 0 0 2px var(--ok-border);
 }
 .tl-dot[data-state='pending'],
 .tl-dot[data-state='stale'] {
-  background: #c28727;
-  box-shadow: 0 0 0 2px #f1ddb5;
+  background: var(--warn-dot);
+  box-shadow: 0 0 0 2px var(--warn-border);
 }
 .tl-line {
   width: 2px;
@@ -201,8 +201,8 @@ async function saveTime(ch: TimelineChapter, sceneId: string) {
   font-size: 12px;
   padding: 3px 9px;
   border-radius: 99px;
-  background: #eaf0f4;
-  color: #254860;
+  background: var(--info-bg);
+  color: var(--info-ink);
   font-weight: 600;
 }
 .span-list {
@@ -268,8 +268,8 @@ async function saveTime(ch: TimelineChapter, sceneId: string) {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
   margin-right: 6px;
 }
 </style>

@@ -554,9 +554,9 @@ async function executeBatchDelete() {
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: #f5ebe0;
-  color: #8a5a14;
-  border: 1px solid #e4ceb4;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
 }
 .empty-vol-tip {
   margin: 0;
@@ -594,12 +594,12 @@ async function executeBatchDelete() {
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .ch-card.is-clickable:hover {
-  border-color: #b7cad7;
-  box-shadow: 0 5px 14px rgba(36, 75, 102, 0.08);
+  border-color: var(--info-border);
+  box-shadow: var(--shadow-card-hover);
 }
 .ch-card.selected {
   border-color: var(--accent);
-  background: #f3f7fa;
+  background: var(--info-soft-bg);
 }
 .ch-card-top {
   display: flex;
@@ -626,11 +626,11 @@ async function executeBatchDelete() {
   color: var(--muted);
 }
 .tag-ok {
-  color: #1f5c41;
+  color: var(--ok-ink);
   font-weight: 600;
 }
 .tag-warn {
-  color: #8a5a14;
+  color: var(--warn-ink);
   font-weight: 600;
 }
 .ch-card-actions {
@@ -647,50 +647,50 @@ async function executeBatchDelete() {
   width: auto;
   padding: 3px 8px;
   font-size: 12px;
-  background: var(--sheet, #fff);
+  background: var(--sheet);
 }
 .ch-del-btn {
   margin-left: auto;
-  color: #9c362b;
-  border-color: #e6cbc7;
+  color: var(--err-ink);
+  border-color: var(--err-border);
   background: transparent;
 }
 .ch-del-btn:hover {
-  background: #fdf2f0;
-  border-color: #d69c95;
+  background: var(--err-bg);
+  border-color: var(--err-dot);
 }
 .danger-ghost {
-  color: #9c362b;
-  border-color: #e6cbc7;
+  color: var(--err-ink);
+  border-color: var(--err-border);
 }
 .danger-ghost:hover {
-  background: #fdf2f0;
-  border-color: #d69c95;
+  background: var(--err-bg);
+  border-color: var(--err-dot);
 }
 .danger-btn {
-  background: #9c362b;
+  background: var(--danger-solid);
   color: #fff;
-  border-color: #9c362b;
+  border-color: var(--danger-solid);
 }
 .danger-btn:hover {
-  background: #812a21;
+  background: var(--danger-solid-hover);
 }
 .ob-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(24, 20, 15, 0.45);
+  background: var(--backdrop);
   display: grid;
   place-items: center;
   padding: 16px;
 }
 .ob-modal {
   width: min(500px, 100%);
-  background: var(--sheet, #fff);
+  background: var(--sheet);
   border: 1px solid var(--line);
   border-radius: 14px;
   overflow: hidden;
-  box-shadow: 0 18px 48px rgba(24, 20, 15, 0.22);
+  box-shadow: var(--shadow-lg);
 }
 .ob-modal-head {
   padding: 18px 20px 12px;
@@ -734,8 +734,8 @@ async function executeBatchDelete() {
   font-size: 12px;
 }
 .ob-radio-row.danger-row {
-  border-color: #e6cbc7;
-  background: #fdf6f5;
+  border-color: var(--err-border);
+  background: var(--err-soft-bg);
 }
 .ob-modal-foot {
   display: flex;

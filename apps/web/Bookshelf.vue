@@ -230,24 +230,24 @@ function progressPct(b: BookSummary) {
   transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 .shelf-card:hover {
-  border-color: #c2b8a8;
-  box-shadow: 0 6px 20px rgba(32, 26, 16, 0.06);
+  border-color: var(--line-hover);
+  box-shadow: var(--shadow-card-hover);
   transform: translateY(-1px);
 }
 .shelf-card.active {
   border-color: var(--accent);
-  box-shadow: 0 4px 16px rgba(36, 75, 102, 0.1);
+  box-shadow: var(--shadow-card-hover);
 }
 .shelf-spine {
   width: 5px;
   flex: none;
-  background: #d9d1c3;
+  background: var(--line-strong);
 }
 .shelf-card.active .shelf-spine {
   background: var(--accent);
 }
 .shelf-card.locked .shelf-spine {
-  background: #b97d2c;
+  background: var(--warn-dot);
 }
 .shelf-body {
   flex: 1;
@@ -275,8 +275,8 @@ function progressPct(b: BookSummary) {
   line-height: 1.45;
 }
 .shelf-active-badge {
-  background: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
 }
 .shelf-locked-badge {
   display: inline-flex;
@@ -287,9 +287,9 @@ function progressPct(b: BookSummary) {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.45;
-  background: #fdf3e1;
-  color: #8a5614;
-  border: 1px solid #e8ca94;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
 }
 .shelf-locked-badge .ui-icon {
   width: 11px;
@@ -300,8 +300,8 @@ function progressPct(b: BookSummary) {
   color: var(--ink);
 }
 .shelf-chapter-goal {
-  background: #eaf1f5;
-  color: #264c66;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .shelf-body h3 {
   margin: 0;
@@ -383,17 +383,17 @@ function progressPct(b: BookSummary) {
   height: 30px;
   padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid #e7c98f;
-  background: #fdf6e7;
-  color: #8a5a14;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
   font-size: 12px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
 }
 .shelf-pending-btn:hover {
-  background: #faeccd;
-  border-color: #d9b163;
+  background: var(--warn-bg-hover);
+  border-color: var(--warn-dot);
 }
 .shelf-pending-btn .ui-icon {
   width: 13px;
@@ -419,14 +419,14 @@ function progressPct(b: BookSummary) {
   height: 13px;
 }
 .shelf-lock-btn.is-locked {
-  background: #fdf3e1;
-  border-color: #dfb975;
-  color: #8a5614;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
   font-weight: 600;
 }
 .shelf-lock-btn.is-locked:hover {
-  background: #f9e6c3;
-  border-color: #cfa050;
+  background: var(--warn-bg-hover);
+  border-color: var(--warn-dot);
 }
 .shelf-open-btn {
   height: 32px;

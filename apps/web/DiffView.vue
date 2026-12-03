@@ -87,12 +87,12 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
   flex-shrink: 0;
 }
 .diff-badge.add {
-  background: #e3f2ea;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .diff-badge.del {
-  background: #f9e5e3;
-  color: #932e24;
+  background: var(--err-bg);
+  color: var(--err-ink);
 }
 .diff-mode {
   display: inline-flex;
@@ -143,15 +143,15 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
   }
 }
 .diff-inline ins {
-  background: #dcf3e5;
-  color: #164e36;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-ink);
   text-decoration: none;
   border-radius: 2px;
   padding: 0 1px;
 }
 .diff-inline del {
-  background: #fbe2df;
-  color: #8f2d23;
+  background: var(--diff-del-bg);
+  color: var(--diff-del-ink);
   text-decoration: line-through;
   border-radius: 2px;
   padding: 0 1px;

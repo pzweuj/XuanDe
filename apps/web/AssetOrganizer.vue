@@ -899,14 +899,14 @@ async function applyPlan() {
   gap: 6px;
   padding: 26px 18px;
   margin-bottom: 14px;
-  border: 1.5px dashed #bfb5a4;
+  border: 1.5px dashed var(--line-dashed);
   border-radius: 12px;
   background: var(--paper);
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 .org-dropzone.over {
   border-color: var(--accent);
-  background: #eaf1f5;
+  background: var(--info-bg);
 }
 .drop-icon {
   width: 24px;
@@ -1011,14 +1011,14 @@ async function applyPlan() {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: #fdf2dc;
-  color: #7d5012;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
   font-size: 12px;
 }
 .org-ignored-chip {
   padding: 2px 8px;
   border-radius: 99px;
-  background: #fff8eb;
+  background: var(--warn-soft-bg);
 }
 .org-group {
   border: 1px solid var(--line);
@@ -1131,13 +1131,13 @@ async function applyPlan() {
   gap: 6px;
 }
 .secret-note {
-  color: #8a5a14;
+  color: var(--warn-ink);
 }
 .org-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(24, 21, 16, 0.42);
+  background: var(--backdrop);
   backdrop-filter: blur(2px);
   display: grid;
   place-items: center;
@@ -1148,10 +1148,10 @@ async function applyPlan() {
   max-height: min(82vh, 720px);
   display: flex;
   flex-direction: column;
-  border: 1px solid #cfc6b7;
+  border: 1px solid var(--line-strong);
   border-radius: 14px;
   background: var(--sheet);
-  box-shadow: 0 18px 48px rgba(20, 17, 12, 0.22);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
 .org-modal-head {
@@ -1200,7 +1200,7 @@ async function applyPlan() {
   cursor: pointer;
 }
 .org-modal-item:hover {
-  border-color: #c5bba9;
+  border-color: var(--line-hover);
 }
 .org-modal-item input {
   width: auto;

@@ -136,16 +136,65 @@ const formNotes = ref<Notes>({ world: '', outline: '', characters: '', notes: ''
 const noteTab = ref<AssetTab>('characters')
 const canonInitialStatus = ref<'all' | 'pending'>('all')
 
-// Editorial writing appearance preferences
+// Global light / dark theme & editorial writing appearance preferences
+const storedColorTheme = localStorage.getItem('xuande.colorTheme')
+const colorTheme = ref<'light' | 'dark'>(storedColorTheme === 'dark' ? 'dark' : 'light')
+const storedLightPaper = localStorage.getItem('xuande.lastLightPaperTheme')
+const lastLightPaperTheme = ref<'paper' | 'sepia'>(
+  storedLightPaper === 'sepia' ? 'sepia' : 'paper',
+)
+const storedPaperTheme = localStorage.getItem('xuande.theme')
 const paperTheme = ref<'paper' | 'sepia' | 'night'>(
-  (localStorage.getItem('xuande.theme') as 'paper' | 'sepia' | 'night') || 'paper',
+  storedPaperTheme === 'paper' || storedPaperTheme === 'sepia' || storedPaperTheme === 'night'
+    ? storedPaperTheme
+    : colorTheme.value === 'dark'
+      ? 'night'
+      : 'paper',
 )
 const fontSize = ref<number>(Number(localStorage.getItem('xuande.fontSize') || 18))
 const showAppearance = ref(false)
 const showWordTarget = ref(false)
 const chapterTargetInput = ref('')
 const chapterTargetSaving = ref(false)
-watch(paperTheme, (v) => localStorage.setItem('xuande.theme', v))
+
+function applyColorTheme(theme: 'light' | 'dark') {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.theme = theme
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#14161a' : '#ede9e0')
+}
+
+function toggleColorTheme() {
+  if (colorTheme.value === 'dark') {
+    colorTheme.value = 'light'
+    if (paperTheme.value === 'night') {
+      paperTheme.value = lastLightPaperTheme.value
+    }
+  } else {
+    if (paperTheme.value === 'paper' || paperTheme.value === 'sepia') {
+      lastLightPaperTheme.value = paperTheme.value
+      localStorage.setItem('xuande.lastLightPaperTheme', paperTheme.value)
+    }
+    colorTheme.value = 'dark'
+    paperTheme.value = 'night'
+  }
+}
+
+watch(
+  colorTheme,
+  (v) => {
+    localStorage.setItem('xuande.colorTheme', v)
+    applyColorTheme(v)
+  },
+  { immediate: true },
+)
+watch(paperTheme, (v) => {
+  localStorage.setItem('xuande.theme', v)
+  if (v === 'paper' || v === 'sepia') {
+    lastLightPaperTheme.value = v
+    localStorage.setItem('xuande.lastLightPaperTheme', v)
+  }
+})
 watch(fontSize, (v) => localStorage.setItem('xuande.fontSize', String(v)))
 
 const currentWordCount = computed(() => countWords(text.value))
@@ -2397,6 +2446,15 @@ function archiveRange() {
           >
             <span class="tac-dot" aria-hidden="true"></span>
             <span class="tac-text">{{ topbarAgentCapsuleText }}</span>
+          </button>
+          <button
+            type="button"
+            class="theme-toggle-button"
+            :aria-label="colorTheme === 'dark' ? '切换为白天主题' : '切换为黑夜主题'"
+            :title="colorTheme === 'dark' ? '切换为白天主题' : '切换为黑夜主题'"
+            @click="toggleColorTheme"
+          >
+            <UiIcon :name="colorTheme === 'dark' ? 'sun' : 'moon'" />
           </button>
           <button class="exit-button" aria-label="退出" title="退出登录" @click="requestLogout">
             <UiIcon name="exit" />

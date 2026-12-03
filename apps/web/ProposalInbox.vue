@@ -508,8 +508,8 @@ async function runCurate() {
   gap: 10px;
   padding: 10px 14px;
   border-radius: 10px;
-  border: 1px solid #dfb975;
-  background: #fefaf0;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft-bg);
   font-size: 13px;
 }
 .prop-check-all {
@@ -532,12 +532,12 @@ async function runCurate() {
 }
 .proposal-card.selected {
   border-color: var(--accent);
-  background: rgba(36, 75, 102, 0.05);
+  background: var(--selected-soft-bg);
 }
 .proposal-card {
   background: var(--sheet);
   border: 1px solid var(--line);
-  border-left: 3px solid #c28727;
+  border-left: 3px solid var(--warn-dot);
   border-radius: 11px;
   padding: 16px 18px;
   display: grid;
@@ -548,14 +548,14 @@ async function runCurate() {
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .proposal-card.is-clickable:hover {
-  border-color: #b7cad7;
-  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
+  border-color: var(--info-border);
+  box-shadow: var(--shadow-card-hover);
 }
 .proposal-card[data-status='accepted'] {
-  border-left-color: #2e6b54;
+  border-left-color: var(--ok-dot);
 }
 .proposal-card[data-status='dismissed'] {
-  border-left-color: #b4afa5;
+  border-left-color: var(--muted-weak);
   opacity: 0.72;
 }
 .prop-top,
@@ -577,12 +577,12 @@ async function runCurate() {
   padding: 2px 9px;
   border-radius: 99px;
   font-weight: 600;
-  background: #eee7f6;
-  color: #533a7e;
+  background: var(--purple-bg);
+  color: var(--purple-ink);
 }
 .prop-kind[data-kind='lore'] {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .sub-badge {
   font-size: 11px;
@@ -592,8 +592,8 @@ async function runCurate() {
   color: var(--muted);
 }
 .sub-badge.secret {
-  background: #fae8e6;
-  color: #933126;
+  background: var(--err-bg);
+  color: var(--err-ink);
 }
 .proposal-card h3 {
   margin: 0;
@@ -607,7 +607,7 @@ async function runCurate() {
 .prop-evidence {
   margin: 0;
   padding: 6px 12px;
-  border-left: 2px solid #cdc6b8;
+  border-left: 2px solid var(--line-hover);
   background: var(--paper);
   color: var(--muted);
   font-size: 13px;

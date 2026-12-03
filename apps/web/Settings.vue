@@ -209,11 +209,11 @@ async function openNewGateway() {
 <style scoped>
 .settings-page { overflow:auto; flex:1; padding:clamp(16px,2.3vw,44px) clamp(20px,3vw,60px) 48px; }
 .page-head,.role-workspace,.models-sections,.setup-banner { max-width:1480px; margin-inline:auto; }
-.setup-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:12px 16px; margin-bottom:20px; border:1px solid #dfb975; border-radius:11px; background:#fefaf0; }
+.setup-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:12px 16px; margin-bottom:20px; border:1px solid var(--warn-border); border-radius:11px; background:var(--warn-soft-bg); }
 .setup-banner-copy { display:flex; align-items:flex-start; gap:10px; min-width:0; flex:1 1 260px; }
-.setup-banner-copy .ui-icon { margin-top:2px; color:#8a5a14; }
-.setup-banner-copy strong { display:block; font-size:14px; color:#6b460f; }
-.setup-banner-copy p { margin:2px 0 0; font-size:12.5px; color:#7c5e2c; }
+.setup-banner-copy .ui-icon { margin-top:2px; color:var(--warn-ink); }
+.setup-banner-copy strong { display:block; font-size:14px; color:var(--warn-ink-strong); }
+.setup-banner-copy p { margin:2px 0 0; font-size:12.5px; color:var(--warn-ink-muted); }
 .page-head,.heading-group,.config-section-title { display:flex; align-items:center; gap:14px; }
 .page-head { border-bottom:1px solid var(--line); justify-content:space-between; flex-wrap:wrap; padding-bottom:16px; margin-bottom:24px; }
 .page-head h1 { font-size:22px; margin:0; }
@@ -223,7 +223,7 @@ async function openNewGateway() {
 .config-section-head { margin:0 0 16px; }
 .config-section-head h2 { margin:0; font-size:17px; }
 .config-section-head p { margin:4px 0 0; }
-.change-state { color:#865c1f; }
+.change-state { color:var(--warn-ink); }
 .role-workspace { display:grid; grid-template-columns:clamp(142px,12vw,212px) minmax(0,1fr); gap:clamp(18px,1.7vw,32px); }
 .role-list,.section-index { display:flex; flex-direction:column; align-self:start; gap:4px; }
 .role-list h2,.section-index h2 { margin:0 10px 6px; font-size:12px; font-weight:500; color:var(--muted); }

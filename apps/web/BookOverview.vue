@@ -559,19 +559,19 @@ async function removeBook() {
   min-height: 30px;
 }
 .lock-toggle-btn.is-locked {
-  background: #fdf3e1;
-  border-color: #dfb975;
-  color: #8a5614;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
   font-weight: 600;
 }
 .lock-toggle-btn.is-locked:hover {
-  background: #f9e6c3;
-  border-color: #cfa050;
+  background: var(--warn-bg-hover);
+  border-color: var(--warn-dot);
 }
 .cover-util-sep {
   width: 1px;
   height: 16px;
-  background: rgba(35, 62, 82, 0.18);
+  background: var(--cover-sep);
   margin: 0 2px;
 }
 .cover-current-hint {
@@ -590,19 +590,19 @@ async function removeBook() {
   padding: 12px 15px;
   border-radius: 11px;
   border: 1px solid var(--line);
-  background: var(--sheet, #fff);
+  background: var(--sheet);
 }
 .next-step-card[data-tone='warn'] {
-  border-color: #dfb975;
-  background: #fefaf0;
+  border-color: var(--warn-border);
+  background: var(--warn-soft-bg);
 }
 .next-step-card[data-tone='info'] {
-  border-color: #c2d4e0;
-  background: #f5f9fc;
+  border-color: var(--info-border);
+  background: var(--info-soft-bg);
 }
 .next-step-card[data-tone='ready'] {
-  border-color: #c2dfd0;
-  background: #f4faf6;
+  border-color: var(--ok-border);
+  background: var(--ok-soft-bg);
 }
 .next-step-icon {
   width: 34px;
@@ -615,12 +615,12 @@ async function removeBook() {
   color: var(--accent);
 }
 .next-step-card[data-tone='warn'] .next-step-icon {
-  background: #f9e9c5;
-  color: #8a5a14;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .next-step-card[data-tone='ready'] .next-step-icon {
-  background: #e2f0e8;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .next-step-copy {
   flex: 1;
@@ -645,12 +645,12 @@ async function removeBook() {
 }
 .book-cover {
   padding: clamp(22px, 3vw, 44px);
-  border: 1px solid #d4cab8;
+  border: 1px solid var(--cover-border);
   border-radius: 14px;
   background:
-    linear-gradient(100deg, rgba(247, 243, 234, 0.94) 0%, rgba(242, 237, 227, 0.8) 54%, rgba(235, 229, 218, 0.35) 100%),
+    var(--cover-overlay),
     url('./art/book-pages.webp') center right / cover no-repeat;
-  color: #1f2d38;
+  color: var(--cover-ink);
 }
 .cover-top {
   display: flex;
@@ -664,8 +664,8 @@ async function removeBook() {
   font-size: 12px;
   padding: 2px 10px;
   border-radius: 99px;
-  background: rgba(35, 62, 82, 0.12);
-  color: #233e52;
+  background: var(--cover-pill-bg);
+  color: var(--cover-pill-ink);
   font-weight: 600;
 }
 .cover-utils {
@@ -683,12 +683,12 @@ async function removeBook() {
   border-radius: 6px;
   font-size: 12px;
   text-decoration: none;
-  color: #233e52;
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(35, 62, 82, 0.2);
+  color: var(--cover-pill-ink);
+  background: var(--cover-ghost-bg);
+  border: 1px solid var(--cover-ghost-border);
 }
 .ghost-btn:hover {
-  background: rgba(255, 255, 255, 0.94);
+  background: var(--cover-ghost-hover);
 }
 .ghost-btn.solid {
   font-size: 0.89rem;
@@ -732,12 +732,12 @@ async function removeBook() {
   margin: 10px 0 0;
   font-size: 14px;
   line-height: 1.65;
-  color: #424f5a;
+  color: var(--cover-muted);
 }
 .book-counts {
   margin: 10px 0 16px;
   font-size: 13px;
-  color: #41515e;
+  color: var(--cover-muted);
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -756,13 +756,13 @@ async function removeBook() {
 }
 .target-track {
   height: 6px;
-  background: rgba(35, 62, 82, 0.14);
+  background: var(--cover-track);
   border-radius: 99px;
   overflow: hidden;
 }
 .target-fill {
   height: 100%;
-  background: #233e52;
+  background: var(--cover-fill);
 }
 .cover-actions,
 .section-bar,
@@ -779,11 +779,11 @@ async function removeBook() {
   display: contents;
 }
 .cover-actions .primary {
-  background: #213c50;
-  border-color: #213c50;
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
 }
 .cover-actions small {
-  color: #3a4f5e;
+  color: var(--cover-muted);
   overflow-wrap: anywhere;
 }
 .meta-editor {
@@ -791,9 +791,9 @@ async function removeBook() {
 }
 .danger-btn {
   margin-left: auto;
-  color: #933126;
-  border-color: #e4bdb8;
-  background: #fdf4f3;
+  color: var(--err-ink);
+  border-color: var(--err-border);
+  background: var(--err-soft-bg);
 }
 .asset-kpi-strip {
   display: grid;
@@ -806,18 +806,18 @@ async function removeBook() {
   align-items: center;
   gap: 12px;
   padding: 13px 16px;
-  background: var(--sheet, #fff);
+  background: var(--sheet);
   border: 1px solid var(--line);
   border-radius: 11px;
   text-align: left;
 }
 .kpi-card:hover {
   border-color: var(--accent);
-  background: #faf7f1;
+  background: var(--hover-soft);
 }
 .kpi-card.alert {
-  border-color: #dfb975;
-  background: #fefaf0;
+  border-color: var(--warn-border);
+  background: var(--warn-soft-bg);
 }
 .kpi-icon {
   width: 36px;
@@ -830,8 +830,8 @@ async function removeBook() {
   flex: none;
 }
 .kpi-card.alert .kpi-icon {
-  background: #f9e9c5;
-  color: #8a5a14;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .kpi-card strong {
   display: block;
@@ -880,7 +880,7 @@ async function removeBook() {
 .volume-group summary {
   padding: 10px 18px;
   background: var(--paper);
-  color: #3f474e;
+  color: var(--ink-soft);
   font-size: 13px;
   font-weight: 600;
   overflow-wrap: anywhere;
@@ -909,7 +909,7 @@ async function removeBook() {
 }
 .contents-row:hover,
 .resources button:hover {
-  background: #f7f4ed;
+  background: var(--hover-soft);
 }
 .chapter-line {
   display: flex;
@@ -946,16 +946,16 @@ async function removeBook() {
   padding: 5px;
 }
 .del-link:hover {
-  color: #933126;
-  background: #fae8e6;
+  color: var(--err-ink);
+  background: var(--err-bg);
 }
 .chapter-line + .chapter-line,
 .resources button + button {
-  border-top: 1px solid #eeeae1;
+  border-top: 1px solid var(--line-soft);
 }
 .contents-row .ui-icon,
 .resources button > span:last-child {
-  color: #7c776e;
+  color: var(--muted);
 }
 .contents footer {
   padding: 12px 18px;
@@ -1059,9 +1059,9 @@ async function removeBook() {
     align-items: center;
     padding: 2px 8px;
     border-radius: 6px;
-    background: rgba(35, 62, 82, 0.08);
+    background: var(--cover-pill-bg);
     font-size: 11.5px;
-    color: #2f4657;
+    color: var(--cover-pill-ink);
   }
   .target-bar {
     max-width: 100%;
@@ -1111,7 +1111,7 @@ async function removeBook() {
   .cover-current-hint {
     margin: 0;
     font-size: 12px;
-    color: #415564;
+    color: var(--cover-muted);
     text-align: center;
   }
   .next-step-strip {

@@ -289,8 +289,8 @@ async function remove(entry: LoreEntry) {
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .lore-card.is-clickable:hover {
-  border-color: #b7cad7;
-  box-shadow: 0 6px 18px rgba(36, 75, 102, 0.08);
+  border-color: var(--info-border);
+  box-shadow: var(--shadow-card-hover);
 }
 .lore-card header {
   padding: 12px 14px 6px 16px;
@@ -330,28 +330,28 @@ async function remove(entry: LoreEntry) {
   font-weight: 600;
 }
 .cat-badge {
-  background: #e6eef3;
-  color: #244861;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .cat-badge[data-cat='plot'] {
-  background: #f5eadb;
-  color: #825317;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 .cat-badge[data-cat='item'] {
-  background: #e4f1ea;
-  color: #1f5c41;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
 }
 .cat-badge[data-cat='faction'] {
-  background: #ece7f5;
-  color: #4f3a7d;
+  background: var(--purple-bg);
+  color: var(--purple-ink);
 }
 .vis-badge[data-vis='public'] {
-  background: #eef2ee;
-  color: #365947;
+  background: var(--ok-soft-bg);
+  color: var(--ok-ink);
 }
 .vis-badge[data-vis='secret'] {
-  background: #fae8e6;
-  color: #933126;
+  background: var(--err-bg);
+  color: var(--err-ink);
 }
 .mini-tag {
   font-size: 11px;
@@ -361,8 +361,8 @@ async function remove(entry: LoreEntry) {
   color: var(--muted);
 }
 .mini-tag.person {
-  background: #e8eef3;
-  color: #2c4e66;
+  background: var(--info-bg);
+  color: var(--info-ink);
 }
 .chip-field {
   display: grid;
@@ -383,9 +383,9 @@ async function remove(entry: LoreEntry) {
   padding: 4px 11px;
 }
 .chip.selected {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
 }
 @media (max-width: 700px) {
   .lore-vault {

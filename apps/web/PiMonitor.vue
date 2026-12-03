@@ -144,8 +144,8 @@ const protocolLabel = computed(() => {
   margin: 8px 0 10px;
 }
 .pi-monitor[data-active='true'] {
-  border-color: #b7cad7;
-  background: #f5f9fc;
+  border-color: var(--info-border);
+  background: var(--info-soft-bg);
 }
 .pi-mon-head {
   width: 100%;
@@ -159,25 +159,25 @@ const protocolLabel = computed(() => {
   text-align: left;
 }
 .pi-mon-head:hover {
-  background: rgba(36, 75, 102, 0.05);
+  background: var(--hover-soft);
 }
 .pi-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   flex: none;
-  background: #9e9689;
+  background: var(--muted-weak);
 }
 .pi-monitor[data-active='true'] .pi-dot {
-  background: #244b66;
-  box-shadow: 0 0 0 3px rgba(36, 75, 102, 0.18);
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--info-ring);
   animation: pi-pulse 1.5s ease-in-out infinite;
 }
 .pi-dot[data-phase='done'] {
-  background: #2e6b54;
+  background: var(--ok-dot);
 }
 .pi-dot[data-phase='failed'] {
-  background: #9c362b;
+  background: var(--err-dot);
 }
 @keyframes pi-pulse {
   0%,
@@ -250,7 +250,7 @@ const protocolLabel = computed(() => {
   padding: 8px 10px;
   border-radius: 7px;
   background: var(--paper);
-  border: 1px dashed #d3cab9;
+  border: 1px dashed var(--line-dashed);
 }
 .pi-thinking-box small {
   display: block;
@@ -288,14 +288,14 @@ const protocolLabel = computed(() => {
   font-family: 'IBM Plex Mono', ui-monospace, monospace;
 }
 .pi-events li[data-kind='error'] span {
-  color: #9c362b;
+  color: var(--err-ink);
 }
 .pi-events li[data-kind='done'] span {
-  color: #1f5c41;
+  color: var(--ok-ink);
   font-weight: 600;
 }
 .pi-events li[data-kind='repair'] span,
 .pi-events li[data-kind='retry'] span {
-  color: #8a5a14;
+  color: var(--warn-ink);
 }
 </style>

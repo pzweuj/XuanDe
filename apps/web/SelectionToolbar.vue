@@ -116,10 +116,10 @@ function submitAnnotate() {
   max-width: min(calc(100% - 16px), 460px);
   padding: 5px 6px;
   border-radius: 10px;
-  border: 1px solid #c9c0b1;
-  background: var(--sheet, #fdfcf9);
-  color: var(--ink, #1f1d1a);
-  box-shadow: 0 8px 24px rgba(24, 21, 16, 0.14);
+  border: 1px solid var(--line-strong);
+  background: var(--sheet);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
   transition: opacity 0.12s ease;
 }
 .selection-toolbar.place-below {
@@ -155,13 +155,13 @@ function submitAnnotate() {
   height: 13px;
 }
 .st-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
 }
 .st-primary:hover:not(:disabled) {
-  background: #2f516c;
-  color: #fff;
+  background: var(--primary-hover);
+  color: var(--primary-ink);
 }
 .st-icon-only {
   padding: 4px 6px;
