@@ -365,6 +365,7 @@ export interface RunAgentOptions<T = string> {
   tools?: AgentTool<any>[]
   maxTurns?: number
   allowEmptyWithTools?: boolean
+  allowRetryWithTools?: boolean
   shouldStopAfterTools?: () => boolean
   retryBackoffMs?: number[]
   onToolEvent?: (evt: {
@@ -441,10 +442,13 @@ export function systemText(
   return sections.join('\n\n')
 }
 
-function summarizeToolResult(result: any): string {
-  const first = result?.content?.find((c: any) => c?.type === 'text')?.text
-  if (!first) return ''
-  return String(first).replace(/\s+/g, ' ').slice(0, 140)
+function extractToolResultText(result: any): string {
+  const parts = Array.isArray(result?.content)
+    ? result.content
+        .filter((c: any) => c?.type === 'text' && typeof c.text === 'string' && c.text.trim())
+        .map((c: any) => String(c.text).replace(/\s+/g, ' ').trim())
+    : []
+  return parts.join(' ')
 }
 
 export async function runAgent<T = string>(
@@ -498,6 +502,7 @@ export async function runAgent<T = string>(
   let loggedThinking = false
   let loggedStreaming = false
   const toolTrace: ToolTraceItem[] = []
+  const toolEvidence: Array<{ toolName: string; args: unknown; text: string; isError: boolean }> = []
   const pendingArgs = new Map<string, unknown>()
   let repairing = false
   let usage = emptyUsage()
@@ -665,7 +670,8 @@ export async function runAgent<T = string>(
     } else if (event.type === 'tool_execution_end') {
       const args = pendingArgs.get(event.toolCallId)
       pendingArgs.delete(event.toolCallId)
-      const summary = summarizeToolResult(event.result)
+      const fullText = extractToolResultText(event.result)
+      const summary = fullText.slice(0, 140)
       toolTrace.push({
         toolName: event.toolName,
         args,
@@ -673,6 +679,14 @@ export async function runAgent<T = string>(
         isError: event.isError,
         durationMs: event.durationMs,
       })
+      if (fullText) {
+        toolEvidence.push({
+          toolName: event.toolName,
+          args,
+          text: fullText.slice(0, 1500),
+          isError: event.isError,
+        })
+      }
       options.onToolEvent?.({
         phase: 'end',
         toolName: event.toolName,
@@ -691,11 +705,11 @@ export async function runAgent<T = string>(
   bounded.addEventListener('abort', stop, { once: true })
 
   const isTransientNetErr = (msg: string) =>
-    /UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|Body Timeout Error|Headers Timeout Error|Connect Timeout Error|Socket idle timeout|Premature close|stream ended without a stop reason|stream aborted|request was aborted|\baborted\b|Connection error|AggregateError|other side closed|terminated|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EPIPE|ERR_STREAM_PREMATURE_CLOSE|fetch failed|socket hang up/i.test(
+    /UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|Body Timeout Error|Headers Timeout Error|Connect Timeout Error|Socket idle timeout|Premature close|stream ended without a stop reason|stream ended without finish_reason|upstream stream closed|closed before \[DONE\]|stream closed|finish_reason:\s*network_error|unexpected EOF|incomplete chunked|upstream\s+(?:closed|reset|timeout|timed out|disconnected|error|unavailable)|bad gateway|service unavailable|gateway timeout|overloaded_error|(?:HTTP|status|code|error)\s*[:=]?\s*(?:502|503|504|520|522|524)\b|\b(?:502|503|504|520|522|524)\s+(?:bad gateway|service unavailable|gateway timeout|error)|stream aborted|request was aborted|\baborted\b|Connection error|AggregateError|other side closed|terminated|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EPIPE|ERR_STREAM_PREMATURE_CLOSE|fetch failed|socket hang up/i.test(
       msg,
     )
   const isBareAbortErr = (msg: string) =>
-    /^(aborted|request was aborted\.?|the operation was aborted\.?|upstream response stream aborted.*)$/i.test(
+    /^(aborted|request was aborted\.?|the operation was aborted\.?|upstream response stream aborted.*|upstream stream closed.*|stream closed before \[DONE\].*|stream ended without finish_reason.*)$/i.test(
       msg.trim(),
     )
   const isUnsupportedReasoningErr = (msg: string) =>
@@ -715,6 +729,17 @@ export async function runAgent<T = string>(
     agent.state.model = config.protocol === 'chat' ? cm : rm
   }
 
+  const resetAgentSession = () => {
+    agent.reset()
+    turns = 0
+    turnText = ''
+    lastStopReason = ''
+    hadThinking = false
+    turnThinkingChars = 0
+    turnOutputChars = 0
+    turnToolCalled = false
+  }
+
   const nextLowerThinking = (level: ThinkingLevel): ThinkingLevel => {
     if (level === 'high' || level === 'medium') return 'low'
     return 'off'
@@ -727,13 +752,26 @@ export async function runAgent<T = string>(
   }
 
   const formatToolEvidenceNote = () => {
-    if (!toolTrace.length) return ''
-    const lines = toolTrace
-      .filter((t) => !t.isError && t.summary)
-      .slice(-12)
-      .map((t) => `- ${t.toolName}: ${t.summary}`)
-    if (!lines.length) return ''
-    return `\n\n【前序只读查证摘要（已核实，无需重复调用工具）】\n${lines.join('\n').slice(0, 3000)}`
+    if (!toolEvidence.length) return ''
+    const okItems = toolEvidence.filter((t) => !t.isError && t.text)
+    const source = okItems.length ? okItems : toolEvidence.filter((t) => t.text)
+    if (!source.length) return ''
+    const blocks: string[] = []
+    let total = 0
+    for (const item of source.slice(-16)) {
+      let argSnippet = ''
+      try {
+        const s = JSON.stringify(item.args)
+        if (s && s !== '{}') argSnippet = `(${s.slice(0, 120)})`
+      } catch {}
+      const prefix = item.isError ? '[失败] ' : ''
+      const line = `- ${prefix}${item.toolName}${argSnippet}: ${item.text}`
+      if (total + line.length > 8000 && blocks.length > 0) break
+      blocks.push(line)
+      total += line.length
+    }
+    if (!blocks.length) return ''
+    return `\n\n【前序只读查证摘要（已核实，无需重复调用工具）】\n${blocks.join('\n')}`
   }
 
   const sanitizeKey = (msg: string) => (config.key ? msg.replaceAll(config.key, '***') : msg)
@@ -800,8 +838,10 @@ export async function runAgent<T = string>(
                 ? `思考字数超过止损上限（${turnThinkingChars.toLocaleString()} 字），已重置并切换极简直出重试`
                 : `思考字数超过止损上限（${turnThinkingChars.toLocaleString()} 字），已自动降级思考（${prevThinking} → off）并重试`,
           })
-          agent.reset()
-          const base = retryOpts.resetFallbackPrompt ?? initialPrompt
+          resetAgentSession()
+          const base =
+            retryOpts.resetFallbackPrompt ??
+            (toolEvidence.length > 0 ? input + formatToolEvidenceNote() : initialPrompt)
           currentPrompt =
             base +
             '\n\n【紧急止损指令】上一轮内部思考过长已被自动中断。严禁长篇推演或逐句复述原文，请直接调用提交工具或立即输出最精炼的合法紧凑 JSON（仅保留最核心的显著变化）。'
@@ -817,8 +857,12 @@ export async function runAgent<T = string>(
         !bounded.aborted &&
         Boolean(promptErr) &&
         !hasStreamedToCaller &&
-        (retryOpts.allowRetryWithTools || toolTrace.length === 0)
+        (retryOpts.allowRetryWithTools || options.allowRetryWithTools || toolTrace.length === 0)
       if (!canRetry) break
+
+      const nextResetPrompt = () =>
+        retryOpts.resetFallbackPrompt ??
+        (toolEvidence.length > 0 ? input + formatToolEvidenceNote() : initialPrompt)
 
       const errMsg = promptErr
       if (agent.state.tools.length > 0 && isUnsupportedToolsErr(errMsg)) {
@@ -828,8 +872,8 @@ export async function runAgent<T = string>(
           kind: 'retry',
           text: '当前网关或模型不支持工具调用，自动切换为纯文本 JSON 输出重试',
         })
-        agent.reset()
-        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        resetAgentSession()
+        currentPrompt = nextResetPrompt()
         continue
       }
       if (activeThinking !== 'off' && isUnsupportedReasoningErr(errMsg)) {
@@ -844,8 +888,8 @@ export async function runAgent<T = string>(
               ? '当前模型不支持 minimal 思考强度，自动切换为 low 强度重试'
               : `当前网关或模型不支持 ${prevThinking} 思考参数，自动降级为默认模式重试`,
         })
-        agent.reset()
-        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        resetAgentSession()
+        currentPrompt = nextResetPrompt()
         continue
       }
       if (activeMaxTokens > 8192 && isMaxTokensLimitErr(errMsg)) {
@@ -856,8 +900,8 @@ export async function runAgent<T = string>(
           kind: 'retry',
           text: `上游网关限制输出上限，自动将 maxTokens 降至 ${activeMaxTokens} 后重试`,
         })
-        agent.reset()
-        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        resetAgentSession()
+        currentPrompt = nextResetPrompt()
         continue
       }
       if (isTransientNetErr(errMsg)) {
@@ -867,9 +911,10 @@ export async function runAgent<T = string>(
           kind: 'retry',
           text: `检测到网络连接异常（${sanitizeKey(errMsg).slice(0, 80)}），${Math.max(1, Math.round(backoffMs / 1000))} 秒后进行第 ${attempt + 1}/3 次自动重试`,
         })
-        agent.reset()
-        if (retryOpts.resetFallbackPrompt) currentPrompt = retryOpts.resetFallbackPrompt
+        resetAgentSession()
+        currentPrompt = nextResetPrompt()
         await new Promise((r) => setTimeout(r, backoffMs))
+        if (bounded.aborted) break
         continue
       }
       break
@@ -884,6 +929,41 @@ export async function runAgent<T = string>(
       text: `发起 Pi 会话 · ${config.model}（思考强度 ${activeThinking} · 上限 ${activeMaxTokens} tok · 超时 ${timeoutSec}s）`,
     })
     await runPromptWithRetry(input)
+
+    // Tool-use exhaustion or empty toolUse recovery:
+    // 1) Model kept calling tools up to maxTurns so finishTurn stopped right after tool execution
+    //    without giving the model a final synthesis turn (stopReason === 'toolUse', turnText === '');
+    // 2) Upstream gateway/model emitted finish_reason='tool_calls' with missing/malformed tool_calls
+    //    so zero tools ran and no text was emitted;
+    // 3) Tools ran, then the final turn ended with empty text (non-length).
+    if (
+      !options.shouldStopAfterTools?.() &&
+      !turnText.trim() &&
+      !(options.allowEmptyWithTools && toolTrace.length > 0) &&
+      (lastStopReason === 'toolUse' || (toolTrace.length > 0 && lastStopReason !== 'length'))
+    ) {
+      const prevStop = lastStopReason
+      const hadTools = toolTrace.length > 0
+      agent.state.tools = []
+      resetAgentSession()
+      emitProgress('repairing', true, {
+        at: Date.now(),
+        kind: 'repair',
+        text: hadTools
+          ? `工具调用已结束但尚未输出正文（已调用 ${toolTrace.length} 次 · stop=${prevStop || 'unknown'}），已汇总查证结果并切换为直出模式`
+          : `模型返回空工具调用（${prevStop || 'toolUse'}），已关闭工具并切换为纯文本/JSON 直出重试`,
+      })
+      const finalizePrompt = hadTools
+        ? input +
+          formatToolEvidenceNote() +
+          '\n\n【重要收敛指令】前序工具查证/调用已全部完成，当前已关闭工具调用，严禁再尝试调用任何工具。请直接综合上述已查证结果，立即输出最终要求的完整正文或严格合法紧凑 JSON。'
+        : input +
+          '\n\n【重要重试指令】上一轮工具调用未产生有效执行结果（toolUse），当前已关闭工具调用。严禁再尝试调用任何工具，请直接基于已有上下文输出最终要求的完整正文或严格合法紧凑 JSON。'
+      await runPromptWithRetry(finalizePrompt, {
+        resetFallbackPrompt: finalizePrompt,
+        allowRetryWithTools: true,
+      })
+    }
 
     // Reasoning consumed the entire output budget before emitting text.
     // Reset the session to discard the truncated huge reasoning block, step down thinking
@@ -907,8 +987,8 @@ export async function runAgent<T = string>(
             ? '思考耗尽输出预算，已重置上下文并精简思考指令后重试'
             : `思考耗尽输出预算，已重置上下文并降级思考强度（${prevThinking} → ${activeThinking}）后重试`,
       })
-      agent.reset()
       agent.state.tools = []
+      resetAgentSession()
       const retryPrompt =
         input +
         formatToolEvidenceNote() +
@@ -964,14 +1044,15 @@ export async function runAgent<T = string>(
           '请严格仅输出一个完整闭合的合法纯 JSON，禁止使用 ```json 代码块，禁止附带任何解释文字，确保字符串内换行已转义为 \\n 且无尾逗号。'
 
         if (wasTruncated || repairPass === 2) {
+          const prevStop = lastStopReason
           activeThinking = 'off'
           syncAgentModel()
-          agent.reset()
+          resetAgentSession()
           emitProgress('repairing', true, {
             at: Date.now(),
             kind: 'repair',
             text: wasTruncated
-              ? `输出已达长度上限被截断（${prevLen} 字 / stop=${lastStopReason || 'unknown'}），已关闭思考并精简重试（第 ${repairPass}/2 次）`
+              ? `输出已达长度上限被截断（${prevLen} 字 / stop=${prevStop || 'unknown'}），已关闭思考并精简重试（第 ${repairPass}/2 次）`
               : `首次自修复仍未通过，已切换纯净模式重新生成合法 JSON（第 ${repairPass}/2 次）`,
           })
           await runPromptWithRetry(cleanRetryPrompt, {

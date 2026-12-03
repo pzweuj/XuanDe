@@ -470,3 +470,176 @@ test('归档防超长报错、结构化工具单轮直出与思考字数止损�
   assert.equal(facts.length, 1)
   assert.equal(facts[0].key, '打制出燧石薄片')
 })
+
+test('runAgent 工具轮次耗尽(toolUse)、空 toolUse 与 upstream stream closed before [DONE] 自动恢复', async (t) => {
+  const sendToolCallSse = (res: http.ServerResponse, id: string, name: string, args: Record<string, unknown>) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-tc',
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id,
+                    type: 'function',
+                    function: { name, arguments: JSON.stringify(args) },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }) +
+        '\n\n',
+    )
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-tc',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        }) +
+        '\n\n',
+    )
+    res.write('data: [DONE]\n\n')
+    res.end()
+  }
+
+  const researchTool = {
+    name: 'lookup_note',
+    label: '查询设定',
+    description: '查询设定笔记',
+    parameters: {
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      required: ['q'],
+    } as any,
+    execute: async (_id: string, params: { q: string }) => ({
+      content: [{ type: 'text' as const, text: `查证结果(${params.q})：沈砚左手虎口有旧箭伤，三年前在北境留存。` }],
+      details: {},
+    }),
+  }
+
+  // Case 1: Model keeps calling tools until maxTurns is reached -> automatic tool-less synthesis pass
+  let c1Calls = 0
+  let c1FinalBody: any = null
+  const gw1 = await startFlakyGateway((body, _attempt, _req, res) => {
+    c1Calls++
+    if (c1Calls <= 2) {
+      sendToolCallSse(res, `call_${c1Calls}`, 'lookup_note', { q: `条目${c1Calls}` })
+      return
+    }
+    c1FinalBody = body
+    sendChatSse(res, JSON.stringify([{ pov: '沈砚', goal: '核实北境旧箭伤线索' }]))
+  })
+  t.after(() => gw1.close())
+
+  const r1 = await runAgent(
+    { id: 'm1', name: 'planner', model: 'test-model', prompt: '', protocol: 'chat', url: gw1.url, key: 'k' },
+    '策划系统提示',
+    '请根据小纲编译分场单',
+    AbortSignal.timeout(10000),
+    {
+      tools: [researchTool],
+      maxTurns: 2,
+      allowRetryWithTools: true,
+      retryBackoffMs: [10, 10, 10],
+      validate: (txt) => JSON.parse(txt),
+    },
+  )
+  assert.equal(c1Calls, 3, '达到 maxTurns 后应自动触发第 3 轮无工具收敛直出')
+  assert.equal(c1FinalBody.tools, undefined, '收敛直出轮次不应再携带 tools')
+  const finalUserMsg = JSON.stringify(c1FinalBody.messages)
+  assert.ok(finalUserMsg.includes('沈砚左手虎口有旧箭伤'), '收敛直出应保留前序工具查证的完整证据')
+  assert.equal(r1.toolTrace.length, 2)
+  assert.equal(r1.data[0].pov, '沈砚')
+
+  // Case 2: Gateway returns finish_reason="tool_calls" with empty tool_calls -> automatic tool-less retry
+  let c2Calls = 0
+  let c2SecondBody: any = null
+  const gw2 = await startFlakyGateway((body, _attempt, _req, res) => {
+    c2Calls++
+    if (c2Calls === 1) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            id: 'chatcmpl-empty-tc',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: 'tool_calls' }],
+          }) +
+          '\n\n',
+      )
+      res.write('data: [DONE]\n\n')
+      res.end()
+      return
+    }
+    c2SecondBody = body
+    sendChatSse(res, JSON.stringify([{ pov: '林舟', goal: '推进主线' }]))
+  })
+  t.after(() => gw2.close())
+
+  const r2 = await runAgent(
+    { id: 'm2', name: 'planner', model: 'test-model', prompt: '', protocol: 'chat', url: gw2.url, key: 'k' },
+    '策划系统提示',
+    '请根据小纲编译分场单',
+    AbortSignal.timeout(10000),
+    {
+      tools: [researchTool],
+      maxTurns: 4,
+      allowRetryWithTools: true,
+      retryBackoffMs: [10, 10, 10],
+      validate: (txt) => JSON.parse(txt),
+    },
+  )
+  assert.equal(c2Calls, 2, '空 toolUse 应自动关闭工具并直出重试')
+  assert.equal(c2SecondBody.tools, undefined)
+  assert.equal(r2.data[0].pov, '林舟')
+
+  // Case 3: upstream stream closed before [DONE] after a read-only tool already executed -> retries with evidence & succeeds
+  let c3Calls = 0
+  let c3RetryBody: any = null
+  const gw3 = await startFlakyGateway((body, _attempt, _req, res) => {
+    c3Calls++
+    if (c3Calls === 1) {
+      sendToolCallSse(res, 'call_pre_drop', 'lookup_note', { q: '北境' })
+      return
+    }
+    if (c3Calls === 2) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      res.write('data: ' + JSON.stringify({ error: { message: 'upstream stream closed before [DONE]' } }) + '\n\n')
+      res.end()
+      return
+    }
+    c3RetryBody = body
+    sendChatSse(res, JSON.stringify([{ pov: '沈砚', goal: '从断流重试中恢复分场' }]))
+  })
+  t.after(() => gw3.close())
+
+  const r3 = await runAgent(
+    { id: 'm3', name: 'planner', model: 'test-model', prompt: '', protocol: 'chat', url: gw3.url, key: 'k' },
+    '策划系统提示',
+    '请根据小纲编译分场单',
+    AbortSignal.timeout(10000),
+    {
+      tools: [researchTool],
+      maxTurns: 4,
+      allowRetryWithTools: true,
+      retryBackoffMs: [10, 10, 10],
+      validate: (txt) => JSON.parse(txt),
+    },
+  )
+  assert.equal(c3Calls, 3, '工具调用后遇 upstream stream closed before [DONE] 应自动重试恢复')
+  assert.ok(
+    JSON.stringify(c3RetryBody.messages).includes('沈砚左手虎口有旧箭伤'),
+    '断流重试应携带前序只读查证摘要',
+  )
+  assert.equal(r3.data[0].goal, '从断流重试中恢复分场')
+})

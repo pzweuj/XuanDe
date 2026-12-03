@@ -183,6 +183,7 @@ export class Orchestrator {
       maxThinkingLevel?: ThinkingLevel
       maxThinkingChars?: number
       allowEmptyWithTools?: boolean
+      allowRetryWithTools?: boolean
       shouldStopAfterTools?: () => boolean
       alreadySanitized?: boolean
       delta?: (chunk: string) => void
@@ -323,6 +324,7 @@ export class Orchestrator {
         tools: isEphemeralWriter ? [] : opts.tools,
         maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
         allowEmptyWithTools: opts.allowEmptyWithTools,
+        allowRetryWithTools: opts.allowRetryWithTools,
         shouldStopAfterTools: opts.shouldStopAfterTools,
         validate: opts.validate,
         onActivity: (evt) => {
@@ -510,6 +512,7 @@ export class Orchestrator {
       const { data } = await this.invokeRole(book, cid, role, payload, signal, {
         ctx,
         tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+        allowRetryWithTools: role === 'continuity',
         maxTokens: isChunked ? 16384 : undefined,
         validate: (t) => reviewReportSchema.parse(jsonResult(t)),
       })
@@ -738,6 +741,7 @@ export class Orchestrator {
           const { data: rawPlan } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
             ctx,
             tools: buildResearchTools(book, cid, 'all'),
+            allowRetryWithTools: true,
             validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
           })
 
@@ -1975,6 +1979,7 @@ export class Orchestrator {
                 tools: [bundleTool, segOnlyTool],
                 maxTurns: 2,
                 allowEmptyWithTools: true,
+                allowRetryWithTools: true,
                 shouldStopAfterTools: () => toolOutcome !== null,
                 validate: (t) => toolOutcome ?? parseSinglePassRaw(jsonResult(t)),
               },
@@ -2026,6 +2031,7 @@ export class Orchestrator {
                 tools: [segTool],
                 maxTurns: 2,
                 allowEmptyWithTools: true,
+                allowRetryWithTools: true,
                 shouldStopAfterTools: () => toolSegs !== null,
                 validate: (t) => toolSegs ?? resolveArchiveSegments(text, parseArchiveSegments(jsonResult(t))),
               },
@@ -2132,6 +2138,7 @@ export class Orchestrator {
                     tools: [extractTool],
                     maxTurns: 2,
                     allowEmptyWithTools: true,
+                    allowRetryWithTools: true,
                     shouldStopAfterTools: () => toolResult !== null,
                     validate: (t) => {
                       if (toolResult) return toolResult

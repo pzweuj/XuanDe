@@ -584,6 +584,7 @@ export class Jobs {
         tools?: AgentTool<any>[]
         validate?: (text: string) => T
         allowEmptyWithTools?: boolean
+        allowRetryWithTools?: boolean
         shouldStopAfterTools?: () => boolean
         maxTurns?: number
         maxTokens?: number
@@ -694,6 +695,7 @@ export class Jobs {
               tools: isEphemeralWriter ? [] : opts.tools,
               maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
               allowEmptyWithTools: opts.allowEmptyWithTools,
+              allowRetryWithTools: opts.allowRetryWithTools,
               shouldStopAfterTools: opts.shouldStopAfterTools,
               validate: opts.validate,
               onActivity: (evt) => {
@@ -784,6 +786,7 @@ export class Jobs {
         }),
         {
           tools: buildResearchTools(book, cid, 'all'),
+          allowRetryWithTools: true,
           validate: (t) => decisionSchema.parse(jsonResult(t)),
         },
       )
@@ -1107,6 +1110,7 @@ export class Jobs {
             tools: [bundleTool, segOnlyTool],
             maxTurns: 2,
             allowEmptyWithTools: true,
+            allowRetryWithTools: true,
             shouldStopAfterTools: () => toolOutcome !== null,
             validate: (t) => toolOutcome ?? parseSinglePassRaw(jsonResult(t)),
           },
@@ -1150,6 +1154,7 @@ export class Jobs {
             tools: [segTool],
             maxTurns: 2,
             allowEmptyWithTools: true,
+            allowRetryWithTools: true,
             shouldStopAfterTools: () => toolSegs !== null,
             validate: (t) => toolSegs ?? resolveArchiveSegments(text, parseArchiveSegments(jsonResult(t))),
           },
@@ -1244,6 +1249,7 @@ export class Jobs {
                 tools: [extractTool],
                 maxTurns: 2,
                 allowEmptyWithTools: true,
+                allowRetryWithTools: true,
                 shouldStopAfterTools: () => toolResult !== null,
                 validate: (t) => {
                   if (toolResult) return toolResult
@@ -1437,6 +1443,7 @@ export class Jobs {
         payload.task = taskInstruction
         const { data: result } = await call(role, payload, {
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+          allowRetryWithTools: role === 'continuity',
           maxTokens: isChunked ? 16384 : undefined,
           validate: (t) => reports.parse(jsonResult(t)),
         })
