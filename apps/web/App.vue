@@ -2683,20 +2683,6 @@ function archiveRange() {
             </div>
           </div>
 
-          <div v-if="bookLocked && book" class="v2-locked-strip" role="status">
-            <UiIcon name="lock" />
-            <span>当前作品已锁定为只读模式，不可调整正文、分镜、批注或资产，仍可浏览与导出。</span>
-            <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="overview">前往导出</button>
-            <button
-              type="button"
-              class="v2-mini-btn v2-nowrap-btn"
-              :disabled="lockingBookId === book.id"
-              @click="toggleBookLock(book.id, false)"
-            >
-              <UiIcon name="unlock" />解锁
-            </button>
-          </div>
-
           <StoryboardEditor
             v-if="chapterMode === 'storyboard' && book"
             :book-id="book.id"
@@ -3069,24 +3055,6 @@ function archiveRange() {
           </div>
         </header>
 
-        <div
-          v-if="bookLocked && book && workPage !== '我的书架' && workPage !== '新建作品'"
-          class="v2-locked-strip v2-locked-strip-page"
-          role="status"
-        >
-          <UiIcon name="lock" />
-          <span>当前作品已锁定为只读模式：仅可浏览与导出，无法调整作品或文学资产。</span>
-          <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="overview">前往导出</button>
-          <button
-            type="button"
-            class="v2-mini-btn v2-nowrap-btn"
-            :disabled="lockingBookId === book.id"
-            @click="toggleBookLock(book.id, false)"
-          >
-            <UiIcon name="unlock" />解锁
-          </button>
-        </div>
-
         <form v-if="['新建作品', '新建章节', '重命名章节'].includes(workPage)" @submit.prevent="newItem">
           <label>
             {{ workPage === '新建作品' ? '书名' : '章名' }}
@@ -3265,8 +3233,7 @@ function archiveRange() {
               ></textarea>
               <small>
                 {{ countWords(formNotes[noteTab as keyof Notes]).toLocaleString() }} 字
-                <span v-if="bookLocked"> · 只读锁定</span>
-                <span v-else-if="notesChanged"> · 有未保存修改</span>
+                <span v-if="!bookLocked && notesChanged"> · 有未保存修改</span>
               </small>
             </div>
           </div>

@@ -586,37 +586,6 @@ small,
   width: 11px;
   height: 11px;
 }
-.v2-locked-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 7px 14px;
-  background: #fdf6e7;
-  border-bottom: 1px solid #e6c98e;
-  color: #7c4d12;
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-.v2-locked-strip .ui-icon {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-.v2-locked-strip > span {
-  flex: 1;
-  min-width: 180px;
-}
-.v2-locked-strip-page {
-  border: 1px solid #e6c98e;
-  border-radius: 9px;
-  margin-bottom: 14px;
-}
-.editor[data-paper-theme='night'] .v2-locked-strip {
-  background: #2c261b;
-  border-color: #63502d;
-  color: #e9c98a;
-}
 .cbc-meta {
   display: flex;
   align-items: center;

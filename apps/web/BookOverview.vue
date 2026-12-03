@@ -288,10 +288,7 @@ async function removeBook() {
   <section class="book-overview" aria-label="作品总览">
     <header class="book-cover">
       <div class="cover-top">
-        <div class="cover-pills">
-          <span v-if="book.meta?.genre" class="genre-pill">{{ book.meta.genre }}</span>
-          <span v-if="isLocked" class="locked-pill"><UiIcon name="lock" />已锁定 · 只读</span>
-        </div>
+        <span v-if="book.meta?.genre" class="genre-pill">{{ book.meta.genre }}</span>
         <div class="cover-utils">
           <button
             type="button"
@@ -299,10 +296,11 @@ async function removeBook() {
             :class="{ 'is-locked': isLocked }"
             :disabled="locking"
             :aria-pressed="isLocked"
+            :aria-label="isLocked ? '解锁作品' : '锁定作品'"
             :title="isLocked ? '点击解锁作品，恢复编辑与资产调整' : '锁定作品为只读模式，禁止修改作品与资产（仍可导出）'"
             @click="emit('toggleLock', !isLocked)"
           >
-            <UiIcon :name="isLocked ? 'lock' : 'unlock'" />{{ isLocked ? '已锁定' : '锁定作品' }}
+            <UiIcon :name="isLocked ? 'lock' : 'unlock'" />
           </button>
           <button
             type="button"
@@ -384,14 +382,6 @@ async function removeBook() {
         <small v-if="current" class="cover-current-hint">{{ current.volume }} · {{ current.title }}</small>
       </div>
     </header>
-
-    <div v-if="isLocked" class="book-locked-banner" role="status">
-      <UiIcon name="lock" />
-      <span>当前作品已锁定为只读模式：禁止修改作品信息、章节手稿、批注与文学资产，仍可正常浏览与导出。</span>
-      <button type="button" class="ghost-btn unlock-inline-btn" :disabled="locking" @click="emit('toggleLock', false)">
-        <UiIcon name="unlock" />解锁
-      </button>
-    </div>
 
     <section v-if="nextActions.length" class="next-step-strip" aria-label="下一步建议">
       <div
@@ -555,7 +545,6 @@ async function removeBook() {
   border-top: 1px solid var(--line);
 }
 .book-cover,
-.book-locked-banner,
 .meta-editor,
 .next-step-strip,
 .asset-kpi-strip,
@@ -563,27 +552,11 @@ async function removeBook() {
   max-width: 1480px;
   margin-inline: auto;
 }
-.cover-pills {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.locked-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 9px;
-  border-radius: 99px;
-  font-size: 11.5px;
-  font-weight: 600;
-  background: #fdf3e1;
-  color: #8a5614;
-  border: 1px solid #dfb975;
-}
-.locked-pill .ui-icon {
-  width: 12px;
-  height: 12px;
+.lock-toggle-btn {
+  justify-content: center;
+  padding: 5px 7px;
+  min-width: 30px;
+  min-height: 30px;
 }
 .lock-toggle-btn.is-locked {
   background: #fdf3e1;
@@ -594,39 +567,6 @@ async function removeBook() {
 .lock-toggle-btn.is-locked:hover {
   background: #f9e6c3;
   border-color: #cfa050;
-}
-.book-locked-banner {
-  margin-top: 12px;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid #e6c98e;
-  background: #fdf6e7;
-  color: #7c4d12;
-  font-size: 13px;
-  line-height: 1.5;
-}
-.book-locked-banner .ui-icon {
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
-.book-locked-banner > span {
-  flex: 1;
-  min-width: 0;
-}
-.unlock-inline-btn {
-  flex: none;
-  padding: 4px 10px;
-  font-size: 12px;
-  background: #fff;
-  border-color: #dfb975;
-  color: #7c4d12;
-}
-.unlock-inline-btn:hover {
-  background: #f9e6c3;
 }
 .cover-util-sep {
   width: 1px;
@@ -1083,6 +1023,10 @@ async function removeBook() {
     line-height: 1;
     white-space: nowrap;
     gap: 4px;
+  }
+  .cover-utils .lock-toggle-btn {
+    width: 30px;
+    padding: 0;
   }
   .cover-utils .ghost-btn .ui-icon {
     width: 13px;
