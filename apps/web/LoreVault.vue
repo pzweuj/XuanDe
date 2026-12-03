@@ -14,6 +14,7 @@ const props = defineProps<{
   bookId: string
   entries: LoreEntry[]
   characters: CharacterCard[]
+  readonly?: boolean
 }>()
 const emit = defineEmits<{
   saved: [entry: LoreEntry]
@@ -90,7 +91,7 @@ function toggleChar(name: string) {
 }
 
 async function save() {
-  if (!draft.value || saving.value) return
+  if (props.readonly || !draft.value || saving.value) return
   saving.value = true
   error.value = ''
   try {
@@ -117,6 +118,7 @@ function onCardClick(entry: LoreEntry, e: MouseEvent) {
 }
 
 async function remove(entry: LoreEntry) {
+  if (props.readonly) return
   if (!window.confirm(`确定删除词条「${entry.title}」？此操作不可撤销。`)) return
   await api(`/books/${props.bookId}/lore/${entry.id}`, 'DELETE')
   emit('deleted', entry.id)
@@ -125,8 +127,8 @@ async function remove(entry: LoreEntry) {
 <template>
   <section class="lore-vault" aria-label="词条百科">
     <form v-if="draft" class="entry-editor" @submit.prevent="save">
-      <h2>{{ draft.version ? '编辑词条' : '新增词条' }}</h2>
-      <fieldset :disabled="saving">
+      <h2>{{ readonly ? '查看词条（只读）' : draft.version ? '编辑词条' : '新增词条' }}</h2>
+      <fieldset :disabled="saving || readonly">
         <label>
           词条名称
           <input ref="titleField" v-model.trim="draft.title" maxlength="240" required placeholder="例如：黑水渡 / 青鸟社 / 潮历规则" />
@@ -176,11 +178,14 @@ async function remove(entry: LoreEntry) {
           </div>
         </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <div class="actions">
+        <div v-if="!readonly" class="actions">
           <button class="primary">保存词条</button>
           <button type="button" @click="draft = undefined">取消</button>
         </div>
       </fieldset>
+      <div v-if="readonly" class="actions" style="margin-top: 10px">
+        <button type="button" @click="draft = undefined">返回列表</button>
+      </div>
     </form>
     <template v-else>
       <div class="asset-toolbar">
@@ -200,6 +205,7 @@ async function remove(entry: LoreEntry) {
         <div class="asset-toolbar-right">
           <input v-model="query" class="search-input" type="search" placeholder="检索词条名、别名或内容…" aria-label="检索词条" />
           <button
+            v-if="!readonly"
             type="button"
             class="primary asset-create-btn"
             aria-label="新增词条"
@@ -246,8 +252,14 @@ async function remove(entry: LoreEntry) {
               🔒 {{ entry._meta.manualFields.length }}
             </span>
             <div class="entry-tools" @click.stop>
-              <button title="编辑词条" :aria-label="'编辑' + entry.title" @click="edit(entry)"><UiIcon name="write" /></button>
-              <button title="删除词条" :aria-label="'删除' + entry.title" @click="remove(entry)"><UiIcon name="trash" /></button>
+              <button
+                :title="readonly ? '查看词条' : '编辑词条'"
+                :aria-label="(readonly ? '查看' : '编辑') + entry.title"
+                @click="edit(entry)"
+              >
+                <UiIcon :name="readonly ? 'eye' : 'write'" />
+              </button>
+              <button v-if="!readonly" title="删除词条" :aria-label="'删除' + entry.title" @click="remove(entry)"><UiIcon name="trash" /></button>
             </div>
           </header>
           <h3>{{ entry.title }}</h3>

@@ -17,6 +17,7 @@ const props = defineProps<{
   storyboard?: ChapterStoryboard
   scenes: Scene[]
   generating?: boolean
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -223,6 +224,7 @@ async function saveAllAndGenerate() {
             <h4>本章小纲 · {{ chapterTitle }}</h4>
           </div>
           <button
+            v-if="!readonly"
             type="button"
             class="v2-mini-btn v2-nowrap-btn"
             :disabled="!outlineDirty || outlineSaving"
@@ -235,10 +237,11 @@ async function saveAllAndGenerate() {
           v-model="outlineText"
           class="v2-sb-outline-input"
           rows="12"
+          :readonly="readonly"
           placeholder="记录本章在全书中的核心事件、冲突推进与章末落点…"
           aria-label="分镜视图本章小纲"
-          @input="scheduleOutlineSave"
-          @blur="outlineDirty && saveOutline(true)"
+          @input="!readonly && scheduleOutlineSave()"
+          @blur="!readonly && outlineDirty && saveOutline(true)"
         />
 
         <div class="v2-machine-scenes">
@@ -270,7 +273,7 @@ async function saveAllAndGenerate() {
             <h4>导演分镜区</h4>
             <span class="v2-muted">专注想法、具体动作、台词与反转点（自动脱敏交接）</span>
           </div>
-          <div class="v2-sb-head-btns">
+          <div v-if="!readonly" class="v2-sb-head-btns">
             <button type="button" class="v2-mini-btn v2-nowrap-btn" :disabled="saving" @click="saveStoryboard(false)">
               <UiIcon name="save" />{{ saving ? '保存中…' : dirty ? '保存分镜' : '已保存' }}
             </button>
@@ -282,16 +285,17 @@ async function saveAllAndGenerate() {
           <textarea
             v-model="chapterIntent"
             rows="3"
+            :readonly="readonly"
             placeholder="例：压抑的雨夜试探氛围，重点写出主角不动声色套话的张力；本章绝不提前揭晓幕后真凶。"
             aria-label="本章核心想法"
-            @input="scheduleStoryboardSave"
-            @blur="dirty && saveStoryboard(true)"
+            @input="!readonly && scheduleStoryboardSave()"
+            @blur="!readonly && dirty && saveStoryboard(true)"
           />
         </label>
 
         <div class="v2-beats-header">
           <strong class="v2-beats-title">细节分镜卡片（{{ beats.length }} 条 · 必达 {{ mustHitCount }} 条）</strong>
-          <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="addBeat">
+          <button v-if="!readonly" type="button" class="v2-mini-btn v2-nowrap-btn" @click="addBeat">
             <UiIcon name="plus" />新增分镜卡片
           </button>
         </div>
@@ -305,10 +309,10 @@ async function saveAllAndGenerate() {
             v-for="(beat, idx) in beats"
             :key="beat.id"
             class="v2-beat-card"
-            draggable="true"
-            @dragstart="onDragStart(idx)"
+            :draggable="!readonly"
+            @dragstart="!readonly && onDragStart(idx)"
             @dragover.prevent
-            @drop="onDrop(idx)"
+            @drop="!readonly && onDrop(idx)"
           >
             <div class="v2-beat-top">
               <div class="v2-beat-title-row">
@@ -317,22 +321,24 @@ async function saveAllAndGenerate() {
                   v-model="beat.title"
                   type="text"
                   class="v2-beat-title"
+                  :readonly="readonly"
                   placeholder="分镜标题（如：茶馆试探 / 摸刀停顿）"
                   :aria-label="`分镜 ${idx + 1} 标题`"
-                  @input="scheduleStoryboardSave"
+                  @input="!readonly && scheduleStoryboardSave()"
                 />
               </div>
               <div class="v2-beat-ctrl-row">
                 <select
                   v-model="beat.priority"
                   class="v2-beat-priority"
+                  :disabled="readonly"
                   :aria-label="`分镜 ${idx + 1} 优先级`"
-                  @change="scheduleStoryboardSave"
+                  @change="!readonly && scheduleStoryboardSave()"
                 >
                   <option value="must_hit">必达（内审核对）</option>
                   <option value="optional">可选润色</option>
                 </select>
-                <div class="v2-beat-icon-ops">
+                <div v-if="!readonly" class="v2-beat-icon-ops">
                   <button type="button" class="v2-icon-btn" title="上移" :disabled="idx === 0" @click="moveBeat(idx, -1)">
                     <UiIcon name="chevron-up" />
                   </button>
@@ -356,31 +362,34 @@ async function saveAllAndGenerate() {
               v-model="beat.detail"
               rows="2"
               class="v2-beat-detail"
+              :readonly="readonly"
               placeholder="想实现的动作、关键台词、物件细节或反转瞬间…"
               :aria-label="`分镜 ${idx + 1} 详情`"
-              @input="scheduleStoryboardSave"
+              @input="!readonly && scheduleStoryboardSave()"
             />
 
             <div class="v2-beat-extras">
               <input
                 v-model="beat.povHint"
                 type="text"
+                :readonly="readonly"
                 placeholder="可选视角提示（如：沈砚）"
-                @input="scheduleStoryboardSave"
+                @input="!readonly && scheduleStoryboardSave()"
               />
               <input
                 v-model="beat.secretNote"
                 type="text"
                 class="v2-secret-input"
+                :readonly="readonly"
                 placeholder="可选幕后保密备注（仅主编/策划可见，物理屏蔽于执笔）"
                 :aria-label="`分镜 ${idx + 1} 幕后备注`"
-                @input="scheduleStoryboardSave"
+                @input="!readonly && scheduleStoryboardSave()"
               />
             </div>
           </article>
         </div>
 
-        <footer class="v2-sb-cta-bar">
+        <footer v-if="!readonly" class="v2-sb-cta-bar">
           <div class="v2-sb-cta-hint">
             手动触发才起草：自动执行「并行考据 → 策划编译脱敏分场 → 执笔群起草 → 3路并行初审 → 硬伤最多自修1轮 → 方式B并行终审 → 交付并挂载批注」。
           </div>

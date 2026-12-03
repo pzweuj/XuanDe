@@ -19,6 +19,7 @@ const props = defineProps<{
   activeAnnotationId?: string
   pendingRevision?: WorkflowGraph | null
   paperTheme?: 'paper' | 'sepia' | 'night'
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -623,10 +624,16 @@ function onGraphFailed(g: WorkflowGraph) {
               </span>
             </div>
             <div class="v2-ar-head-btns">
-              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="showNewForm = !showNewForm">
+              <button
+                v-if="!readonly"
+                type="button"
+                class="v2-mini-btn v2-nowrap-btn"
+                @click="showNewForm = !showNewForm"
+              >
                 <UiIcon name="plus" />{{ isMobile ? '新建' : '新建批注' }}
               </button>
               <button
+                v-if="!readonly"
                 type="button"
                 class="v2-mini-btn v2-nowrap-btn"
                 :disabled="!draftText.trim() || reviewing"
@@ -671,10 +678,11 @@ function onGraphFailed(g: WorkflowGraph) {
 
           <!-- One-click Accept All / Unaccept All bar (Desktop & Mobile) -->
           <div
-            v-if="filter !== 'clean' && selectableAiAnnotations.length > 0"
+            v-if="filter !== 'clean' && ((selectableAiAnnotations.length > 0 && !readonly) || (isMobile && visibleAnnotations.length > 1))"
             class="v2-ar-batch-bar"
           >
             <button
+              v-if="!readonly && selectableAiAnnotations.length > 0"
               type="button"
               class="v2-mini-btn v2-nowrap-btn v2-ar-batch-btn"
               :class="{ primary: !allAiAccepted, 'is-all-accepted': allAiAccepted }"
@@ -688,9 +696,10 @@ function onGraphFailed(g: WorkflowGraph) {
                   : `一键全选采纳 (${unacceptedAiCount})`
               }}
             </button>
-            <span class="v2-ar-batch-stat">
+            <span v-if="!readonly && selectableAiAnnotations.length > 0" class="v2-ar-batch-stat">
               已采纳 {{ acceptedAiCount }}/{{ selectableAiAnnotations.length }}
             </span>
+            <span v-else-if="readonly" class="v2-ar-batch-stat">只读查看模式</span>
             <button
               v-if="isMobile && visibleAnnotations.length > 1"
               type="button"
@@ -814,6 +823,7 @@ function onGraphFailed(g: WorkflowGraph) {
                   <span v-else-if="currentCard.status === 'resolved'" class="v2-st-pill done">已解决</span>
                   <span v-else-if="currentCard.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
                   <button
+                    v-if="!readonly"
                     type="button"
                     class="v2-icon-btn v2-ann-del"
                     title="删除批注"
@@ -877,7 +887,7 @@ function onGraphFailed(g: WorkflowGraph) {
                 </form>
 
                 <!-- Mobile spacious touch action buttons -->
-                <div v-else-if="currentCard.status !== 'resolved'" class="v2-ann-actions v2-ann-actions-mobile">
+                <div v-else-if="!readonly && currentCard.status !== 'resolved'" class="v2-ann-actions v2-ann-actions-mobile">
                   <template v-if="currentCard.source !== 'author'">
                     <button
                       type="button"
@@ -890,14 +900,14 @@ function onGraphFailed(g: WorkflowGraph) {
                     </button>
                     <button
                       type="button"
-                      class="v2-nowrap-btn"
+                      class="v2-ann-note-btn v2-nowrap-btn"
                       @click.stop="openAppendNote(currentCard)"
                     >
                       采纳并追注
                     </button>
                     <button
                       type="button"
-                      class="v2-nowrap-btn"
+                      class="v2-ann-dismiss-btn v2-nowrap-btn"
                       @click.stop="openDismiss(currentCard)"
                     >
                       忽略
@@ -953,6 +963,7 @@ function onGraphFailed(g: WorkflowGraph) {
               <span v-else-if="ann.status === 'resolved'" class="v2-st-pill done">已解决</span>
               <span v-else-if="ann.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
               <button
+                v-if="!readonly"
                 type="button"
                 class="v2-icon-btn v2-ann-del"
                 title="删除批注"
@@ -1010,7 +1021,7 @@ function onGraphFailed(g: WorkflowGraph) {
             </form>
 
             <!-- Lightweight action buttons -->
-            <div v-else-if="ann.status !== 'resolved'" class="v2-ann-actions">
+            <div v-else-if="!readonly && ann.status !== 'resolved'" class="v2-ann-actions">
               <template v-if="ann.source !== 'author'">
                 <button
                   type="button"
@@ -1023,14 +1034,14 @@ function onGraphFailed(g: WorkflowGraph) {
                 </button>
                 <button
                   type="button"
-                  class="v2-mini-btn v2-nowrap-btn"
+                  class="v2-mini-btn v2-ann-note-btn v2-nowrap-btn"
                   @click.stop="openAppendNote(ann)"
                 >
                   采纳并追注
                 </button>
                 <button
                   type="button"
-                  class="v2-mini-btn v2-nowrap-btn"
+                  class="v2-mini-btn v2-ann-dismiss-btn v2-nowrap-btn"
                   @click.stop="openDismiss(ann)"
                 >
                   忽略
@@ -1049,7 +1060,7 @@ function onGraphFailed(g: WorkflowGraph) {
         </div>
 
         <!-- Bottom Sticky Confirmed Revision Bar -->
-        <footer class="v2-ar-footer" aria-label="确认式修订操作条">
+        <footer v-if="!readonly" class="v2-ar-footer" aria-label="确认式修订操作条">
           <div v-if="planResult" class="v2-plan-preview">
             <div class="v2-plan-head">
               <strong>主编预判建议：{{ planResult.recommendedMode === 'local' ? '局部并行调整' : '整章统筹调整' }}</strong>

@@ -3,7 +3,7 @@ import { onMounted, ref } from 'vue'
 import { api, factKindNames, formatDay, states, type TimelineChapter } from './client'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{ bookId: string }>()
+const props = defineProps<{ bookId: string; readonly?: boolean }>()
 const emit = defineEmits<{
   jump: [chapterId: string]
   notice: [msg: string]
@@ -91,7 +91,7 @@ async function saveTime(ch: TimelineChapter, sceneId: string) {
               <template v-else>
                 <span class="span-time">{{ s.time }}（{{ formatDay(s.day) }}）</span>
                 <button
-                  v-if="ch.archive === 'ready'"
+                  v-if="ch.archive === 'ready' && !readonly"
                   class="link span-fix"
                   @click="startEdit(ch.chapterId, s.id, s.time)"
                 >

@@ -12,10 +12,12 @@ const props = withDefaults(
     chapter: Detail
     modelReady?: boolean
     activeGraphId?: string
+    readonly?: boolean
   }>(),
   {
     modelReady: true,
     activeGraphId: '',
+    readonly: false,
   },
 )
 
@@ -161,6 +163,7 @@ defineExpose({ askChief, openDebug, refresh })
         :chapter-id="chapter.id"
         :chapter-title="chapter.title"
         :active-graph-id="activeGraphId"
+        :readonly="readonly"
         @graph-dispatched="emit('graphDispatched', $event)"
         @workflow-done="emit('workflowDone', $event)"
         @workflow-failed="emit('workflowFailed', $event)"

@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { api, states, type Book, type Chapter, type VolumeMeta } from './client'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{ book: Book }>()
+const props = defineProps<{ book: Book; readonly?: boolean }>()
 const emit = defineEmits<{
   openChapter: [chapterId: string]
   openOutline: [chapterId: string]
@@ -246,7 +246,7 @@ async function executeBatchDelete() {
         <h2>卷纲与章节结构板</h2>
         <p class="muted">管理全书分卷、卷级大纲与每章的小纲/分场就绪度，支持一键按卷章号排序与批量清理。</p>
       </div>
-      <div class="actions">
+      <div v-if="!readonly" class="actions">
         <button type="button" class="primary" @click="emit('openBlueprint')">
           <UiIcon name="compass" />立项蓝图向导
         </button>
@@ -296,7 +296,7 @@ async function executeBatchDelete() {
               {{ group.chapters.reduce((s, c) => s + (c.wordCount ?? 0), 0).toLocaleString() }} 字
             </small>
           </div>
-          <div class="actions">
+          <div v-if="!readonly" class="actions">
             <button
               v-if="batchMode && group.chapters.length"
               type="button"
@@ -370,7 +370,7 @@ async function executeBatchDelete() {
               <button @click="emit('openChapter', ch.id)">正文</button>
               <button @click="emit('openOutline', ch.id)">小纲</button>
               <select
-                v-if="volumeGroups.length > 1"
+                v-if="!readonly && volumeGroups.length > 1"
                 class="vol-move"
                 :aria-label="'移动' + ch.title + '所属卷'"
                 :value="ch.volume"
@@ -381,6 +381,7 @@ async function executeBatchDelete() {
                 </option>
               </select>
               <button
+                v-if="!readonly"
                 type="button"
                 class="ch-del-btn"
                 title="删除章节"

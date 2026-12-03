@@ -16,6 +16,7 @@ const props = defineProps<{
   chapters: Chapter[]
   characters: CharacterCard[]
   initialStatus?: 'all' | 'pending' | 'accepted' | 'rejected'
+  readonly?: boolean
 }>()
 const emit = defineEmits<{
   jump: [chapterId: string, quote?: string]
@@ -117,6 +118,7 @@ const threads = computed(() => {
 })
 
 function openAdd() {
+  if (props.readonly) return
   error.value = ''
   editing.value = {
     chapter: props.chapters[0]?.id ?? '',
@@ -140,6 +142,7 @@ function onFactCardClick(f: CanonFact, e: MouseEvent) {
 }
 
 function openEdit(f: CanonFact) {
+  if (props.readonly) return
   error.value = ''
   editing.value = {
     id: f.id,
@@ -281,7 +284,7 @@ async function removeManual(f: CanonFact) {
           待核对 {{ pendingCount }} 条
         </button>
         <button
-          v-if="pendingCount && viewMode === 'all'"
+          v-if="!readonly && pendingCount && viewMode === 'all'"
           type="button"
           :disabled="batchBusy"
           @click="confirmAllPending"
@@ -289,14 +292,14 @@ async function removeManual(f: CanonFact) {
           <UiIcon name="check" />{{ batchBusy ? '处理中…' : '一键确认全部待核对' }}
         </button>
         <button
-          v-if="pendingCount && viewMode === 'all' && filterStatus === 'pending'"
+          v-if="!readonly && pendingCount && viewMode === 'all' && filterStatus === 'pending'"
           type="button"
           :disabled="batchBusy"
           @click="rejectAllPending"
         >
           全部排除
         </button>
-        <button class="primary" :disabled="!chapters.length" @click="openAdd">
+        <button v-if="!readonly" class="primary" :disabled="!chapters.length" @click="openAdd">
           <UiIcon name="plus" />手动登记正史
         </button>
       </div>
@@ -427,7 +430,7 @@ async function removeManual(f: CanonFact) {
               <span>· {{ formatDay(f.day) }}</span>
               <span v-if="f.topics.length">· 触发词：{{ f.topics.join('、') }}</span>
             </div>
-            <div class="actions">
+            <div v-if="!readonly" class="actions">
               <button v-if="f.status !== 'accepted'" @click="setStatus(f, 'accepted')">确认</button>
               <button v-if="f.status !== 'rejected'" @click="setStatus(f, 'rejected')">排除</button>
               <button @click="toggleEnd(f)">{{ f.action === 'end' ? '重新生效' : '标记终结' }}</button>

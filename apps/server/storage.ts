@@ -361,6 +361,7 @@ export class Book {
     targetWords: number
     chapterTargetWords: number
     chapterWordTolerance: number
+    locked: boolean
   } {
     const rows = this.db.prepare('SELECT key,value FROM book_meta').all() as {
       key: string
@@ -376,6 +377,7 @@ export class Book {
       targetWords: Number(map.targetWords || 0) || 0,
       chapterTargetWords: Number(map.chapterTargetWords || 0) || 0,
       chapterWordTolerance,
+      locked: map.locked === '1',
     }
   }
   saveBookMeta(input: {
@@ -384,6 +386,7 @@ export class Book {
     targetWords?: number
     chapterTargetWords?: number
     chapterWordTolerance?: number
+    locked?: boolean
   }) {
     transaction(this.db, () => {
       if (input.synopsis !== undefined)
@@ -405,6 +408,10 @@ export class Book {
             'chapterWordTolerance',
             String(Math.min(50, Math.max(5, Math.round(input.chapterWordTolerance)))),
           )
+      if (input.locked !== undefined)
+        this.db
+          .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
+          .run('locked', input.locked ? '1' : '0')
     })
     return this.bookMeta()
   }
@@ -2638,6 +2645,7 @@ export class Library {
             targetWords: m.targetWords,
             chapterTargetWords: m.chapterTargetWords,
             chapterWordTolerance: m.chapterWordTolerance,
+            locked: m.locked,
             chapterCount: s.chapterCount,
             finalizedCount: s.finalizedCount,
             totalWords: s.totalWords,
@@ -2662,6 +2670,7 @@ export class Library {
         targetWords: m.targetWords,
         chapterTargetWords: m.chapterTargetWords,
         chapterWordTolerance: m.chapterWordTolerance,
+        locked: m.locked,
         chapterCount: s.chapterCount,
         finalizedCount: s.finalizedCount,
         totalWords: s.totalWords,

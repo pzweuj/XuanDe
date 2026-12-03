@@ -17,6 +17,7 @@ const props = defineProps<{
   chapterId?: string
   chapterTitle?: string
   activeGraphId?: string
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -353,7 +354,7 @@ defineExpose({ prefillPrompt, refresh })
           <UiIcon name="x" />
         </button>
       </div>
-      <form class="v2-dec-form" @submit.prevent="addDecision">
+      <form v-if="!readonly" class="v2-dec-form" @submit.prevent="addDecision">
         <select v-model="newDecScope" aria-label="决议作用域">
           <option value="book">全书</option>
           <option v-if="chapterId" value="chapter">本章</option>
@@ -379,7 +380,7 @@ defineExpose({ prefillPrompt, refresh })
         <li v-for="d in decisions" :key="d.id" :class="{ superseded: d.status === 'superseded' }">
           <span class="v2-dec-tag">{{ decisionScopeNames[d.scope] }} · {{ decisionCategoryNames[d.category] }}</span>
           <span class="v2-dec-text">{{ d.content }}</span>
-          <div class="v2-dec-ops">
+          <div v-if="!readonly" class="v2-dec-ops">
             <button type="button" class="v2-mini-btn" @click="toggleDecisionStatus(d)">
               {{ d.status === 'active' ? '作废' : '恢复' }}
             </button>
@@ -415,7 +416,7 @@ defineExpose({ prefillPrompt, refresh })
         <p class="v2-muted">
           直接用自然语言指挥编辑部：查证前文伏笔、修改某章小纲/分镜、沉淀全书长期规则，或召回 AI 复审。
         </p>
-        <div class="v2-chief-quick-chips">
+        <div v-if="!readonly" class="v2-chief-quick-chips">
           <button
             v-for="qp in quickPrompts"
             :key="qp.label"
@@ -475,22 +476,25 @@ defineExpose({ prefillPrompt, refresh })
       </div>
     </div>
 
-    <form class="v2-chat-composer" @submit.prevent="sendMessage">
+    <form class="v2-chat-composer" @submit.prevent="!readonly && sendMessage()">
       <textarea
         ref="inputEl"
         v-model="input"
         rows="1"
+        :disabled="readonly"
         :placeholder="
-          scope === 'chapter'
-            ? '向主编发本章指令…'
-            : '向主编发全书指令…'
+          readonly
+            ? '当前作品已锁定（只读模式），解锁后可向主编发送指令…'
+            : scope === 'chapter'
+              ? '向主编发本章指令…'
+              : '向主编发全书指令…'
         "
         aria-label="主编对话输入"
         @input="syncComposerHeight"
-        @keydown.ctrl.enter.prevent="sendMessage"
-        @keydown.meta.enter.prevent="sendMessage"
+        @keydown.ctrl.enter.prevent="!readonly && sendMessage()"
+        @keydown.meta.enter.prevent="!readonly && sendMessage()"
       />
-      <button type="submit" class="primary v2-chat-send-btn" :disabled="sending || !input.trim()">
+      <button type="submit" class="primary v2-chat-send-btn" :disabled="readonly || sending || !input.trim()">
         <UiIcon name="send" />发送
       </button>
     </form>

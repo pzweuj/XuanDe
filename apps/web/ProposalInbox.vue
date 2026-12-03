@@ -15,6 +15,7 @@ import UiIcon from './UiIcon.vue'
 const props = defineProps<{
   bookId: string
   chapters: Chapter[]
+  readonly?: boolean
 }>()
 const emit = defineEmits<{
   changed: []
@@ -264,7 +265,7 @@ async function runCurate() {
         </button>
       </div>
 
-      <div v-if="chapters.length" class="curate-bar">
+      <div v-if="chapters.length && !readonly" class="curate-bar">
         <select v-model="selectedChapter" aria-label="选择要提炼资产的章节" :disabled="curating">
           <option v-for="c in chapters" :key="c.id" :value="c.id">
             {{ c.volume }} · {{ c.title }}
@@ -296,7 +297,7 @@ async function runCurate() {
           </strong>
           <span class="v2-muted">{{ log.chapterTitle || '章节归档' }}</span>
           <button
-            v-if="!log.reverted"
+            v-if="!log.reverted && !readonly"
             type="button"
             class="v2-mini-btn"
             :disabled="revertingId === log.id"
@@ -304,7 +305,7 @@ async function runCurate() {
           >
             <UiIcon name="reset" />{{ revertingId === log.id ? '撤销中…' : '一键撤销' }}
           </button>
-          <span v-else class="v2-muted">{{ revertLabel(log) }}</span>
+          <span v-else-if="log.reverted" class="v2-muted">{{ revertLabel(log) }}</span>
         </div>
         <div v-if="log.after?.value || log.after?.summary || log.after?.identity" class="v2-audit-desc">
           {{ log.after?.value || log.after?.summary || log.after?.identity }}
@@ -320,7 +321,7 @@ async function runCurate() {
     </p>
 
     <template v-else>
-      <div v-if="pendingFiltered.length > 0" class="proposal-batch-bar">
+      <div v-if="pendingFiltered.length > 0 && !readonly" class="proposal-batch-bar">
         <label class="prop-check-all">
           <input
             type="checkbox"
@@ -374,7 +375,7 @@ async function runCurate() {
         <header class="prop-top">
           <div class="prop-badges">
             <input
-              v-if="p.status === 'pending'"
+              v-if="p.status === 'pending' && !readonly"
               type="checkbox"
               class="prop-item-check"
               :aria-label="'勾选提案 ' + titleOf(p)"
@@ -455,7 +456,7 @@ async function runCurate() {
           <button class="link" @click="emit('jump', p.chapter, p.evidence)">
             来源：{{ p.chapterTitle || '查看章节' }}
           </button>
-          <div class="actions">
+          <div v-if="!readonly" class="actions">
             <template v-if="p.status === 'pending'">
               <button v-if="editingId !== p.id" @click="startEdit(p)">微调字段</button>
               <button v-else @click="editingId = ''">取消微调</button>

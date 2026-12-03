@@ -42,6 +42,7 @@ export function apiGetDedup<T = any>(path: string, windowMs = 200): Promise<T> {
 
 interface SharedGraphChannel {
   es: EventSource | null
+  reconnectTimer: ReturnType<typeof setTimeout> | null
   last: WorkflowGraph | null
   listeners: Set<(g: WorkflowGraph) => void>
 }
@@ -59,26 +60,38 @@ export function subscribeWorkflowGraph(
   const key = `${bookId}:${graphId}`
   let ch = graphChannels.get(key)
   if (!ch) {
-    ch = { es: null, last: null, listeners: new Set() }
+    ch = { es: null, reconnectTimer: null, last: null, listeners: new Set() }
     graphChannels.set(key, ch)
   }
   ch.listeners.add(onGraph)
   if (ch.last) onGraph(ch.last)
 
+  const clearReconnect = (target: SharedGraphChannel) => {
+    if (target.reconnectTimer) {
+      clearTimeout(target.reconnectTimer)
+      target.reconnectTimer = null
+    }
+  }
+
   const dispatch = (data: WorkflowGraph) => {
-    if (!ch) return
-    ch.last = data
-    for (const fn of [...ch.listeners]) fn(data)
+    const cur = graphChannels.get(key)
+    if (!cur) return
+    cur.last = data
+    for (const fn of [...cur.listeners]) fn(data)
     if (!['queued', 'running'].includes(data.status)) {
-      ch.es?.close()
-      ch.es = null
+      clearReconnect(cur)
+      cur.es?.close()
+      cur.es = null
       graphChannels.delete(key)
     }
   }
 
-  if (!ch.es) {
+  const openStream = () => {
+    const cur = graphChannels.get(key)
+    if (!cur || cur.es || cur.listeners.size === 0) return
+    clearReconnect(cur)
     const es = new EventSource(`/api/books/${bookId}/workflows/${graphId}/stream`)
-    ch.es = es
+    cur.es = es
     es.onmessage = (evt) => {
       try {
         dispatch(JSON.parse(evt.data) as WorkflowGraph)
@@ -88,20 +101,45 @@ export function subscribeWorkflowGraph(
     }
     es.onerror = () => {
       es.close()
-      if (ch) ch.es = null
+      if (cur.es === es) cur.es = null
       void api<WorkflowGraph>(`/books/${bookId}/workflows/${graphId}`)
-        .then((data) => dispatch(data))
+        .then((data) => {
+          dispatch(data)
+          const stillCur = graphChannels.get(key)
+          if (
+            stillCur &&
+            stillCur.listeners.size > 0 &&
+            !stillCur.es &&
+            ['queued', 'running'].includes(data.status)
+          ) {
+            stillCur.reconnectTimer = setTimeout(() => {
+              stillCur.reconnectTimer = null
+              openStream()
+            }, 1500)
+          }
+        })
         .catch(() => {
-          graphChannels.delete(key)
+          const stillCur = graphChannels.get(key)
+          if (stillCur && stillCur.listeners.size > 0 && !stillCur.es) {
+            stillCur.reconnectTimer = setTimeout(() => {
+              stillCur.reconnectTimer = null
+              openStream()
+            }, 3000)
+          } else {
+            graphChannels.delete(key)
+          }
         })
     }
   }
+
+  if (!ch.es && !ch.reconnectTimer) openStream()
 
   return () => {
     const cur = graphChannels.get(key)
     if (!cur) return
     cur.listeners.delete(onGraph)
     if (cur.listeners.size === 0) {
+      clearReconnect(cur)
       cur.es?.close()
       cur.es = null
       graphChannels.delete(key)
@@ -211,6 +249,7 @@ export interface BookMeta {
   targetWords: number
   chapterTargetWords?: number
   chapterWordTolerance?: number
+  locked?: boolean
 }
 export interface WordBudget {
   target: number
@@ -282,6 +321,7 @@ export interface BookSummary {
   targetWords?: number
   chapterTargetWords?: number
   chapterWordTolerance?: number
+  locked?: boolean
   chapterCount?: number
   finalizedCount?: number
   totalWords?: number

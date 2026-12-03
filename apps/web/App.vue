@@ -18,6 +18,7 @@ import {
   roleNames,
   states,
   subscribeAgentRuntime,
+  subscribeWorkflowGraph,
   type AgentRuntimeItem,
   type AgentRuntimeSummary,
   type AnnotationItem,
@@ -74,6 +75,8 @@ const password = ref('')
 const message = ref('')
 const books = ref<BookSummary[]>([])
 const book = ref<Book>()
+const bookLocked = computed(() => Boolean(book.value?.meta?.locked))
+const lockingBookId = ref('')
 const detail = ref<Detail>()
 const text = ref('')
 const editor = ref<HTMLTextAreaElement>()
@@ -94,6 +97,8 @@ const aiReviewSubmitting = ref(false)
 const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
+const desktopAssetsOpen = ref(localStorage.getItem('xuande.desktopAssetsOpen') !== '0')
+watch(desktopAssetsOpen, (v) => localStorage.setItem('xuande.desktopAssetsOpen', v ? '1' : '0'))
 const activeV2GraphByChapter = ref<Record<string, string>>({})
 const activeV2GraphId = computed(() =>
   detail.value ? (activeV2GraphByChapter.value[detail.value.id] ?? '') : '',
@@ -242,12 +247,21 @@ watch(
     stopAgentSummaryStream = null
     if (!isAuthed) {
       agentSummary.value = null
+      stopAllBgArchiveWatchers()
       return
     }
     stopAgentSummaryStream = subscribeAgentRuntime('summary', (s) => {
+      const prevActive = agentSummary.value?.activeCount ?? 0
       agentSummary.value = s
       if (agentsPage.value && s.latestFailureAt > 0) {
         markAgentFailuresSeen(s.latestFailureAt)
+      }
+      if (
+        book.value &&
+        ((prevActive > 0 && s.activeCount < prevActive) ||
+          (s.activeCount === 0 && bgArchivingChapters.value.length > 0))
+      ) {
+        void syncBookRunningArchives(book.value.id, true)
       }
     })
   },
@@ -256,6 +270,7 @@ watch(
 onBeforeUnmount(() => {
   stopAgentSummaryStream?.()
   stopAgentSummaryStream = null
+  stopAllBgArchiveWatchers()
 })
 
 function currentTab(): SettingsTab {
@@ -363,7 +378,20 @@ function changeUrl(path: string, replace = false) {
   if (replace) window.history.replaceState({}, '', path)
   else window.history.pushState({}, '', path)
 }
+const lockedBlockedPages = new Set([
+  '新建章节',
+  '重命名章节',
+  '立项蓝图',
+  '导入手稿',
+  '调整章序',
+  '按章归档',
+  '主编收件箱',
+])
 function showPage(page: string, autoLoadChapter = true) {
+  if (bookLocked.value && lockedBlockedPages.has(page)) {
+    notice('当前作品已锁定（只读模式），请先在书架或作品总览解锁后再进行调整')
+    return
+  }
   if (workPage.value !== page) returnToOverview.value = workPage.value === '作品总览' && !!page
   if (settingsPage.value || agentsPage.value) {
     settingsPage.value = false
@@ -722,6 +750,8 @@ async function init() {
       localStorage.setItem('xuande.book', target.id)
       detail.value = undefined
       text.value = ''
+      syncBgArchivingChapters()
+      void syncBookRunningArchives(target.id)
       if (needsManuscript) {
         const first =
           (prefetchedChapter && prefetchedBook.chapters.some((c) => c.id === prefetchedChapter.id)
@@ -821,6 +851,8 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
   detail.value = undefined
   text.value = ''
   activeV2GraphByChapter.value = {}
+  syncBgArchivingChapters()
+  void syncBookRunningArchives(id)
   if (!loadChapter && !chapter) return
   const first =
     chapter ??
@@ -940,6 +972,7 @@ async function refreshBookOnly() {
       targetWords: updated.meta.targetWords,
       chapterTargetWords: updated.meta.chapterTargetWords,
       chapterWordTolerance: updated.meta.chapterWordTolerance,
+      locked: updated.meta.locked,
       chapterCount: updated.stats.chapterCount,
       finalizedCount: updated.stats.finalizedCount,
       totalWords: updated.stats.totalWords,
@@ -983,6 +1016,7 @@ async function refresh() {
 }
 async function flush(): Promise<Draft> {
   clearTimeout(timer)
+  if (bookLocked.value && detail.value) return detail.value.draft
   if (saving) {
     await saving
     return flush()
@@ -1022,14 +1056,54 @@ async function flushIfNeeded() {
   if (detail.value && (saving || text.value !== detail.value.draft.text)) await flush()
 }
 function changed() {
+  if (bookLocked.value) return
   saveState.value = '等待保存'
   clearTimeout(timer)
   timer = setTimeout(() => flush().catch(caught), 650)
 }
 function nameItem(name: string) {
+  if (name !== '新建作品' && bookLocked.value) {
+    notice('当前作品已锁定（只读模式），解锁后可调整章节')
+    return
+  }
   title.value = name === '重命名章节' ? (detail.value?.title ?? '') : ''
   volume.value = detail.value?.volume ?? '第一卷'
   showPage(name)
+}
+async function toggleBookLock(bookId: string, nextLocked: boolean) {
+  if (!bookId || lockingBookId.value) return
+  lockingBookId.value = bookId
+  try {
+    if (book.value?.id === bookId && nextLocked) {
+      await flushIfNeeded().catch(() => {})
+    }
+    const res = await api<{ id: string; locked: boolean; meta: Book['meta'] }>(
+      `/books/${bookId}/lock`,
+      'PUT',
+      { locked: nextLocked },
+    )
+    const idx = books.value.findIndex((b) => b.id === bookId)
+    if (idx >= 0) {
+      books.value[idx] = { ...books.value[idx], locked: res.locked }
+    }
+    if (book.value?.id === bookId) {
+      book.value = { ...book.value, meta: res.meta }
+      if (res.locked) {
+        showTocMenu.value = false
+        showWordTarget.value = false
+        confirmAiReviewOpen.value = false
+        selectionPos.value = null
+        if (lockedBlockedPages.has(workPage.value)) {
+          workPage.value = '作品总览'
+        }
+      }
+    }
+    notice(res.locked ? '已锁定作品（只读模式，仍可浏览与导出）' : '已解锁作品，可继续调整')
+  } catch (e) {
+    caught(e)
+  } finally {
+    lockingBookId.value = ''
+  }
 }
 async function newItem() {
   if (workPage.value === '新建作品') {
@@ -1254,6 +1328,10 @@ async function waitForAnnotationRail(timeoutMs = 5000): Promise<AnnotationRailHa
 }
 
 function requestAiReview() {
+  if (bookLocked.value) {
+    notice('当前作品已锁定（只读模式），解锁后可发起 AI 复审')
+    return
+  }
   if (!text.value.trim() || aiReviewSubmitting.value) return
   void loadAnnotationRail().catch(() => {})
   confirmAiReviewOpen.value = true
@@ -1383,6 +1461,7 @@ function handleRevisionReady(g: WorkflowGraph) {
 }
 
 async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
+  if (bookLocked.value) return
   const g = targetGraph ?? revisionModalGraph.value ?? pendingRevisionGraph.value
   if (!g || !book.value || !detail.value || applyingRevision.value) return
   if (g.chapter !== detail.value.id) {
@@ -1453,6 +1532,7 @@ async function applyPendingRevision(targetGraph?: WorkflowGraph | null) {
 }
 
 async function discardPendingRevision(targetGraph?: WorkflowGraph | null) {
+  if (bookLocked.value) return
   const g = targetGraph ?? revisionModalGraph.value ?? pendingRevisionGraph.value
   if (!g || !book.value || !detail.value || discardingRevision.value) return
   discardingRevision.value = true
@@ -1473,7 +1553,7 @@ async function discardPendingRevision(targetGraph?: WorkflowGraph | null) {
 }
 
 async function startV2DraftGenerate(instruction = '') {
-  if (!book.value || !detail.value || draftGenerating.value) return
+  if (!book.value || !detail.value || draftGenerating.value || bookLocked.value) return
   draftGenerating.value = true
   try {
     const path = cp.value
@@ -1496,20 +1576,135 @@ async function startV2DraftGenerate(instruction = '') {
   }
 }
 
+// App-level tracking of background silent archive workflows so switching chapters,
+// visiting other pages, or closing the Assistant panel never leaves TOC badges stuck.
+const bgArchiveWatchers = new Map<string, { bookId: string; chapterId: string; stop: () => void }>()
+const handledArchiveGraphIds = new Set<string>()
+
+function syncBgArchivingChapters() {
+  const curBookId = book.value?.id
+  if (!curBookId) {
+    bgArchivingChapters.value = []
+    return
+  }
+  const active = new Set<string>()
+  for (const entry of bgArchiveWatchers.values()) {
+    if (entry.bookId === curBookId) active.add(entry.chapterId)
+  }
+  bgArchivingChapters.value = [...active]
+}
+
+function stopAllBgArchiveWatchers() {
+  for (const entry of bgArchiveWatchers.values()) entry.stop()
+  bgArchiveWatchers.clear()
+  bgArchivingChapters.value = []
+}
+
+async function settleBgArchiveGraph(bookId: string, graph: WorkflowGraph) {
+  const watcher = bgArchiveWatchers.get(graph.id)
+  if (watcher) {
+    bgArchiveWatchers.delete(graph.id)
+    watcher.stop()
+    syncBgArchivingChapters()
+  }
+  if (handledArchiveGraphIds.has(graph.id)) return
+  handledArchiveGraphIds.add(graph.id)
+  if (handledArchiveGraphIds.size > 200) {
+    const first = handledArchiveGraphIds.values().next().value
+    if (first) handledArchiveGraphIds.delete(first)
+  }
+  if (book.value?.id === bookId) {
+    if (detail.value && detail.value.id === graph.chapter) {
+      await refresh().catch(() => {})
+    } else {
+      await refreshBookOnly().catch(() => {})
+    }
+  }
+  if (graph.status === 'done') {
+    notice(
+      graph.summary?.skipped
+        ? '已有新版，本次归档已跳过'
+        : '后台静默归档完成：正史与文学资产已自动合并入库（可在审计日志随时撤销）',
+    )
+  } else {
+    const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
+    notice(`归档入库失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情并重试）`)
+  }
+}
+
+function trackBgArchive(bookId: string, chapterId: string, graphId: string) {
+  if (!bookId || !chapterId || !graphId) return
+  if (bgArchiveWatchers.has(graphId) || handledArchiveGraphIds.has(graphId)) return
+  const entry: { bookId: string; chapterId: string; stop: () => void } = {
+    bookId,
+    chapterId,
+    stop: () => {},
+  }
+  bgArchiveWatchers.set(graphId, entry)
+  syncBgArchivingChapters()
+
+  entry.stop = subscribeWorkflowGraph(bookId, graphId, (graph) => {
+    if (['queued', 'running'].includes(graph.status)) return
+    bgArchiveWatchers.delete(graphId)
+    syncBgArchivingChapters()
+    queueMicrotask(() => entry.stop())
+    void settleBgArchiveGraph(bookId, graph)
+  })
+}
+
+async function syncBookRunningArchives(bookId: string, refreshOnChange = false) {
+  if (!bookId) return
+  try {
+    const graphs = await api<WorkflowGraph[]>(`/books/${bookId}/workflows?compact=1`)
+    const runningArchives = graphs.filter(
+      (g) => g.kind === 'complete_archive' && g.chapter && ['queued', 'running'].includes(g.status),
+    )
+    const runningIds = new Set(runningArchives.map((g) => g.id))
+
+    for (const g of runningArchives) {
+      trackBgArchive(bookId, g.chapter!, g.id)
+    }
+
+    let clearedAny = false
+    for (const [gid, entry] of [...bgArchiveWatchers.entries()]) {
+      if (entry.bookId !== bookId || runningIds.has(gid)) continue
+      bgArchiveWatchers.delete(gid)
+      entry.stop()
+      clearedAny = true
+      const finished = graphs.find((g) => g.id === gid)
+      if (finished && !['queued', 'running'].includes(finished.status)) {
+        void settleBgArchiveGraph(bookId, finished)
+      }
+    }
+    syncBgArchivingChapters()
+    if (refreshOnChange && clearedAny && book.value?.id === bookId) {
+      await refreshBookOnly().catch(() => {})
+    }
+  } catch {
+    // ignore background archive sync probe errors
+  }
+}
+
+function onAssistantGraphDispatched(gid: string) {
+  setActiveChapterGraph(detail.value?.id, gid)
+  if (book.value) void syncBookRunningArchives(book.value.id)
+}
+
 async function completeChapterV2() {
-  if (!book.value || !detail.value || completingChapter.value || !text.value.trim()) return
+  if (!book.value || !detail.value || completingChapter.value || !text.value.trim() || bookLocked.value) return
   completingChapter.value = true
   try {
     const draft = await flush()
+    const bid = book.value.id
     const cid = detail.value.id
     const res = await api<{ revision: string; graphId: string | null }>(
-      `/books/${book.value.id}/chapters/${cid}/complete`,
+      `/books/${bid}/chapters/${cid}/complete`,
       'POST',
       { text: draft.text, base: draft.base, version: draft.version },
     )
     viewFinalizedDiff.value = false
     if (res.graphId) {
-      if (!bgArchivingChapters.value.includes(cid)) bgArchivingChapters.value.push(cid)
+      trackBgArchive(bid, cid, res.graphId)
       setActiveChapterGraph(cid, res.graphId)
       notice('已确认本章完成！正史与人物/词条正在后台静默自动入库，可直接切换下一章写分镜。')
     } else {
@@ -1524,8 +1719,9 @@ async function completeChapterV2() {
 }
 
 async function onV2WorkflowDone(graph: WorkflowGraph) {
-  if (graph.chapter) {
-    bgArchivingChapters.value = bgArchivingChapters.value.filter((id) => id !== graph.chapter)
+  if (graph.kind === 'complete_archive') {
+    await settleBgArchiveGraph(book.value?.id ?? '', graph)
+    return
   }
   await refresh()
   if (graph.kind === 'draft_generate') {
@@ -1545,8 +1741,6 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     notice(
       `初稿已交付（${graph.summary?.wordCount ?? 0} 字）${annCount ? `，已挂载 ${annCount} 条精准批注` : ''}`,
     )
-  } else if (graph.kind === 'complete_archive') {
-    notice(graph.summary?.skipped ? '已有新版，本次归档已跳过' : '后台静默归档完成：正史与文学资产已自动合并入库（可在审计日志随时撤销）')
   } else if (graph.kind === 'annotations_review') {
     showAnnotationRail.value = true
     await nextTick()
@@ -1564,16 +1758,13 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
   }
 }
 async function onV2WorkflowFailed(graph: WorkflowGraph) {
-  if (graph.chapter) {
-    bgArchivingChapters.value = bgArchivingChapters.value.filter((id) => id !== graph.chapter)
+  if (graph.kind === 'complete_archive') {
+    await settleBgArchiveGraph(book.value?.id ?? '', graph)
+    return
   }
   await refresh().catch(() => {})
   const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
-  if (graph.kind === 'complete_archive') {
-    notice(`归档入库失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情并重试）`)
-  } else {
-    notice(`工作流失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
-  }
+  notice(`工作流失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
 }
 async function discardFinalizedRevision() {
   if (!detail.value?.revision) return
@@ -1627,6 +1818,10 @@ async function openSearch() {
 }
 async function openOrganizer() {
   if (!book.value) return
+  if (bookLocked.value) {
+    notice('当前作品已锁定（只读模式），解锁后可使用主编收件箱')
+    return
+  }
   await flushIfNeeded()
   settingsPage.value = false
   agentsPage.value = false
@@ -1644,6 +1839,7 @@ async function openBookshelf() {
   showPage('我的书架')
 }
 function toggleWordTarget() {
+  if (bookLocked.value) return
   showWordTarget.value = !showWordTarget.value
   if (showWordTarget.value) {
     chapterTargetInput.value = detail.value?.targetWords ? String(detail.value.targetWords) : ''
@@ -1724,7 +1920,7 @@ function noteEdited() {
   noteDrafts.set(book.value.id, formNotes.value)
 }
 async function saveNotes() {
-  if (!book.value || notesSaving.value) return
+  if (!book.value || notesSaving.value || bookLocked.value) return
   const target = book.value.id
   const saved = { ...formNotes.value }
   notesSaving.value = true
@@ -1900,6 +2096,9 @@ function archiveRange() {
         >
           <span class="cbc-top">
             <strong class="cbc-title">{{ book.title }}</strong>
+            <span v-if="bookLocked" class="cbc-lock-tag" title="当前作品已锁定为只读模式">
+              <UiIcon name="lock" />只读
+            </span>
             <span class="cbc-switch">书架</span>
           </span>
           <span class="cbc-meta">
@@ -1924,8 +2123,9 @@ function archiveRange() {
         <div v-if="book" class="v2-book-quick-links">
           <button
             type="button"
+            :disabled="bookLocked"
             :class="{ current: !settingsPage && !agentsPage && workPage === '立项蓝图' }"
-            title="总大纲 + 卷数 + 章数，由主编与策划分批接力生成全书卷章与每章小纲"
+            :title="bookLocked ? '作品已锁定（只读模式）' : '总大纲 + 卷数 + 章数，由主编与策划分批接力生成全书卷章与每章小纲'"
             @click="showPage('立项蓝图')"
           >
             <UiIcon name="compass" />立项蓝图
@@ -1943,7 +2143,7 @@ function archiveRange() {
       <section v-if="book" class="library book-contents">
         <div class="split-title">
           <h3>卷章目录 <small v-if="book.chapters.length" class="toc-count" aria-hidden="true">{{ book.chapters.length }}</small></h3>
-          <div class="v2-toc-head-ops">
+          <div v-if="!bookLocked" class="v2-toc-head-ops">
             <button class="icon" aria-label="新建章节" title="新建章节" @click="nameItem('新建章节')">
               ＋
             </button>
@@ -2001,8 +2201,30 @@ function archiveRange() {
         </div>
       </section>
 
-      <nav v-if="book" class="nav-group v2-assets-nav" aria-label="文学资产">
-        <h2 class="v2-assets-desktop-title">文学资产</h2>
+      <nav
+        v-if="book"
+        class="nav-group v2-assets-nav"
+        :class="{ 'is-desktop-collapsed': !desktopAssetsOpen }"
+        aria-label="文学资产"
+      >
+        <div class="v2-assets-desktop-head">
+          <button
+            type="button"
+            class="v2-assets-desktop-toggle"
+            :class="{
+              'has-active':
+                !desktopAssetsOpen &&
+                (workPage === '作品设定' || workPage === '全书检索' || workPage === '主编收件箱'),
+            }"
+            :aria-expanded="desktopAssetsOpen"
+            :title="desktopAssetsOpen ? '收起文学资产，扩大目录展示区' : '展开文学资产'"
+            @click="desktopAssetsOpen = !desktopAssetsOpen"
+          >
+            <UiIcon :name="desktopAssetsOpen ? 'chevron-down' : 'chevron-right'" />
+            <span>文学资产</span>
+            <span class="v2-assets-toggle-hint">{{ desktopAssetsOpen ? '收起' : '展开' }}</span>
+          </button>
+        </div>
         <div class="v2-assets-mobile-head">
           <button
             type="button"
@@ -2024,7 +2246,10 @@ function archiveRange() {
             <UiIcon name="search" />检索
           </button>
         </div>
-        <div class="v2-assets-nav-items" :class="{ 'is-open': mobileAssetsOpen }">
+        <div
+          class="v2-assets-nav-items"
+          :class="{ 'is-open': mobileAssetsOpen, 'is-desktop-collapsed': !desktopAssetsOpen }"
+        >
           <button
             :class="{ current: workPage === '作品设定' && noteTab === 'characters' }"
             @click="notes('characters')"
@@ -2066,8 +2291,9 @@ function archiveRange() {
               <UiIcon name="search" />检索
             </button>
             <button
+              :disabled="bookLocked"
               :class="{ current: workPage === '主编收件箱' }"
-              title="批量导入并整理零碎设定、大纲与草稿文件"
+              :title="bookLocked ? '作品已锁定（只读模式）' : '批量导入并整理零碎设定、大纲与草稿文件'"
               @click="openOrganizer"
             >
               <UiIcon name="spark" />收件箱
@@ -2202,6 +2428,7 @@ function archiveRange() {
         :book="book"
         :current="activeChapterSummary"
         :model-ready="modelReady"
+        :locking="lockingBookId === book.id"
         @chapter="selectChapter"
         @create="nameItem('新建章节')"
         @import="showPage('导入手稿')"
@@ -2212,6 +2439,7 @@ function archiveRange() {
         @note="notes"
         @outline="openOutline"
         @open-settings="navigateSettings(true, $event)"
+        @toggle-lock="(locked) => toggleBookLock(book!.id, locked)"
         @refresh="refreshBookOnly"
         @deleted-book="handleBookDeleted"
         @notice="notice"
@@ -2256,10 +2484,14 @@ function archiveRange() {
               }}
             </p>
             <div class="actions">
-              <button class="primary" @click="nameItem(book ? '新建章节' : '新建作品')">
+              <button
+                class="primary"
+                :disabled="Boolean(book) && bookLocked"
+                @click="nameItem(book ? '新建章节' : '新建作品')"
+              >
                 {{ book ? '新建章节' : '新建作品' }}
               </button>
-              <button v-if="book" @click="showPage('导入手稿')">导入手稿</button>
+              <button v-if="book" :disabled="bookLocked" @click="showPage('导入手稿')">导入手稿</button>
             </div>
           </template>
         </section>
@@ -2270,6 +2502,7 @@ function archiveRange() {
             <div class="mobile-focus-actions">
               <span class="mobile-focus-wc">{{ currentWordCount.toLocaleString() }} 字</span>
               <button
+                v-if="!bookLocked"
                 class="mobile-focus-chip mobile-focus-save"
                 :class="{ dirty: saveState === '等待保存' }"
                 :title="saveState === '等待保存' ? '有未保存改动，点击保存工作稿' : '工作稿已保存'"
@@ -2324,7 +2557,7 @@ function archiveRange() {
                 <UiIcon name="chevron-right" />
               </button>
               <button
-                v-else
+                v-else-if="!bookLocked"
                 type="button"
                 class="ch-step-btn ch-step-new"
                 title="新建下一章"
@@ -2383,6 +2616,7 @@ function archiveRange() {
                 </small>
               </button>
               <button
+                v-if="!bookLocked"
                 type="button"
                 :disabled="!text.trim() || aiReviewSubmitting"
                 title="手动召回 AI 连贯性与文学复审，刷新挂载批注"
@@ -2391,6 +2625,7 @@ function archiveRange() {
                 <UiIcon name="review" />AI 复审
               </button>
               <button
+                v-if="!bookLocked"
                 type="button"
                 class="primary"
                 :disabled="!text.trim() || completingChapter"
@@ -2419,7 +2654,7 @@ function archiveRange() {
                 <button type="button" @click="showMoreMenu = false; showAppearance = !showAppearance">
                   <UiIcon name="sliders" />纸面与字号排版
                 </button>
-                <button type="button" @click="showMoreMenu = false; openWordTargetBar()">
+                <button v-if="!bookLocked" type="button" @click="showMoreMenu = false; openWordTargetBar()">
                   <UiIcon name="compass" />设置本章基准字数
                 </button>
                 <button
@@ -2448,6 +2683,20 @@ function archiveRange() {
             </div>
           </div>
 
+          <div v-if="bookLocked && book" class="v2-locked-strip" role="status">
+            <UiIcon name="lock" />
+            <span>当前作品已锁定为只读模式，不可调整正文、分镜、批注或资产，仍可浏览与导出。</span>
+            <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="overview">前往导出</button>
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn"
+              :disabled="lockingBookId === book.id"
+              @click="toggleBookLock(book.id, false)"
+            >
+              <UiIcon name="unlock" />解锁
+            </button>
+          </div>
+
           <StoryboardEditor
             v-if="chapterMode === 'storyboard' && book"
             :book-id="book.id"
@@ -2457,6 +2706,7 @@ function archiveRange() {
             :storyboard="detail.storyboard"
             :scenes="detail.scenes"
             :generating="draftGenerating"
+            :readonly="bookLocked"
             @saved="(sb) => { if (detail) detail.storyboard = sb }"
             @outline-saved="(val) => { if (detail) detail.outline = val }"
             @generate-draft="startV2DraftGenerate"
@@ -2516,10 +2766,10 @@ function archiveRange() {
               </div>
               <div class="split-title">
                 <h1>{{ detail.title }}</h1>
-                <button class="link" @click="nameItem('重命名章节')">改名</button>
+                <button v-if="!bookLocked" class="link" @click="nameItem('重命名章节')">改名</button>
               </div>
 
-              <div v-if="pendingRevisionGraph" class="pending-revision-bar" role="status">
+              <div v-if="pendingRevisionGraph && !bookLocked" class="pending-revision-bar" role="status">
                 <span class="pending-revision-info">
                   <UiIcon name="spark" />
                   <strong>
@@ -2566,10 +2816,10 @@ function archiveRange() {
                   <button type="button" @click="viewFinalizedDiff = !viewFinalizedDiff">
                     <UiIcon name="eye" />{{ viewFinalizedDiff ? '返回编辑' : '对照定稿' }}
                   </button>
-                  <button type="button" @click="discardFinalizedRevision">
+                  <button v-if="!bookLocked" type="button" @click="discardFinalizedRevision">
                     <UiIcon name="reset" />放弃修订
                   </button>
-                  <button type="button" class="primary" :disabled="completingChapter" @click="completeChapterV2">
+                  <button v-if="!bookLocked" type="button" class="primary" :disabled="completingChapter" @click="completeChapterV2">
                     <UiIcon name="check" />更新定稿并静默归档
                   </button>
                 </div>
@@ -2590,6 +2840,7 @@ function archiveRange() {
                 :class="{ 'pure-reading': annotationFilter === 'clean' }"
               >
                 <SelectionToolbar
+                  v-if="!bookLocked"
                   :text="editorSelection.text"
                   :position="selectionPos"
                   @annotate="handleSelectionAnnotate"
@@ -2616,6 +2867,7 @@ function archiveRange() {
                     ref="editor"
                     aria-label="章节正文"
                     class="manuscript"
+                    :readonly="bookLocked"
                     :style="{ fontSize: fontSize + 'px' }"
                     v-model="text"
                     @input="changed(); syncSelection(); syncBackdropScroll()"
@@ -2624,7 +2876,7 @@ function archiveRange() {
                     @mouseup="syncSelection"
                     @click="syncActiveAnnotationFromCaret"
                     @scroll="syncBackdropScroll(); syncSelection()"
-                    placeholder="从这一句开始……（也可切至上方「分镜与小纲」撰写细节分镜并让编辑部起草初稿）"
+                    :placeholder="bookLocked ? '当前作品已锁定（只读模式）' : '从这一句开始……（也可切至上方「分镜与小纲」撰写细节分镜并让编辑部起草初稿）'"
                     spellcheck="false"
                   ></textarea>
                 </div>
@@ -2642,12 +2894,13 @@ function archiveRange() {
               :active-annotation-id="activeAnnotationId"
               :pending-revision="pendingRevisionGraph"
               :paper-theme="paperTheme"
+              :readonly="bookLocked"
               @locate="locateAnnotationQuote"
               @count-changed="(n) => (openAnnotationCount = n)"
               @annotations-changed="onAnnotationsChanged"
               @filter-changed="onAnnotationFilterChanged"
               @active-changed="(id) => (activeAnnotationId = id)"
-              @graph-dispatched="(gid) => setActiveChapterGraph(detail?.id, gid)"
+              @graph-dispatched="onAssistantGraphDispatched"
               @revision-ready="handleRevisionReady"
               @open-revision="openRevisionModal"
               @request-review="requestAiReview"
@@ -2726,7 +2979,7 @@ function archiveRange() {
                 </template>
               </button>
               <button
-                v-if="text.trim() && currentWordBudget && (wordBudgetState === 'under' || wordBudgetState === 'over')"
+                v-if="!bookLocked && text.trim() && currentWordBudget && (wordBudgetState === 'under' || wordBudgetState === 'over')"
                 type="button"
                 class="quick-length-btn"
                 :data-mode="wordBudgetState === 'under' ? 'expand' : 'condense'"
@@ -2754,6 +3007,7 @@ function archiveRange() {
                 <UiIcon name="maximize" />专注
               </button>
               <button
+                v-if="!bookLocked"
                 type="button"
                 class="save-draft-btn"
                 :class="{ dirty: saveState === '等待保存' }"
@@ -2776,7 +3030,8 @@ function archiveRange() {
           :chapter="detail"
           :model-ready="modelReady"
           :active-graph-id="activeV2GraphId"
-          @graph-dispatched="(gid) => setActiveChapterGraph(detail?.id, gid)"
+          :readonly="bookLocked"
+          @graph-dispatched="onAssistantGraphDispatched"
           @workflow-done="onV2WorkflowDone"
           @workflow-failed="onV2WorkflowFailed"
           @open-revision="openRevisionModal"
@@ -2797,14 +3052,14 @@ function archiveRange() {
         <header class="work-page-head">
           <h1 ref="pageHeading" tabindex="-1">{{ workPage === '作品设定' && isAssetHubTab ? '文学资产' : workPage }}</h1>
           <div class="actions">
-            <button v-if="workPage === '作品设定' && book" @click="openOrganizer">
+            <button v-if="workPage === '作品设定' && book && !bookLocked" @click="openOrganizer">
               <UiIcon name="spark" />主编收件箱
             </button>
             <button @click="returnToOverview ? overview() : showPage('')">
               {{ returnToOverview ? '返回作品总览' : '返回手稿' }}
             </button>
             <button
-              v-if="workPage === '作品设定' && (isTextNoteTab || notesChanged)"
+              v-if="workPage === '作品设定' && !bookLocked && (isTextNoteTab || notesChanged)"
               class="primary"
               :disabled="notesSaving || !notesChanged"
               @click="saveNotes"
@@ -2813,6 +3068,24 @@ function archiveRange() {
             </button>
           </div>
         </header>
+
+        <div
+          v-if="bookLocked && book && workPage !== '我的书架' && workPage !== '新建作品'"
+          class="v2-locked-strip v2-locked-strip-page"
+          role="status"
+        >
+          <UiIcon name="lock" />
+          <span>当前作品已锁定为只读模式：仅可浏览与导出，无法调整作品或文学资产。</span>
+          <button type="button" class="v2-mini-btn v2-nowrap-btn" @click="overview">前往导出</button>
+          <button
+            type="button"
+            class="v2-mini-btn v2-nowrap-btn"
+            :disabled="lockingBookId === book.id"
+            @click="toggleBookLock(book.id, false)"
+          >
+            <UiIcon name="unlock" />解锁
+          </button>
+        </div>
 
         <form v-if="['新建作品', '新建章节', '重命名章节'].includes(workPage)" @submit.prevent="newItem">
           <label>
@@ -2856,9 +3129,11 @@ function archiveRange() {
           v-if="workPage === '我的书架'"
           :books="books"
           :current-id="book?.id ?? ''"
+          :locking-id="lockingBookId"
           @select="selectBook"
           @create="nameItem('新建作品')"
           @review-pending="openBookPendingCanon"
+          @toggle-lock="toggleBookLock"
         />
 
         <AssetOrganizer
@@ -2912,6 +3187,7 @@ function archiveRange() {
                 :key="book.id"
                 :book-id="book.id"
                 :cards="book.characters"
+                :readonly="bookLocked"
                 @saved="updateCharacter"
                 @deleted="deleteCharacter"
                 @jump="jumpToChapter"
@@ -2920,7 +3196,7 @@ function archiveRange() {
                 <summary>原有人物设定</summary>
                 <label>
                   原有人物设定原文
-                  <textarea v-model="formNotes.characters" rows="8" @input="noteEdited"></textarea>
+                  <textarea v-model="formNotes.characters" rows="8" :readonly="bookLocked" @input="!bookLocked && noteEdited()"></textarea>
                 </label>
               </details>
             </div>
@@ -2930,6 +3206,7 @@ function archiveRange() {
               :book-id="book.id"
               :entries="book.lore ?? []"
               :characters="book.characters"
+              :readonly="bookLocked"
               @saved="updateLore"
               @deleted="deleteLore"
             />
@@ -2938,6 +3215,7 @@ function archiveRange() {
               v-else-if="noteTab === 'proposals'"
               :book-id="book.id"
               :chapters="book.chapters"
+              :readonly="bookLocked"
               @changed="refreshBookOnly"
               @jump="jumpToChapter"
               @notice="notice"
@@ -2950,6 +3228,7 @@ function archiveRange() {
               :chapters="book.chapters"
               :characters="book.characters"
               :initial-status="canonInitialStatus"
+              :readonly="bookLocked"
               @jump="jumpToChapter"
               @changed="refreshBookOnly"
               @notice="notice"
@@ -2958,6 +3237,7 @@ function archiveRange() {
             <TimelineView
               v-else-if="noteTab === 'timeline'"
               :book-id="book.id"
+              :readonly="bookLocked"
               @jump="selectChapter"
               @changed="refreshBookOnly"
               @notice="notice"
@@ -2966,6 +3246,7 @@ function archiveRange() {
             <OutlineBoard
               v-else-if="noteTab === 'structure'"
               :book="book"
+              :readonly="bookLocked"
               @open-chapter="selectChapter"
               @open-outline="openOutline"
               @open-blueprint="showPage('立项蓝图')"
@@ -2978,12 +3259,14 @@ function archiveRange() {
               <textarea
                 :id="'book-note-' + noteTab"
                 v-model="formNotes[noteTab as keyof Notes]"
-                @input="noteEdited"
+                :readonly="bookLocked"
+                @input="!bookLocked && noteEdited()"
                 spellcheck="false"
               ></textarea>
               <small>
                 {{ countWords(formNotes[noteTab as keyof Notes]).toLocaleString() }} 字
-                <span v-if="notesChanged"> · 有未保存修改</span>
+                <span v-if="bookLocked"> · 只读锁定</span>
+                <span v-else-if="notesChanged"> · 有未保存修改</span>
               </small>
             </div>
           </div>
@@ -3029,7 +3312,7 @@ function archiveRange() {
                 <label>历史正文<textarea readonly rows="10" :value="historyText"></textarea></label>
                 <label>当前工作稿<textarea readonly rows="10" :value="text"></textarea></label>
               </div>
-              <button @click="restoreHistory">取回到工作稿</button>
+              <button v-if="!bookLocked" @click="restoreHistory">取回到工作稿</button>
             </template>
           </template>
         </template>

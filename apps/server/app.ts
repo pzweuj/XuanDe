@@ -84,6 +84,16 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       if (r.headers['sec-fetch-site'] === 'cross-site') fail(403, '请求来源不匹配')
     }
     if (path !== '/api/login' && !settings.authenticated(cookie(r))) fail(401, '请登录')
+    if (
+      path.startsWith('/api/books/:bid') &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(r.method) &&
+      path !== '/api/books/:bid/lock' &&
+      !path.endsWith('/cancel')
+    ) {
+      if (book(r).bookMeta().locked) {
+        fail(423, '该作品已锁定（只读模式），请先在书架或作品总览解锁后再进行调整')
+      }
+    }
   })
   app.addHook('onSend', async (r, p, payload) => {
     const path = r.routeOptions.url ?? ''
@@ -250,6 +260,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       chapterWordTolerance: v.chapterWordTolerance,
     })
     return { id: b.bookId, title: b.title, meta }
+  })
+  app.put(bp + '/lock', async (r) => {
+    const b = book(r)
+    const { locked } = z.object({ locked: z.boolean() }).parse(r.body)
+    const meta = b.saveBookMeta({ locked })
+    return { id: b.bookId, title: b.title, locked: meta.locked, meta }
   })
   app.delete(bp, async (r) => {
     library.delete(params(r).bid)
@@ -1356,6 +1372,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const entryId = decodeURIComponent(params(r).id ?? '')
     const item = agentRegistry.getItem(entryId)
     if (!item) fail(404, '未找到对应的 Agent 运行记录')
+    if (item.bookId && library.get(item.bookId).bookMeta().locked) {
+      fail(423, '该作品已锁定（只读模式），请先在书架或作品总览解锁后再重试')
+    }
     if (item.source === 'workflow' && item.graphId) {
       const b = library.get(item.bookId)
       const { graphId } = orchestrator.retryWorkflow(b, item.graphId)

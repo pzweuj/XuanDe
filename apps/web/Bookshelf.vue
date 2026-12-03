@@ -6,12 +6,14 @@ import UiIcon from './UiIcon.vue'
 const props = defineProps<{
   books: BookSummary[]
   currentId: string
+  lockingId?: string
 }>()
 
 const emit = defineEmits<{
   select: [id: string]
   create: []
   reviewPending: [id: string]
+  toggleLock: [id: string, locked: boolean]
 }>()
 
 const query = ref('')
@@ -74,13 +76,14 @@ function progressPct(b: BookSummary) {
         v-for="b in filtered"
         :key="b.id"
         class="shelf-card"
-        :class="{ active: b.id === currentId }"
+        :class="{ active: b.id === currentId, locked: b.locked }"
         :aria-label="b.title"
       >
         <div class="shelf-spine" aria-hidden="true"></div>
         <div class="shelf-body">
           <div class="shelf-badges">
             <span v-if="b.id === currentId" class="shelf-active-badge">当前作品</span>
+            <span v-if="b.locked" class="shelf-locked-badge"><UiIcon name="lock" />已锁定</span>
             <span v-if="b.genre" class="shelf-genre">{{ b.genre }}</span>
             <span v-if="b.chapterTargetWords" class="shelf-chapter-goal">
               章基准 {{ b.chapterTargetWords.toLocaleString() }} 字 ±{{ b.chapterWordTolerance ?? 20 }}%
@@ -128,16 +131,31 @@ function progressPct(b: BookSummary) {
               <span>{{ b.pendingFacts }} 条待核对</span>
               <UiIcon name="chevron-right" />
             </button>
-            <span v-else class="shelf-steady muted">状态平稳</span>
-            <button
-              type="button"
-              class="shelf-open-btn"
-              :class="b.id === currentId ? '' : 'primary'"
-              @click="emit('select', b.id)"
-            >
-              <UiIcon :name="b.id === currentId ? 'layers' : 'write'" />
-              {{ b.id === currentId ? '进入总览' : '切换到本书' }}
-            </button>
+            <span v-else class="shelf-steady muted">{{ b.locked ? '只读保护中' : '状态平稳' }}</span>
+            <div class="shelf-foot-actions">
+              <button
+                type="button"
+                class="shelf-lock-btn"
+                :class="{ 'is-locked': b.locked }"
+                :disabled="lockingId === b.id"
+                :aria-pressed="Boolean(b.locked)"
+                :aria-label="b.locked ? `解锁作品《${b.title}》` : `锁定作品《${b.title}》`"
+                :title="b.locked ? '作品已锁定（只读模式，可导出），点击解锁' : '锁定作品为只读，禁止修改作品与资产（仍可导出）'"
+                @click.stop="emit('toggleLock', b.id, !b.locked)"
+              >
+                <UiIcon :name="b.locked ? 'lock' : 'unlock'" />
+                <span>{{ b.locked ? '已锁定' : '锁定' }}</span>
+              </button>
+              <button
+                type="button"
+                class="shelf-open-btn"
+                :class="b.id === currentId ? '' : 'primary'"
+                @click="emit('select', b.id)"
+              >
+                <UiIcon :name="b.id === currentId ? 'layers' : b.locked ? 'eye' : 'write'" />
+                {{ b.id === currentId ? '进入总览' : '切换到本书' }}
+              </button>
+            </div>
           </footer>
         </div>
       </article>
@@ -228,6 +246,9 @@ function progressPct(b: BookSummary) {
 .shelf-card.active .shelf-spine {
   background: var(--accent);
 }
+.shelf-card.locked .shelf-spine {
+  background: #b97d2c;
+}
 .shelf-body {
   flex: 1;
   min-width: 0;
@@ -256,6 +277,23 @@ function progressPct(b: BookSummary) {
 .shelf-active-badge {
   background: var(--accent);
   color: #fff;
+}
+.shelf-locked-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: #fdf3e1;
+  color: #8a5614;
+  border: 1px solid #e8ca94;
+}
+.shelf-locked-badge .ui-icon {
+  width: 11px;
+  height: 11px;
 }
 .shelf-genre {
   background: var(--field);
@@ -360,6 +398,35 @@ function progressPct(b: BookSummary) {
 .shelf-pending-btn .ui-icon {
   width: 13px;
   height: 13px;
+}
+.shelf-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.shelf-lock-btn {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  line-height: 1;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.shelf-lock-btn .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+.shelf-lock-btn.is-locked {
+  background: #fdf3e1;
+  border-color: #dfb975;
+  color: #8a5614;
+  font-weight: 600;
+}
+.shelf-lock-btn.is-locked:hover {
+  background: #f9e6c3;
+  border-color: #cfa050;
 }
 .shelf-open-btn {
   height: 32px;

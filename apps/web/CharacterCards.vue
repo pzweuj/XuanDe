@@ -14,7 +14,7 @@ import {
 } from './client'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{ bookId: string; cards: CharacterCard[] }>()
+const props = defineProps<{ bookId: string; cards: CharacterCard[]; readonly?: boolean }>()
 const emit = defineEmits<{
   saved: [card: CharacterCard]
   deleted: [id: string]
@@ -95,6 +95,7 @@ function splitList(text: string) {
 }
 
 async function edit(card?: CharacterCard) {
+  if (props.readonly) return
   inspecting.value = undefined
   draft.value = card
     ? {
@@ -160,6 +161,7 @@ function onCardClick(card: CharacterCard, e: MouseEvent) {
 }
 
 async function remove(card: CharacterCard) {
+  if (props.readonly) return
   if (!window.confirm(`确定删除人物卡「${card.name}」？已归档的正史记录不会被删除。`)) return
   await api(`/books/${props.bookId}/characters/${card.id}`, 'DELETE')
   if (inspecting.value?.id === card.id) inspecting.value = undefined
@@ -242,7 +244,7 @@ async function remove(card: CharacterCard) {
           <p v-if="inspecting.identity">{{ inspecting.identity }}</p>
         </div>
         <div class="actions">
-          <button @click="edit(inspecting)"><UiIcon name="write" />编辑设定</button>
+          <button v-if="!readonly" @click="edit(inspecting)"><UiIcon name="write" />编辑设定</button>
           <button @click="inspecting = undefined">返回列表</button>
         </div>
       </header>
@@ -331,6 +333,7 @@ async function remove(card: CharacterCard) {
             aria-label="搜索人物"
           />
           <button
+            v-if="!readonly"
             type="button"
             class="primary asset-create-btn"
             aria-label="新增人物卡"
@@ -362,10 +365,10 @@ async function remove(card: CharacterCard) {
               <button title="查看动态档案" :aria-label="'查看' + card.name + '档案'" @click="inspecting = card">
                 <UiIcon name="eye" />
               </button>
-              <button title="编辑人物卡" :aria-label="'编辑' + card.name" @click="edit(card)">
+              <button v-if="!readonly" title="编辑人物卡" :aria-label="'编辑' + card.name" @click="edit(card)">
                 <UiIcon name="write" />
               </button>
-              <button title="删除人物卡" :aria-label="'删除' + card.name" @click="remove(card)">
+              <button v-if="!readonly" title="删除人物卡" :aria-label="'删除' + card.name" @click="remove(card)">
                 <UiIcon name="trash" />
               </button>
             </div>
@@ -400,7 +403,7 @@ async function remove(card: CharacterCard) {
             <button class="link" @click="inspecting = card">动态档案 ›</button>
           </footer>
         </article>
-        <button class="entry-add" @click="edit()"><UiIcon name="plus" />新增人物卡</button>
+        <button v-if="!readonly" class="entry-add" @click="edit()"><UiIcon name="plus" />新增人物卡</button>
       </div>
     </template>
   </section>

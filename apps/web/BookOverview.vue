@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, computeWordBudget, states, type Book, type Chapter } from './client'
 import UiIcon, { type IconName } from './UiIcon.vue'
 
 const props = withDefaults(
-  defineProps<{ book: Book; current?: Chapter; modelReady?: boolean }>(),
-  { modelReady: true },
+  defineProps<{ book: Book; current?: Chapter; modelReady?: boolean; locking?: boolean }>(),
+  { modelReady: true, locking: false },
 )
 const emit = defineEmits<{
   chapter: [id: string]
@@ -18,12 +18,17 @@ const emit = defineEmits<{
   organize: []
   note: [key: string]
   openSettings: [tab: 'agents' | 'models']
+  toggleLock: [locked: boolean]
   refresh: []
   deletedBook: []
   notice: [msg: string]
 }>()
 
+const isLocked = computed(() => Boolean(props.book.meta?.locked))
 const editingMeta = ref(false)
+watch(isLocked, (locked) => {
+  if (locked) editingMeta.value = false
+})
 const exportMenuOpen = ref(false)
 const exportMenuRef = ref<HTMLElement>()
 
@@ -87,7 +92,7 @@ const volumes = computed(() => {
 
 const sorting = ref(false)
 async function autoSort() {
-  if (sorting.value) return
+  if (sorting.value || isLocked.value) return
   sorting.value = true
   try {
     const res = await api<{ volumeCount: number; chapterCount: number; movedChapters: number }>(
@@ -126,6 +131,21 @@ interface NextActionItem {
 
 const nextActions = computed<NextActionItem[]>(() => {
   const items: NextActionItem[] = []
+  if (isLocked.value) {
+    if (props.current) {
+      const ch = props.current
+      items.push({
+        id: 'continue',
+        tone: 'ready',
+        icon: 'eye',
+        title: `只读浏览：《${ch.title}》`,
+        desc: `${ch.volume} · ${(ch.wordCount ?? 0).toLocaleString()} 字 · 作品已锁定，仍可浏览与导出`,
+        cta: '阅读正文',
+        run: () => emit('chapter', ch.id),
+      })
+    }
+    return items
+  }
   if (props.modelReady === false) {
     items.push({
       id: 'model',
@@ -218,6 +238,7 @@ function resourceSummary(key: string) {
 }
 
 function startEditMeta() {
+  if (isLocked.value) return
   metaTitle.value = props.book.title
   metaGenre.value = props.book.meta?.genre ?? ''
   metaSynopsis.value = props.book.meta?.synopsis ?? ''
@@ -249,6 +270,7 @@ async function saveMeta() {
 }
 
 async function removeChapter(ch: Chapter) {
+  if (isLocked.value) return
   if (!window.confirm(`确定删除章节「${ch.title}」及其全部草稿与历史版本？此操作不可撤销。`)) return
   await api(`/books/${props.book.id}/chapters/${ch.id}`, 'DELETE')
   emit('refresh')
@@ -256,6 +278,7 @@ async function removeChapter(ch: Chapter) {
 }
 
 async function removeBook() {
+  if (isLocked.value) return
   if (!window.confirm(`确定彻底删除整部作品《${props.book.title}》？所有手稿与正史将不可恢复。`)) return
   await api(`/books/${props.book.id}`, 'DELETE')
   emit('deletedBook')
@@ -265,9 +288,31 @@ async function removeBook() {
   <section class="book-overview" aria-label="作品总览">
     <header class="book-cover">
       <div class="cover-top">
-        <span v-if="book.meta?.genre" class="genre-pill">{{ book.meta.genre }}</span>
+        <div class="cover-pills">
+          <span v-if="book.meta?.genre" class="genre-pill">{{ book.meta.genre }}</span>
+          <span v-if="isLocked" class="locked-pill"><UiIcon name="lock" />已锁定 · 只读</span>
+        </div>
         <div class="cover-utils">
-          <button class="ghost-btn" @click="startEditMeta"><UiIcon name="write" />编辑作品信息</button>
+          <button
+            type="button"
+            class="ghost-btn lock-toggle-btn"
+            :class="{ 'is-locked': isLocked }"
+            :disabled="locking"
+            :aria-pressed="isLocked"
+            :title="isLocked ? '点击解锁作品，恢复编辑与资产调整' : '锁定作品为只读模式，禁止修改作品与资产（仍可导出）'"
+            @click="emit('toggleLock', !isLocked)"
+          >
+            <UiIcon :name="isLocked ? 'lock' : 'unlock'" />{{ isLocked ? '已锁定' : '锁定作品' }}
+          </button>
+          <button
+            type="button"
+            class="ghost-btn"
+            :disabled="isLocked"
+            :title="isLocked ? '作品已锁定，解锁后可编辑作品信息' : '编辑作品信息'"
+            @click="startEditMeta"
+          >
+            <UiIcon name="write" />编辑作品信息
+          </button>
           <span class="cover-util-sep" aria-hidden="true"></span>
           <div ref="exportMenuRef" class="v2-dropdown-wrap">
             <button
@@ -320,16 +365,16 @@ async function removeBook() {
       </div>
       <div class="cover-actions" :class="{ 'has-current': !!current }">
         <button v-if="current" class="primary cover-primary-btn" @click="emit('chapter', current.id)">
-          <UiIcon name="write" />继续写作
+          <UiIcon :name="isLocked ? 'eye' : 'write'" />{{ isLocked ? '阅读正文' : '继续写作' }}
         </button>
-        <button v-else class="primary cover-primary-btn" @click="emit('create')">
+        <button v-else class="primary cover-primary-btn" :disabled="isLocked" @click="emit('create')">
           <UiIcon name="plus" />新建章节
         </button>
         <div class="cover-secondary-actions">
-          <button v-if="current" class="ghost-btn solid" @click="emit('create')">
+          <button v-if="current" class="ghost-btn solid" :disabled="isLocked" @click="emit('create')">
             <UiIcon name="plus" />新建章节
           </button>
-          <button class="ghost-btn solid" @click="emit('import')">
+          <button class="ghost-btn solid" :disabled="isLocked" @click="emit('import')">
             <UiIcon name="folder" />导入手稿
           </button>
           <button class="ghost-btn solid" @click="emit('search')">
@@ -339,6 +384,14 @@ async function removeBook() {
         <small v-if="current" class="cover-current-hint">{{ current.volume }} · {{ current.title }}</small>
       </div>
     </header>
+
+    <div v-if="isLocked" class="book-locked-banner" role="status">
+      <UiIcon name="lock" />
+      <span>当前作品已锁定为只读模式：禁止修改作品信息、章节手稿、批注与文学资产，仍可正常浏览与导出。</span>
+      <button type="button" class="ghost-btn unlock-inline-btn" :disabled="locking" @click="emit('toggleLock', false)">
+        <UiIcon name="unlock" />解锁
+      </button>
+    </div>
 
     <section v-if="nextActions.length" class="next-step-strip" aria-label="下一步建议">
       <div
@@ -427,8 +480,8 @@ async function removeBook() {
                 （含 {{ (book.volumes?.length ?? 0) - volumes.length }} 空卷）
               </template>
             </button>
-            <button @click="emit('import')">导入手稿</button>
-            <button v-if="current" @click="emit('create')"><UiIcon name="plus" />新建章节</button>
+            <button :disabled="isLocked" @click="emit('import')">导入手稿</button>
+            <button v-if="current" :disabled="isLocked" @click="emit('create')"><UiIcon name="plus" />新建章节</button>
           </div>
         </header>
         <p v-if="!volumes.length" class="empty-contents">建好第一章，或导入已有的 Markdown、TXT 手稿。</p>
@@ -456,24 +509,30 @@ async function removeBook() {
               <small class="state-chip" :data-state="ch.archive">{{ states[ch.archive] }}</small>
             </button>
             <button class="outline-link" :aria-label="ch.title + '的小纲'" @click="emit('outline', ch.id)">小纲</button>
-            <button class="del-link" title="删除章节" :aria-label="'删除' + ch.title" @click="removeChapter(ch)">
+            <button
+              v-if="!isLocked"
+              class="del-link"
+              title="删除章节"
+              :aria-label="'删除' + ch.title"
+              @click="removeChapter(ch)"
+            >
               <UiIcon name="trash" />
             </button>
           </div>
         </details>
         <footer v-if="book.chapters.length" class="actions">
-          <button :disabled="sorting" @click="autoSort">
+          <button :disabled="sorting || isLocked" @click="autoSort">
             {{ sorting ? '排序中…' : '按卷章号排序' }}
           </button>
-          <button @click="emit('order')">调整章序</button>
-          <button :disabled="!finished" @click="emit('archive')">按章归档</button>
+          <button :disabled="isLocked" @click="emit('order')">调整章序</button>
+          <button :disabled="!finished || isLocked" @click="emit('archive')">按章归档</button>
         </footer>
       </section>
 
       <section class="resources">
         <header class="section-bar">
           <h2>文学资产与设定</h2>
-          <button @click="emit('organize')"><UiIcon name="spark" />主编收件箱（批量导入）</button>
+          <button :disabled="isLocked" @click="emit('organize')"><UiIcon name="spark" />主编收件箱（批量导入）</button>
         </header>
         <button v-for="item in resources" :key="item.key" @click="emit('note', item.key)">
           <span class="resource-icon"><UiIcon :name="item.icon" /></span>
@@ -496,12 +555,78 @@ async function removeBook() {
   border-top: 1px solid var(--line);
 }
 .book-cover,
+.book-locked-banner,
 .meta-editor,
 .next-step-strip,
 .asset-kpi-strip,
 .overview-columns {
   max-width: 1480px;
   margin-inline: auto;
+}
+.cover-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.locked-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #fdf3e1;
+  color: #8a5614;
+  border: 1px solid #dfb975;
+}
+.locked-pill .ui-icon {
+  width: 12px;
+  height: 12px;
+}
+.lock-toggle-btn.is-locked {
+  background: #fdf3e1;
+  border-color: #dfb975;
+  color: #8a5614;
+  font-weight: 600;
+}
+.lock-toggle-btn.is-locked:hover {
+  background: #f9e6c3;
+  border-color: #cfa050;
+}
+.book-locked-banner {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid #e6c98e;
+  background: #fdf6e7;
+  color: #7c4d12;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.book-locked-banner .ui-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.book-locked-banner > span {
+  flex: 1;
+  min-width: 0;
+}
+.unlock-inline-btn {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+  background: #fff;
+  border-color: #dfb975;
+  color: #7c4d12;
+}
+.unlock-inline-btn:hover {
+  background: #f9e6c3;
 }
 .cover-util-sep {
   width: 1px;
