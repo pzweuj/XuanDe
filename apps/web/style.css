@@ -552,6 +552,7 @@ small,
   margin: 9px 18px 18px;
   gap: 8px;
   color: var(--ink);
+  text-decoration: none;
 }
 .brand,
 .nav-group {
@@ -5546,9 +5547,6 @@ summary {
   .nav-open .app-nav {
     padding: 6px 0 calc(8px + env(safe-area-inset-bottom, 0px));
     overflow: hidden;
-  }
-  .nav-open .app-nav .brand {
-    display: none;
   }
   .nav-open .app-nav .book-switch {
     padding: 2px 8px 6px;

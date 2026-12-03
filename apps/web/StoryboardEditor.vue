@@ -212,7 +212,7 @@ async function saveAllAndGenerate() {
 </script>
 
 <template>
-  <section class="v2-storyboard-workspace" aria-label="分镜与小纲导演区">
+  <section :key="chapterId" class="v2-storyboard-workspace" aria-label="分镜与小纲导演区">
     <div v-if="errorMsg" class="v2-banner v2-banner-err" role="alert">{{ errorMsg }}</div>
     <div v-if="statusMsg" class="v2-banner v2-banner-ok" role="status">{{ statusMsg }}</div>
 

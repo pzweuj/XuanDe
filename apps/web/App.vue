@@ -387,6 +387,11 @@ watch([workPage, settingsPage, agentsPage, mobilePane, detail], () => {
 function bookPath(view: 'book' | 'manuscript', id = book.value?.id) {
   return id ? '/?' + new URLSearchParams({ book: id, view }) : '/'
 }
+async function goHome() {
+  await flushIfNeeded()
+  changeUrl('/')
+  await syncPage()
+}
 async function overview() {
   if (!book.value) return
   await flushIfNeeded()
@@ -1312,6 +1317,7 @@ function syncBackdropScroll() {
   backdrop.value.scrollTop = editor.value.scrollTop
   backdrop.value.scrollLeft = editor.value.scrollLeft
 }
+watch(backdrop, syncBackdropScroll, { flush: 'post' })
 
 function syncActiveAnnotationFromCaret() {
   const el = editor.value
@@ -2125,10 +2131,10 @@ function archiveRange() {
     }"
   >
     <aside class="app-nav" aria-label="主导航">
-      <div class="brand">
+      <a class="brand" href="/" aria-label="XuanDe 主页" @click.left.exact.prevent="goHome">
         <img src="/xuande-icon.png" width="28" height="28" alt="" />
         <strong>Xuan<span>De</span></strong>
-      </div>
+      </a>
       <section class="library book-switch">
         <div class="library-title">
           <h2>当前作品</h2>
@@ -2801,7 +2807,7 @@ function archiveRange() {
               </div>
             </aside>
 
-            <div class="paper">
+            <div :key="detail.id" class="paper">
               <div class="paper-meta">
                 <span>{{ detail.volume }}</span>
                 <span>·</span>
@@ -2892,6 +2898,7 @@ function archiveRange() {
                 />
                 <div class="manuscript-editor-wrap">
                   <div
+                    v-if="resolvedAnnotationRanges.length"
                     ref="backdrop"
                     class="manuscript-backdrop"
                     :style="{ fontSize: fontSize + 'px' }"
@@ -2917,7 +2924,7 @@ function archiveRange() {
                     @keyup="syncSelection"
                     @mouseup="syncSelection"
                     @click="syncActiveAnnotationFromCaret"
-                    @scroll="syncBackdropScroll(); syncSelection()"
+                    @scroll="syncBackdropScroll(); if (selectionPos) syncSelection()"
                     :placeholder="bookLocked ? '当前作品已锁定（只读模式）' : '从这一句开始……（也可切至上方「分镜与小纲」撰写细节分镜并让编辑部起草初稿）'"
                     spellcheck="false"
                   ></textarea>
