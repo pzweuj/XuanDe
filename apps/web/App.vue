@@ -873,7 +873,6 @@ function closeMenus() {
 
 onMounted(async () => {
   window.addEventListener('signed-out', signedOut)
-  window.addEventListener('beforeunload', leaving)
   window.addEventListener('click', closeMenus)
   try {
     await init()
@@ -887,16 +886,8 @@ onBeforeUnmount(() => {
   clearTimeout(timer)
   clearTimeout(toast)
   window.removeEventListener('signed-out', signedOut)
-  window.removeEventListener('beforeunload', leaving)
   window.removeEventListener('click', closeMenus)
 })
-function leaving(e: BeforeUnloadEvent) {
-  const proseDirty = detail.value && (text.value !== detail.value.draft.text || saving)
-  if (proseDirty || notesChanged.value) {
-    e.preventDefault()
-    e.returnValue = ''
-  }
-}
 async function openBook(id: string, chapter?: string, loadChapter = true) {
   await flushIfNeeded()
   book.value = await api<Book>('/books/' + id)
