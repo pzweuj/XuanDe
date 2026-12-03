@@ -108,12 +108,6 @@ export function getTextareaSelectionPosition(
   const visibleTop = Math.max(0, startTop)
   const visibleBottom = Math.min(el.clientHeight, endTop + lineHeight)
 
-  const minClearanceTop = 52
-  const placement: 'above' | 'below' = visibleTop >= minClearanceTop ? 'above' : 'below'
-  const top = placement === 'above' ? visibleTop - 8 : Math.min(el.clientHeight - 44, visibleBottom + 8)
-
-  const padX = Math.min(150, el.clientWidth / 2)
-  const left = Math.max(padX, Math.min(el.clientWidth - padX, rawCenterX))
-
-  return { left, top, placement }
+  const above = visibleTop > el.clientHeight - visibleBottom
+  return { left: rawCenterX, top: above ? visibleTop : visibleBottom, placement: above ? 'above' : 'below' }
 }

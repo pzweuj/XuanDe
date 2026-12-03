@@ -19,7 +19,7 @@ const emit = defineEmits<{
 
 const mode = ref<'bar' | 'annotate'>('bar')
 const note = ref('')
-const noteInput = ref<HTMLInputElement>()
+const noteInput = ref<HTMLTextAreaElement>()
 
 watch(
   () => props.text,
@@ -42,15 +42,23 @@ function submitAnnotate() {
   mode.value = 'bar'
   note.value = ''
 }
+
+function submitOnEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  submitAnnotate()
+}
 </script>
 <template>
   <div
     v-if="text.trim() && position"
     class="selection-toolbar"
-    :class="[`place-${position.placement}`, { expanded: mode !== 'bar' }]"
+    :class="{ 'st-expanded': mode === 'annotate' }"
     :style="{
-      left: position.left + 'px',
-      top: position.top + 'px',
+      '--anchor-x': position.left + 'px',
+      '--anchor-y': position.placement === 'above'
+        ? `calc(${position.top}px - 100% - 8px)`
+        : `calc(${position.top}px + 8px)`,
     }"
     role="toolbar"
     aria-label="正文选区快捷操作"
@@ -77,12 +85,12 @@ function submitAnnotate() {
       </button>
       <button
         type="button"
-        class="st-btn st-icon-only"
+        class="st-btn"
         title="复制选中片段"
         aria-label="复制选中片段"
         @click="emit('copy')"
       >
-        <UiIcon name="copy" />
+        <UiIcon name="copy" /><span class="st-copy-label">复制</span>
       </button>
     </div>
 
@@ -92,15 +100,16 @@ function submitAnnotate() {
       @submit.prevent="submitAnnotate"
       @mousedown.stop
     >
-      <input
+      <textarea
         ref="noteInput"
         v-model="note"
-        type="text"
+        rows="3"
         class="st-input"
-        placeholder="输入你的修改意见（回车加入批注轨道，确认后才改稿）…"
+        placeholder="输入修改意见，回车保存"
         aria-label="划词批注意见"
+        @keydown.enter.exact="submitOnEnter"
         @keydown.esc.stop.prevent="mode = 'bar'"
-      />
+      ></textarea>
       <button type="submit" class="st-btn st-primary" :disabled="!note.trim()">
         <UiIcon name="check" />保存批注
       </button>
@@ -112,9 +121,18 @@ function submitAnnotate() {
 .selection-toolbar {
   position: absolute;
   z-index: 12;
-  transform: translate(-50%, -100%);
-  max-width: min(calc(100% - 16px), 460px);
-  padding: 5px 6px;
+  top: 0;
+  left: 0;
+  --toolbar-width: 360px;
+  --button-height: 40px;
+  width: min(var(--toolbar-width), calc(100% - 8px));
+  max-height: calc(100% - 8px);
+  overflow: auto;
+  transform: translate(
+    clamp(4px, calc(var(--anchor-x) - 50%), calc(100cqw - 100% - 4px)),
+    clamp(4px, var(--anchor-y), calc(100cqh - 100% - 4px))
+  );
+  padding: 12px;
   border-radius: 10px;
   border: 1px solid var(--line-strong);
   background: var(--sheet);
@@ -122,37 +140,38 @@ function submitAnnotate() {
   box-shadow: var(--shadow-md);
   transition: opacity 0.12s ease;
 }
-.selection-toolbar.place-below {
-  transform: translate(-50%, 0);
+.selection-toolbar.st-expanded {
+  --toolbar-width: 420px;
 }
 .st-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, .9fr);
+  gap: 8px 4px;
 }
 .st-count {
-  font-size: 12px;
+  grid-column: 1 / -1;
+  font-size: 14px;
   color: var(--muted);
-  padding: 0 6px 0 4px;
-  border-right: 1px solid var(--line);
 }
 .st-btn {
-  padding: 3px 9px;
-  font-size: 12px;
+  justify-content: center;
+  min-height: var(--button-height);
+  padding: 5px 6px;
+  font-size: 16px;
   line-height: 1.4;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink);
-  gap: 4px;
+  gap: 6px;
+  white-space: nowrap;
 }
 .st-btn:hover:not(:disabled) {
   background: var(--field);
 }
 .st-btn .ui-icon {
-  width: 13px;
-  height: 13px;
+  width: 18px;
+  height: 18px;
 }
 .st-primary {
   background: var(--primary-bg);
@@ -163,36 +182,41 @@ function submitAnnotate() {
   background: var(--primary-hover);
   color: var(--primary-ink);
 }
-.st-icon-only {
-  padding: 4px 6px;
-}
 .st-rewrite-form {
   display: flex;
-  align-items: center;
-  gap: 5px;
-  width: min(420px, 78vw);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .st-input {
-  flex: 1;
+  flex: 0 0 100%;
   min-width: 0;
-  padding: 4px 8px;
-  font-size: 12.5px;
+  padding: 8px 10px;
+  font-size: 16px;
+  line-height: 1.5;
+  resize: none;
   border-radius: 7px;
   background: var(--paper);
 }
-@media (max-width: 850px) {
-  .selection-toolbar,
-  .selection-toolbar.place-below {
-    position: sticky;
-    top: 4px;
-    left: auto !important;
-    transform: none;
-    margin: 0 auto 8px;
-    width: fit-content;
-    max-width: 100%;
+@media (max-width: 850px), (pointer: coarse) {
+  .selection-toolbar {
+    --button-height: 46px;
   }
-  .st-rewrite-form {
-    width: min(340px, 88vw);
+}
+@container (max-width: 330px) {
+  .st-row {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 46px;
+  }
+  .st-copy-label {
+    display: none;
+  }
+}
+@container (max-width: 260px) {
+  .st-row {
+    grid-template-columns: 1fr;
+  }
+  .st-copy-label {
+    display: inline;
   }
 }
 </style>
