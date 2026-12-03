@@ -66,7 +66,7 @@ type AnnotationRailHandle = {
 }
 
 type AssetTab = keyof Notes | 'lore' | 'proposals' | 'canon' | 'timeline' | 'structure'
-type AnnotationFilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
+type AnnotationFilterMode = 'all' | 'continuity' | 'editor' | 'author'
 
 const authed = ref(false)
 const loading = ref(true)
@@ -872,7 +872,7 @@ async function loadChapterAnnotations(bookId: string, chapterId: string) {
     chapterAnnotations.value = items
     const activeCount = items.filter((a) => a.status === 'open' || a.status === 'accepted').length
     openAnnotationCount.value = activeCount
-    if (activeCount > 0 && annotationFilter.value !== 'clean' && !isMobileViewport()) {
+    if (activeCount > 0 && !isMobileViewport()) {
       showAnnotationRail.value = true
     }
   } catch {
@@ -1139,7 +1139,7 @@ watch(
   text,
   (val) => {
     clearTimeout(highlightTimer)
-    if (val.length <= 4000 || !chapterAnnotations.value.length || annotationFilter.value === 'clean') {
+    if (val.length <= 4000 || !chapterAnnotations.value.length || !showAnnotationRail.value) {
       highlightText.value = val
     } else {
       highlightTimer = setTimeout(() => {
@@ -1152,7 +1152,7 @@ watch(
 onBeforeUnmount(() => clearTimeout(highlightTimer))
 
 const resolvedAnnotationRanges = computed<HighlightRange[]>(() => {
-  if (annotationFilter.value === 'clean' || chapterMode.value !== 'prose') return []
+  if (!showAnnotationRail.value || chapterMode.value !== 'prose') return []
   const body = highlightText.value
   if (!body) return []
   const ranges: HighlightRange[] = []
@@ -2748,7 +2748,6 @@ function archiveRange() {
                 <span>{{ detail.volume }}</span>
                 <span>·</span>
                 <span class="state-chip" :data-state="detail.archive">{{ states[detail.archive] }}</span>
-                <span v-if="annotationFilter === 'clean'" class="v2-pure-chip">纯净阅读</span>
               </div>
               <div class="split-title">
                 <h1>{{ detail.title }}</h1>
@@ -2823,7 +2822,6 @@ function archiveRange() {
               <div
                 v-show="!(viewFinalizedDiff && isFinalized && hasFinalizedEdits)"
                 class="manuscript-stage"
-                :class="{ 'pure-reading': annotationFilter === 'clean' }"
               >
                 <SelectionToolbar
                   v-if="!bookLocked"

@@ -231,11 +231,12 @@ try {
   await rail.waitFor()
   await rail.getByText('动作略平，可加强压迫感').waitFor()
 
-  // Verify inline highlight mark renders in backdrop & hides cleanly in pure reading mode
+  // Verify inline highlight mark renders in backdrop & hides cleanly when closing the annotation rail
   await page.locator('.manuscript-backdrop mark').first().waitFor()
-  await rail.getByRole('button', { name: '纯净阅读', exact: true }).click()
+  await page.locator('.v2-rail-toggle').click()
   assert.equal(await page.locator('.manuscript-backdrop mark').count(), 0)
-  await rail.getByRole('button', { name: /全部/ }).click()
+  await page.locator('.v2-rail-toggle').click()
+  await rail.waitFor()
   await page.locator('.manuscript-backdrop mark').first().waitFor()
 
   await rail.locator('.v2-ann-card', { hasText: '动作略平' }).getByRole('button', { name: '采纳', exact: true }).click()

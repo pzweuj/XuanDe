@@ -26,7 +26,7 @@ const emit = defineEmits<{
   locate: [quote: string, startOffset: number, endOffset: number, annotationId: string]
   countChanged: [openCount: number]
   annotationsChanged: [items: AnnotationItem[]]
-  filterChanged: [filter: 'all' | 'clean' | 'continuity' | 'editor' | 'author']
+  filterChanged: [filter: 'all' | 'continuity' | 'editor' | 'author']
   activeChanged: [id: string]
   graphDispatched: [graphId: string]
   revisionReady: [graph: WorkflowGraph]
@@ -35,7 +35,7 @@ const emit = defineEmits<{
   close: []
 }>()
 
-type FilterMode = 'all' | 'clean' | 'continuity' | 'editor' | 'author'
+type FilterMode = 'all' | 'continuity' | 'editor' | 'author'
 
 const annotations = ref<AnnotationItem[]>([])
 const loading = ref(false)
@@ -167,7 +167,6 @@ watch(
 )
 
 const visibleAnnotations = computed(() => {
-  if (filter.value === 'clean') return []
   return annotations.value.filter((a) => {
     if (!showResolved.value && (a.status === 'resolved' || a.status === 'dismissed')) return false
     if (filter.value === 'continuity') return a.source === 'continuity'
@@ -658,9 +657,6 @@ function onGraphFailed(g: WorkflowGraph) {
             <button type="button" :class="{ active: filter === 'all' }" @click="setFilter('all')">
               全部 ({{ counts.all }})
             </button>
-            <button type="button" :class="{ active: filter === 'clean' }" @click="setFilter('clean')">
-              纯净阅读
-            </button>
             <button
               type="button"
               :class="{ active: filter === 'continuity' }"
@@ -678,7 +674,7 @@ function onGraphFailed(g: WorkflowGraph) {
 
           <!-- One-click Accept All / Unaccept All bar (Desktop & Mobile) -->
           <div
-            v-if="filter !== 'clean' && ((selectableAiAnnotations.length > 0 && !readonly) || (isMobile && visibleAnnotations.length > 1))"
+            v-if="(selectableAiAnnotations.length > 0 && !readonly) || (isMobile && visibleAnnotations.length > 1)"
             class="v2-ar-batch-bar"
           >
             <button
@@ -768,10 +764,7 @@ function onGraphFailed(g: WorkflowGraph) {
           @touchstart.passive="onCardTouchStart"
           @touchend="onCardTouchEnd"
         >
-          <p v-if="filter === 'clean'" class="v2-empty">
-            已开启纯净阅读模式，所有批注与正文高亮已临时隐藏。切换回「全部」可继续审阅。
-          </p>
-          <p v-else-if="loading" class="v2-empty">正在加载批注…</p>
+          <p v-if="loading" class="v2-empty">正在加载批注…</p>
           <p v-else-if="!currentCard" class="v2-empty">
             当前无待处理批注。可在正文划词「添加批注」，或点击上方「AI 复审」获取连贯性与文学意见。
           </p>
@@ -932,10 +925,7 @@ function onGraphFailed(g: WorkflowGraph) {
 
         <!-- Desktop Rail List OR Mobile Quick List Mode -->
         <div v-else ref="railListEl" class="v2-ar-list">
-          <p v-if="filter === 'clean'" class="v2-empty">
-            已开启纯净阅读模式，所有批注与正文高亮已临时隐藏。切换回「全部」可继续审阅。
-          </p>
-          <p v-else-if="loading" class="v2-empty">正在加载批注…</p>
+          <p v-if="loading" class="v2-empty">正在加载批注…</p>
           <p v-else-if="!visibleAnnotations.length" class="v2-empty">
             当前无待处理批注。可在左侧正文划词「添加批注」，或点击「AI 复审」获取连贯性与文学意见。
           </p>
