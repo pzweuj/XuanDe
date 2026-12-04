@@ -23,7 +23,7 @@ import {
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { wordCount, type Book } from './storage.js'
 import { characterSchema, loreSchema, normalizeProposalData } from './story.js'
-import { atomic, fail, hash, id, jsonResult, label } from './util.js'
+import { atomic, fail, hash, id, jsonResult, label, uid } from './util.js'
 
 const reservedVolume = /^(con|aux|nul|prn|com[1-9]|lpt[1-9])$/i
 
@@ -255,6 +255,7 @@ export const organizePlanSchema = z.object({
 export type OrganizePlan = z.infer<typeof organizePlanSchema>
 
 export const organizeApplySchema = z.object({
+  jobId: uid.optional(),
   noteMode: z.enum(['merge', 'replace']).default('merge'),
   plan: organizePlanSchema,
   files: z
@@ -557,6 +558,7 @@ export interface OrganizeJobState {
   usage: TokenUsage
   activity: PiActivityState
   created: number
+  finishedAt?: number
 }
 
 interface FileDigest {
@@ -822,18 +824,69 @@ function buildSandboxPreview(
   }
 }
 
+const DEFAULT_MAX_ORGANIZE_JOBS = 12
+const DEFAULT_ORGANIZE_JOB_TTL_MS = 30 * 60 * 1000
+const DEFAULT_ORGANIZE_SWEEP_MS = 5 * 60 * 1000
+
 export class AssetOrganizer {
   readonly events = new EventEmitter()
   private jobs = new Map<string, OrganizeJobState>()
   private controllers = new Map<string, AbortController>()
   private activeSandboxes = new Set<OrganizerSandbox>()
+  private readonly maxJobs: number
+  private readonly ttlMs: number
+  private sweepTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(
     private settings: Settings,
     private registry?: AgentRegistry,
+    opts?: { maxJobs?: number; ttlMs?: number; sweepIntervalMs?: number },
   ) {
+    this.maxJobs = Math.max(1, opts?.maxJobs ?? DEFAULT_MAX_ORGANIZE_JOBS)
+    this.ttlMs = Math.max(1000, opts?.ttlMs ?? DEFAULT_ORGANIZE_JOB_TTL_MS)
     this.events.setMaxListeners(50)
     cleanupStaleOrganizerSandboxes()
+    const sweepMs = opts?.sweepIntervalMs ?? DEFAULT_ORGANIZE_SWEEP_MS
+    if (sweepMs > 0) {
+      this.sweepTimer = setInterval(() => {
+        this.pruneJobs()
+      }, sweepMs)
+      this.sweepTimer.unref?.()
+    }
+  }
+
+  pruneJobs(now = Date.now(), reserveSlot = false): number {
+    let removed = 0
+    for (const [oid, job] of this.jobs) {
+      if (job.status === 'running' || this.controllers.has(oid)) continue
+      const refTime = job.finishedAt ?? job.created
+      if (now - refTime >= this.ttlMs) {
+        this.jobs.delete(oid)
+        removed++
+      }
+    }
+    const targetMax = reserveSlot ? Math.max(0, this.maxJobs - 1) : this.maxJobs
+    if (this.jobs.size > targetMax) {
+      for (const [oid, job] of this.jobs) {
+        if (this.jobs.size <= targetMax) break
+        if (job.status === 'running' || this.controllers.has(oid)) continue
+        this.jobs.delete(oid)
+        removed++
+      }
+    }
+    return removed
+  }
+
+  releaseJob(bookId: string, oid: string): boolean {
+    const job = this.jobs.get(oid)
+    if (!job || job.bookId !== bookId) return false
+    if (job.status === 'running' || this.controllers.has(oid)) return false
+    delete job.plan
+    return this.jobs.delete(oid)
+  }
+
+  jobCount(): number {
+    return this.jobs.size
   }
 
   cancel(oid: string): boolean {
@@ -867,10 +920,7 @@ export class AssetOrganizer {
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
     const thinkingLevel = this.settings.roleThinking('organizer')
 
-    if (this.jobs.size >= 40) {
-      const oldest = this.jobs.keys().next().value
-      if (oldest) this.jobs.delete(oldest)
-    }
+    this.pruneJobs(Date.now(), true)
 
     const oid = id()
     const now = Date.now()
@@ -1136,23 +1186,27 @@ export class AssetOrganizer {
           state.usage = totalUsage
         }
 
+        const finishedAt = Date.now()
         state.status = 'done'
+        state.finishedAt = finishedAt
         state.activity.phase = 'done'
-        state.activity.finishedAt = Date.now()
+        state.activity.finishedAt = finishedAt
         state.stage = '归类完成，请核对后一键入库'
-        pushEvent({ at: Date.now(), kind: 'done', text: '全部材料归类完成，等待作者核对入库' })
+        pushEvent({ at: finishedAt, kind: 'done', text: '全部材料归类完成，等待作者核对入库' })
         agentHandle?.finish('done', {
           usage: state.usage,
           outputChars: state.activity.outputChars,
         })
       } catch (err) {
         const aborted = ac.signal.aborted
+        const finishedAt = Date.now()
         state.status = 'failed'
+        state.finishedAt = finishedAt
         state.error = aborted ? '作者已中止收件箱整理' : err instanceof Error ? err.message : String(err)
         state.activity.phase = aborted ? 'cancelled' : 'failed'
-        state.activity.finishedAt = Date.now()
+        state.activity.finishedAt = finishedAt
         state.stage = aborted ? '已中止整理' : '归类失败'
-        pushEvent({ at: Date.now(), kind: 'error', text: state.error.slice(0, 120) })
+        pushEvent({ at: finishedAt, kind: 'error', text: state.error.slice(0, 120) })
         agentHandle?.finish(aborted ? 'cancelled' : 'failed', { error: state.error })
       } finally {
         if (sandbox) {
@@ -1169,15 +1223,21 @@ export class AssetOrganizer {
   }
 
   get(bookId: string, oid: string): OrganizeJobState {
+    this.pruneJobs()
     const job = this.jobs.get(oid)
     if (!job || job.bookId !== bookId) fail(404, '整理任务不存在')
     return job
   }
 
   close() {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer)
+      this.sweepTimer = null
+    }
     for (const ac of this.controllers.values()) ac.abort()
     this.controllers.clear()
     for (const sb of this.activeSandboxes) sb.cleanup()
     this.activeSandboxes.clear()
+    this.jobs.clear()
   }
 }

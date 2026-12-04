@@ -111,6 +111,7 @@ const error = ref('')
 const analyzing = ref(false)
 const applying = ref(false)
 const plan = ref<OrganizePlan | null>(null)
+const currentJobId = ref('')
 const noteMode = ref<'merge' | 'replace'>('merge')
 const usageText = ref('')
 const jobStatus = ref<'running' | 'done' | 'failed' | ''>('')
@@ -362,6 +363,11 @@ function initSelections(p: OrganizePlan) {
 
 async function startAnalyze() {
   if (!docs.value.length || analyzing.value) return
+  if (currentJobId.value) {
+    const staleId = currentJobId.value
+    currentJobId.value = ''
+    void api(`/books/${props.bookId}/organize-assets/${staleId}`, 'DELETE').catch(() => {})
+  }
   analyzing.value = true
   error.value = ''
   plan.value = null
@@ -384,6 +390,7 @@ async function startAnalyze() {
         instruction: instruction.value.trim(),
       },
     )
+    currentJobId.value = started.id
     stage.value = started.stage
     if (started.activity) jobActivity.value = started.activity
     watchJobStream(started.id)
@@ -479,6 +486,7 @@ async function applyPlan() {
     const filesForApply = docs.value.filter((d) => neededFiles.has(d.name))
 
     const payload = {
+      ...(currentJobId.value ? { jobId: currentJobId.value } : {}),
       noteMode: noteMode.value,
       files: filesForApply,
       plan: {
@@ -503,6 +511,7 @@ async function applyPlan() {
       charactersSaved: number
       loreSaved: number
     }>(`/books/${props.bookId}/organize-assets/apply`, 'POST', payload)
+    currentJobId.value = ''
     const parts: string[] = []
     if (res.manuscriptsSaved) parts.push(`${res.manuscriptsSaved} 章草稿/正文`)
     if (res.notesUpdated.length) parts.push(`${res.notesUpdated.length} 项设定集`)

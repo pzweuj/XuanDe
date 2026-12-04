@@ -35,6 +35,7 @@ import {
 import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
+import ReviewSelectPane from './ReviewSelectPane.vue'
 import { getTextareaSelectionPosition, type SelectionPosition } from './textarea-caret'
 
 const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
@@ -81,9 +82,12 @@ const detail = ref<Detail>()
 const text = ref('')
 const editor = ref<HTMLTextAreaElement>()
 const backdrop = ref<HTMLDivElement>()
+const reviewPaneRef = ref<InstanceType<typeof ReviewSelectPane> | null>(null)
 const panel = ref<InstanceType<typeof Assistant>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
+const reviewSelectMode = ref(false)
+const reviewSelectionRange = ref<{ start: number; end: number }>({ start: 0, end: 0 })
 const showAnnotationRail = ref(false)
 const openAnnotationCount = ref(0)
 const chapterAnnotations = ref<AnnotationItem[]>([])
@@ -960,7 +964,9 @@ function setDetail(d: Detail) {
   const switchedChapter = detail.value?.id !== d.id
   if (switchedChapter) {
     editorSelection.value = { start: 0, text: '' }
+    reviewSelectionRange.value = { start: 0, end: 0 }
     selectionPos.value = null
+    if (!d.draft.text.trim()) reviewSelectMode.value = false
     viewFinalizedDiff.value = false
     activeAnnotationId.value = ''
     showStoryboardDrawer.value = false
@@ -1424,8 +1430,11 @@ async function triggerTopbarAiReview() {
 
 async function handleSelectionAnnotate(issue: string) {
   if (!book.value || !detail.value) return
-  const quote = editorSelection.value.text.trim()
-  const startOffset = editorSelection.value.start
+  const raw = editorSelection.value.text
+  const leadingWs = raw.length - raw.trimStart().length
+  const quote = raw.trim()
+  if (!quote) return
+  const startOffset = editorSelection.value.start + leadingWs
   const endOffset = startOffset + quote.length
   await flush()
   const created = await api<AnnotationItem>(
@@ -1438,7 +1447,7 @@ async function handleSelectionAnnotate(issue: string) {
       issue,
     },
   )
-  selectionPos.value = null
+  clearEditorSelection()
   annotationFilter.value = 'all'
   showAnnotationRail.value = true
   activeAnnotationId.value = created.id
@@ -1457,17 +1466,22 @@ function locateAnnotationQuote(
   if (annotationId) activeAnnotationId.value = annotationId
   chapterMode.value = 'prose'
   nextTick(() => {
-    const el = editor.value
-    if (!el) return
+    const body = text.value
     let s = startOffset
     let e = endOffset
-    if (s < 0 || e <= s || el.value.slice(s, e) !== quote) {
-      const idx = el.value.indexOf(quote)
+    if (s < 0 || e <= s || body.slice(s, e) !== quote) {
+      const idx = body.indexOf(quote)
       if (idx >= 0) {
         s = idx
         e = idx + quote.length
       }
     }
+    if (reviewSelectMode.value) {
+      if (s >= 0) reviewPaneRef.value?.scrollToOffset(s)
+      return
+    }
+    const el = editor.value
+    if (!el) return
     if (s >= 0 && e > s) {
       el.focus()
       el.setSelectionRange(s, e)
@@ -2039,6 +2053,34 @@ function sel() {
     text: el ? el.value.slice(el.selectionStart, el.selectionEnd) : '',
   }
 }
+function clearEditorSelection() {
+  editorSelection.value = { start: 0, text: '' }
+  reviewSelectionRange.value = { start: 0, end: 0 }
+  selectionPos.value = null
+}
+
+function toggleReviewSelectMode(next?: boolean) {
+  const target = next ?? !reviewSelectMode.value
+  if (target && !text.value.trim()) return
+  if (target) {
+    void flushIfNeeded().catch(() => {})
+    editor.value?.blur()
+  }
+  clearEditorSelection()
+  reviewSelectMode.value = target
+}
+
+function onReviewSelect(payload: {
+  start: number
+  end: number
+  text: string
+  position: SelectionPosition | null
+}) {
+  reviewSelectionRange.value = { start: payload.start, end: payload.end }
+  editorSelection.value = { start: payload.start, text: payload.text }
+  selectionPos.value = viewFinalizedDiff.value ? null : payload.position
+}
+
 function syncSelection() {
   const el = editor.value
   const current = sel()
@@ -2053,7 +2095,7 @@ function syncSelection() {
 async function handleSelectionAskChief() {
   const snippet = editorSelection.value.text.trim()
   if (!snippet) return
-  selectionPos.value = null
+  clearEditorSelection()
   assistantVisible.value = true
   mobilePane.value = '主编'
   await nextTick()
@@ -2078,6 +2120,14 @@ async function locate(quote: string) {
   chapterMode.value = 'prose'
   mobilePane.value = '正文'
   await nextTick()
+  if (reviewSelectMode.value) {
+    reviewSelectionRange.value = { start: pos, end: pos + quote.length }
+    editorSelection.value = { start: pos, text: quote }
+    reviewPaneRef.value?.scrollToOffset(pos)
+    await nextTick()
+    void reviewPaneRef.value?.syncGeometry(false)
+    return
+  }
   editor.value?.focus()
   editor.value?.setSelectionRange(pos, pos + quote.length)
   syncSelection()
@@ -2661,6 +2711,17 @@ function archiveRange() {
               </button>
               <button
                 type="button"
+                class="v2-review-toggle"
+                :class="{ active: reviewSelectMode }"
+                :aria-pressed="reviewSelectMode"
+                :disabled="!text.trim()"
+                title="划词审阅模式：屏蔽手机系统剪贴板弹窗，支持轻点选句、拖动手柄微调并快速批注"
+                @click="toggleReviewSelectMode()"
+              >
+                <UiIcon name="eye" />划词审阅
+              </button>
+              <button
+                type="button"
                 class="v2-rail-toggle"
                 :class="{ active: showAnnotationRail }"
                 @click="showAnnotationRail = !showAnnotationRail"
@@ -2885,9 +2946,24 @@ function archiveRange() {
                   @annotate="handleSelectionAnnotate"
                   @ask-chief="handleSelectionAskChief"
                   @copy="handleSelectionCopy"
-                  @dismiss="selectionPos = null"
+                  @dismiss="clearEditorSelection()"
                 />
-                <div class="manuscript-editor-wrap">
+                <ReviewSelectPane
+                  v-if="reviewSelectMode"
+                  ref="reviewPaneRef"
+                  :text="text"
+                  :font-size="fontSize"
+                  :annotation-ranges="resolvedAnnotationRanges"
+                  :active-annotation-id="activeAnnotationId"
+                  :selection-start="reviewSelectionRange.start"
+                  :selection-end="reviewSelectionRange.end"
+                  :readonly="bookLocked"
+                  @select="onReviewSelect"
+                  @clear-selection="clearEditorSelection()"
+                  @activate-annotation="(id) => (activeAnnotationId = id)"
+                  @exit="toggleReviewSelectMode(false)"
+                />
+                <div v-else class="manuscript-editor-wrap">
                   <div
                     v-if="resolvedAnnotationRanges.length"
                     ref="backdrop"

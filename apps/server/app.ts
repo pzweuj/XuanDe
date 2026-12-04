@@ -518,10 +518,18 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     p.raw.on('close', cleanup)
     send()
   })
+  app.delete(bp + '/organize-assets/:oid', async (r) => {
+    const b = book(r)
+    const oid = uid.parse(params(r).oid)
+    const released = organizer.releaseJob(b.bookId, oid)
+    return { ok: true, released }
+  })
   app.post(bp + '/organize-assets/apply', async (r) => {
     const b = book(r)
-    const { plan, noteMode, files } = organizeApplySchema.parse(r.body)
-    return applyOrganizePlan(b, plan, noteMode, files)
+    const { plan, noteMode, files, jobId } = organizeApplySchema.parse(r.body)
+    const result = applyOrganizePlan(b, plan, noteMode, files)
+    if (jobId) organizer.releaseJob(b.bookId, jobId)
+    return result
   })
   app.post(bp + '/import', async (r) => {
     const v = z

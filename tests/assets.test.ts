@@ -11,6 +11,8 @@ import { gateway } from './gateway.js'
 import { buildAliasMap, filterFacts, type Scene } from '../apps/server/story.js'
 import { jsonResult } from '../apps/server/util.js'
 import { findPythonBinary } from '../apps/server/organizer-sandbox.js'
+import { AssetOrganizer } from '../apps/server/organizer.js'
+import { Settings } from '../apps/server/settings.js'
 
 test('jsonResult 兼容思考标签、内嵌代码块、未转义换行、尾逗号与前置说明', () => {
   const withThinkAndCodeBlock = `<think>先看看大纲，不要受 {占位符} 影响</think>
@@ -702,8 +704,9 @@ print('ENV_OK', len(volumes), len(chapters))
   const leakedDirs = sandboxesAfter.filter((n) => !sandboxesBefore.has(n))
   assert.deepEqual(leakedDirs, [], 'ephemeral sandbox directory MUST be destroyed immediately')
 
-  // Apply all 160 chapters to book and verify persistence!
+  // Apply all 160 chapters to book with jobId so the bulky plan is released immediately from memory!
   const applied = await req(bp + '/organize-assets/apply', 'POST', {
+    jobId: started.id,
     noteMode: 'replace',
     plan: state.plan,
     files: [],
@@ -711,6 +714,8 @@ print('ENV_OK', len(volumes), len(chapters))
   assert.equal(applied.volumesSaved, 5)
   assert.equal(applied.chaptersCreated, 160)
   assert.equal(applied.outlinesSaved, 160)
+  // After apply with jobId, the completed job plan must be evicted immediately
+  await req(bp + '/organize-assets/' + started.id, 'GET', undefined, 404)
   const bookFinal = await req(bp)
   assert.equal(bookFinal.chapters.length, 160)
   const ch160 = bookFinal.chapters.find((c: any) => c.title === '第160章 卷5风云之32')
@@ -776,4 +781,68 @@ print('ENV_OK', len(volumes), len(chapters))
   const batchRes = await req(sbp + '/chapters/batch-delete', 'POST', { ids: [ch5.id] })
   assert.equal(batchRes.deleted, 1)
   assert.equal((await req(sbp)).chapters.some((c: any) => c.id === ch5.id), false)
+})
+
+test('AssetOrganizer 按 TTL 自动过期并限制已完成任务驻留上限且不淘汰运行中任务', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-org-mem-'))
+  const settings = new Settings(dir, 'testpassword')
+  const org = new AssetOrganizer(settings, undefined, {
+    maxJobs: 3,
+    ttlMs: 60_000,
+    sweepIntervalMs: 0,
+  })
+  try {
+    const jobsMap = (org as any).jobs as Map<string, any>
+    const controllersMap = (org as any).controllers as Map<string, AbortController>
+    const base = 1_700_000_000_000
+
+    const makeJob = (id: string, status: 'running' | 'done' | 'failed', finishedAt?: number) => ({
+      id,
+      bookId: 'book-1',
+      status,
+      stage: '',
+      error: '',
+      plan: { summary: 'x'.repeat(1024), ignoredFiles: [], volumes: [], chapters: [], manuscripts: [], characters: [], lore: [] },
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+      activity: { startedAt: base, phase: status, role: 'organizer', model: 'm', protocol: 'chat', timeoutSec: 60, thinkingChars: 0, outputChars: 0, thinkingPreview: '', events: [] },
+      created: base,
+      finishedAt,
+    })
+
+    const runningId = randomUUID()
+    const expiredId = randomUUID()
+    const done1 = randomUUID()
+    const done2 = randomUUID()
+    const done3 = randomUUID()
+
+    jobsMap.set(runningId, makeJob(runningId, 'running'))
+    controllersMap.set(runningId, new AbortController())
+    jobsMap.set(expiredId, makeJob(expiredId, 'done', base))
+    jobsMap.set(done1, makeJob(done1, 'done', base + 50_000))
+    jobsMap.set(done2, makeJob(done2, 'done', base + 55_000))
+    jobsMap.set(done3, makeJob(done3, 'done', base + 58_000))
+
+    // Running job cannot be released manually while active
+    assert.equal(org.releaseJob('book-1', runningId), false)
+
+    // At base + 70_000: expiredId is past 60s TTL; remaining 4 jobs exceed maxJobs=3 -> oldest done (done1) evicted, runningId preserved!
+    const removed = org.pruneJobs(base + 70_000)
+    assert.equal(removed, 2)
+    assert.equal(jobsMap.has(expiredId), false)
+    assert.equal(jobsMap.has(done1), false)
+    assert.equal(jobsMap.has(runningId), true)
+    assert.equal(jobsMap.has(done2), true)
+    assert.equal(jobsMap.has(done3), true)
+    assert.equal(org.jobCount(), 3)
+
+    // Manual release immediately frees completed job & plan
+    assert.equal(org.releaseJob('book-1', done2), true)
+    assert.equal(jobsMap.has(done2), false)
+    assert.equal(org.releaseJob('wrong-book', done3), false)
+    assert.equal(jobsMap.has(done3), true)
+  } finally {
+    org.close()
+    settings.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

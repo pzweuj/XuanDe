@@ -63,9 +63,23 @@ function submitOnEnter(event: KeyboardEvent) {
     role="toolbar"
     aria-label="正文选区快捷操作"
     @mousedown.prevent
+    @pointerdown.stop
+    @touchstart.stop
+    @contextmenu.prevent
   >
     <div v-if="mode === 'bar'" class="st-row">
-      <span class="st-count">已选 {{ countWords(text) }} 字</span>
+      <div class="st-head">
+        <span class="st-count">已选 {{ countWords(text) }} 字</span>
+        <button
+          type="button"
+          class="st-dismiss"
+          title="清除选区"
+          aria-label="清除选区"
+          @click="emit('dismiss')"
+        >
+          <UiIcon name="x" />
+        </button>
+      </div>
       <button
         type="button"
         class="st-btn st-primary"
@@ -148,10 +162,37 @@ function submitOnEnter(event: KeyboardEvent) {
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, .9fr);
   gap: 8px 4px;
 }
-.st-count {
+.st-head {
   grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.st-count {
   font-size: 14px;
   color: var(--muted);
+}
+.st-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.st-dismiss:hover {
+  background: var(--field);
+  color: var(--ink);
+}
+.st-dismiss .ui-icon {
+  width: 14px;
+  height: 14px;
 }
 .st-btn {
   justify-content: center;

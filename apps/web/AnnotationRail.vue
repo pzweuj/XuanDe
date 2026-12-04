@@ -61,11 +61,12 @@ const mutationSeq = new Map<string, number>()
 const pendingIds = ref<Record<string, boolean>>({})
 const batchPending = ref(false)
 
-// Inline append-note / dismiss-reason state
+// Inline append-note / dismiss-reason / delete-confirm state
 const editingNoteId = ref('')
 const noteDraft = ref('')
 const dismissingId = ref('')
 const dismissReason = ref('')
+const confirmingDeleteId = ref('')
 
 // Quick chapter-level author annotation composer
 const showNewForm = ref(false)
@@ -210,6 +211,7 @@ watch(
     errorMsg.value = ''
     activeCardIndex.value = 0
     mobileViewMode.value = 'card'
+    confirmingDeleteId.value = ''
     mutationSeq.clear()
     pendingIds.value = {}
     void refresh(true)
@@ -284,6 +286,7 @@ function sourceMeta(source: AnnotationItem['source']) {
 function prevCard() {
   if (activeCardIndex.value > 0) {
     activeCardIndex.value--
+    confirmingDeleteId.value = ''
     const cur = visibleAnnotations.value[activeCardIndex.value]
     if (cur) emit('activeChanged', cur.id)
   }
@@ -292,6 +295,7 @@ function prevCard() {
 function nextCard() {
   if (activeCardIndex.value < visibleAnnotations.value.length - 1) {
     activeCardIndex.value++
+    confirmingDeleteId.value = ''
     const cur = visibleAnnotations.value[activeCardIndex.value]
     if (cur) emit('activeChanged', cur.id)
   }
@@ -301,6 +305,7 @@ function selectCardAt(idx: number) {
   if (idx < 0 || idx >= visibleAnnotations.value.length) return
   activeCardIndex.value = idx
   mobileViewMode.value = 'card'
+  confirmingDeleteId.value = ''
   const cur = visibleAnnotations.value[idx]
   if (cur) emit('activeChanged', cur.id)
 }
@@ -460,16 +465,25 @@ function openAppendNote(ann: AnnotationItem) {
   editingNoteId.value = ann.id
   noteDraft.value = ann.authorNote || ''
   dismissingId.value = ''
+  confirmingDeleteId.value = ''
 }
 
 function openDismiss(ann: AnnotationItem) {
   dismissingId.value = ann.id
   dismissReason.value = ''
   editingNoteId.value = ''
+  confirmingDeleteId.value = ''
+}
+
+function requestDelete(ann: AnnotationItem) {
+  confirmingDeleteId.value = ann.id
+  editingNoteId.value = ''
+  dismissingId.value = ''
 }
 
 async function removeAnnotation(ann: AnnotationItem) {
   errorMsg.value = ''
+  confirmingDeleteId.value = ''
   const prevList = [...annotations.value]
   annotations.value = annotations.value.filter((x) => x.id !== ann.id)
   planResult.value = null
@@ -815,15 +829,31 @@ function onGraphFailed(g: WorkflowGraph) {
                   <span v-if="currentCard.status === 'accepted'" class="v2-st-pill">✓ 已采纳</span>
                   <span v-else-if="currentCard.status === 'resolved'" class="v2-st-pill done">已解决</span>
                   <span v-else-if="currentCard.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
+                  <div v-if="!readonly && confirmingDeleteId === currentCard.id" class="v2-ann-del-confirm" @click.stop>
+                    <button
+                      type="button"
+                      class="v2-mini-btn v2-ann-del-yes v2-nowrap-btn"
+                      @click.stop="removeAnnotation(currentCard)"
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      type="button"
+                      class="v2-mini-btn v2-nowrap-btn"
+                      @click.stop="confirmingDeleteId = ''"
+                    >
+                      取消
+                    </button>
+                  </div>
                   <button
-                    v-if="!readonly"
+                    v-else-if="!readonly"
                     type="button"
                     class="v2-icon-btn v2-ann-del"
                     title="删除批注"
                     aria-label="删除批注"
-                    @click.stop="removeAnnotation(currentCard)"
+                    @click.stop="requestDelete(currentCard)"
                   >
-                    <UiIcon name="x" />
+                    <UiIcon name="trash" />
                   </button>
                 </div>
 
@@ -952,14 +982,31 @@ function onGraphFailed(g: WorkflowGraph) {
               <span v-if="ann.status === 'accepted'" class="v2-st-pill">✓ 已采纳</span>
               <span v-else-if="ann.status === 'resolved'" class="v2-st-pill done">已解决</span>
               <span v-else-if="ann.status === 'dismissed'" class="v2-st-pill muted">已忽略</span>
+              <div v-if="!readonly && confirmingDeleteId === ann.id" class="v2-ann-del-confirm" @click.stop>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-ann-del-yes v2-nowrap-btn"
+                  @click.stop="removeAnnotation(ann)"
+                >
+                  确认删除
+                </button>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-nowrap-btn"
+                  @click.stop="confirmingDeleteId = ''"
+                >
+                  取消
+                </button>
+              </div>
               <button
-                v-if="!readonly"
+                v-else-if="!readonly"
                 type="button"
                 class="v2-icon-btn v2-ann-del"
                 title="删除批注"
-                @click.stop="removeAnnotation(ann)"
+                aria-label="删除批注"
+                @click.stop="requestDelete(ann)"
               >
-                <UiIcon name="x" />
+                <UiIcon name="trash" />
               </button>
             </div>
 
