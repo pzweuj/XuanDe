@@ -713,7 +713,7 @@ export function buildArchiveBundleTool(
     name: 'submit_archive_bundle',
     label: '提交单轮归档结果',
     description:
-      '一次性提交本章的场景切片（segments）、显著正史变化（facts）、前文引用（uses）与可选重要新资产（proposals）。提交成功后任务立即结束，无需再输出文本。',
+      '一次性提交本章的场景切片（segments）、显著正史变化（facts）、前文引用（uses）与可选资产新建/覆盖更新（proposals）。提交成功后任务立即结束，无需再输出文本。',
     parameters: {
       type: 'object',
       properties: {
@@ -745,7 +745,7 @@ export function buildArchiveExtractionTool(
     name: 'submit_archive_extraction',
     label: '提交分段归档结果',
     description:
-      '直接提交当前片段提取的显著正史变化（facts）、前文依赖（uses）与可选重要新资产（proposals）。提交成功后任务立即结束，无需再输出文本。',
+      '直接提交当前片段提取的显著正史变化（facts）、前文依赖（uses）与可选资产新建/覆盖更新（proposals）。提交成功后任务立即结束，无需再输出文本。',
     parameters: {
       type: 'object',
       properties: {

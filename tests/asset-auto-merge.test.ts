@@ -4,12 +4,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildApp } from '../apps/server/app.js'
-import { gateway } from './gateway.js'
+import { autoMergeCharacter, autoMergeLore } from '../apps/server/asset-merger.js'
+import { material } from '../apps/server/context.js'
+import { collectBookSecrets, sanitizeWriterPayload } from '../apps/server/sanitizer.js'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-test('V2 完章静默资产入库：别名合并、路人过滤、手工字段锁防覆盖、一键审计回滚与主编多轮对话决议', async (t) => {
+test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧情覆盖人物与物品设定、一键审计回滚与主编多轮对话决议', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'xuande-automerge-'))
+  let seenExistingAssets: any = null
 
   // Custom mock gateway that also supports OpenAI Chat Completions tool calls for Chief chat!
   let chiefTurn = 0
@@ -111,72 +114,98 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
       return sendText(JSON.stringify([{ start: String(payload.text).slice(0, 10), time: '开篇', pov: '林远' }]))
     }
 
-    // Archivist extraction with alias update, author-locked overwrite attempt, bystander, and new lore
-    if (payload?.parts) {
-      const s = payload.parts[0].scene
+    // Archivist extraction (single-pass or multi-part) with alias update, actual overwrite of character & item, bystander, and new lore
+    if (payload?.parts || (payload?.task?.includes('一次性完成按实际正文分场') && payload?.text)) {
+      seenExistingAssets = payload.existingAssets
+      const isSinglePass = !payload.parts
+      const s = isSinglePass ? 's1' : payload.parts[0].scene
+      const base = {
+        facts: [
+          {
+            scene: s,
+            kind: 'possession',
+            subject: '林远',
+            key: '玄铁令牌',
+            value: '林远在渡口拾得一块玄铁令牌',
+            evidence: '林远拾起玄铁令牌收入袖中',
+            topics: ['令牌'],
+            certainty: 'explicit',
+            audience: 'visible',
+            action: 'set',
+            windowDays: null,
+          },
+        ],
+        uses: [],
+        proposals: [
+          {
+            // Uses alias "远哥" -> MUST merge into existing "林远" and overwrite fields with actual story developments!
+            kind: 'character',
+            mode: 'update',
+            reason: '正文写出了林远外貌与历经劫难后的性格、阵营变化',
+            evidence: '远哥左眉有一道旧疤',
+            data: {
+              name: '远哥',
+              appearance: '左眉有一道细长旧疤',
+              personality: '渡口遇袭后愈发冷峻多疑',
+              faction: '脱离旧帮转入暗线',
+              // motivation omitted -> MUST keep author's existing motivation untouched!
+            },
+          },
+          {
+            // Existing item/lore "青铜古镜" -> MUST overwrite summary/content/visibility based on actual chapter event!
+            kind: 'lore',
+            mode: 'update',
+            reason: '青铜古镜在渡口一战中裂开并暴露真容',
+            evidence: '青铜古镜咔嚓裂出暗纹',
+            data: {
+              title: '青铜古镜',
+              summary: '已裂出前朝暗纹的残缺铜镜',
+              content: '镜背裂纹中显露出前朝密诏残图。',
+              visibility: 'public',
+            },
+          },
+          {
+            // One-off bystander -> MUST be filtered out!
+            kind: 'character',
+            mode: 'create',
+            reason: '客栈端茶的小二',
+            evidence: '店小二端上两碗热茶',
+            data: { name: '店小二', role: 'other', identity: '端茶' },
+          },
+          {
+            // Important new named character -> MUST be auto-created!
+            kind: 'character',
+            mode: 'create',
+            reason: '重要新角色登场',
+            evidence: '顾长风抱刀立在渡口石碑旁',
+            data: { name: '顾长风', role: 'major', identity: '镇抚司百户', appearance: '玄衣佩刀' },
+          },
+          {
+            // New lore item -> MUST be auto-created!
+            kind: 'lore',
+            mode: 'create',
+            reason: '核心道具出现',
+            evidence: '林远拾起玄铁令牌收入袖中',
+            data: {
+              title: '玄铁令牌',
+              category: 'item',
+              summary: '镇抚司秘制通行铁令',
+              visibility: 'public',
+            },
+          },
+        ],
+      }
       return sendText(
-        JSON.stringify({
-          facts: [
-            {
-              scene: s,
-              kind: 'possession',
-              subject: '林远',
-              key: '玄铁令牌',
-              value: '林远在渡口拾得一块玄铁令牌',
-              evidence: '林远拾起玄铁令牌收入袖中',
-              topics: ['令牌'],
-              certainty: 'explicit',
-              audience: 'visible',
-              action: 'set',
-              windowDays: null,
-            },
-          ],
-          uses: [],
-          proposals: [
-            {
-              // Uses alias "远哥" -> MUST merge into existing "林远", fill empty `appearance`, NEVER overwrite locked `personality`!
-              kind: 'character',
-              mode: 'update',
-              reason: '正文写出了林远外貌并试图覆盖性格',
-              evidence: '远哥左眉有一道旧疤',
-              data: {
-                name: '远哥',
-                appearance: '左眉有一道细长旧疤',
-                personality: 'AI试图覆盖的性格（应被手工锁拦住）',
-                background: 'AI试图覆盖的背景（应被手工锁拦住）',
-              },
-            },
-            {
-              // One-off bystander -> MUST be filtered out!
-              kind: 'character',
-              mode: 'create',
-              reason: '客栈端茶的小二',
-              evidence: '店小二端上两碗热茶',
-              data: { name: '店小二', role: 'other', identity: '端茶' },
-            },
-            {
-              // Important new named character -> MUST be auto-created!
-              kind: 'character',
-              mode: 'create',
-              reason: '重要新角色登场',
-              evidence: '顾长风抱刀立在渡口石碑旁',
-              data: { name: '顾长风', role: 'major', identity: '镇抚司百户', appearance: '玄衣佩刀' },
-            },
-            {
-              // New lore item -> MUST be auto-created!
-              kind: 'lore',
-              mode: 'create',
-              reason: '核心道具出现',
-              evidence: '林远拾起玄铁令牌收入袖中',
-              data: {
-                title: '玄铁令牌',
-                category: 'item',
-                summary: '镇抚司秘制通行铁令',
-                visibility: 'public',
-              },
-            },
-          ],
-        }),
+        JSON.stringify(
+          isSinglePass
+            ? {
+                segments: [
+                  { id: 's1', start: String(payload.text).slice(0, 10), time: '开篇', pov: '林远' },
+                ],
+                ...base,
+              }
+            : base,
+        ),
       )
     }
 
@@ -211,24 +240,36 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
   const bp = `/books/${b.id}`
   const ch1 = await req('POST', `${bp}/chapters`, { title: '第一章 渡口拾令', volume: '第一卷' })
 
-  // 1. Author manually creates character 林远 with alias 远哥 and edits personality & background (locks those fields!)
+  // 1. Author manually creates character 林远 (with alias 远哥) and item 青铜古镜
   const linId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   const createdLin = await req('PUT', `${bp}/characters/${linId}`, {
     version: '',
     name: '林远',
     aliases: ['远哥'],
     role: 'protagonist',
+    faction: '漕帮旧部',
     personality: '作者亲手写的性格：沉稳寡言',
+    motivation: '查清十年前灭门真相',
     background: '作者亲手写的秘密背景：前朝遗孤',
     appearance: '',
   })
   assert.ok(createdLin._meta.manualFields.includes('personality'))
   assert.ok(createdLin._meta.manualFields.includes('background'))
-  assert.ok(!createdLin._meta.manualFields.includes('appearance'), '空字段不应被手工锁住')
+  assert.ok(!createdLin._meta.manualFields.includes('appearance'), '空字段不应被手工标记')
+
+  const mirrorId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  await req('PUT', `${bp}/lore/${mirrorId}`, {
+    version: '',
+    title: '青铜古镜',
+    category: 'item',
+    summary: '完好无损的旧铜镜',
+    content: '表面布满铜绿，尚不知来历。',
+    visibility: 'secret',
+  })
 
   // 2. Author completes chapter 1 -> immediate non-blocking return + silent background auto-merge
   const text1 =
-    '雨雾压低渡口。远哥左眉有一道旧疤，店小二端上两碗热茶。顾长风抱刀立在渡口石碑旁，林远拾起玄铁令牌收入袖中。'
+    '雨雾压低渡口。远哥左眉有一道旧疤，青铜古镜咔嚓裂出暗纹，店小二端上两碗热茶。顾长风抱刀立在渡口石碑旁，林远拾起玄铁令牌收入袖中。'
   const draft1 = await req('PUT', `${bp}/chapters/${ch1.id}/draft`, { text: text1, base: '', version: '' })
   const completed = await req('POST', `${bp}/chapters/${ch1.id}/complete`, {
     text: text1,
@@ -241,15 +282,21 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
   const completedGraph = await req('GET', `${bp}/workflows/${completed.graphId}`)
   assert.equal(completedGraph.status, 'done', `后台归档图应成功完成：${JSON.stringify(completedGraph)}`)
 
+  // Verify archivist received existing character & item settings context
+  assert.ok(seenExistingAssets?.characters?.some((c: any) => c.name === '林远'))
+  assert.ok(seenExistingAssets?.lore?.some((l: any) => l.title === '青铜古镜'))
+
   const book = library.get(b.id)
   const chars = book.characters()
   // Alias merged into 林远, no duplicate 远哥, bystander 店小二 filtered, 顾长风 created!
   assert.equal(chars.filter((c) => c.name === '远哥').length, 0, '别名远哥不得分裂新建人物卡')
   assert.equal(chars.filter((c) => c.name === '店小二').length, 0, '路人店小二应被过滤不建卡')
   const linAfter = chars.find((c) => c.name === '林远')!
-  assert.equal(linAfter.personality, '作者亲手写的性格：沉稳寡言', '手工锁定字段绝不可被自动入库覆盖')
-  assert.equal(linAfter.background, '作者亲手写的秘密背景：前朝遗孤', '手工锁定字段绝不可被自动入库覆盖')
-  assert.equal(linAfter.appearance, '左眉有一道细长旧疤', '空白非锁字段应自动增量补全')
+  assert.equal(linAfter.personality, '渡口遇袭后愈发冷峻多疑', '自动入库应按实际剧情覆盖更新人物性格')
+  assert.equal(linAfter.faction, '脱离旧帮转入暗线', '自动入库应按实际剧情覆盖更新阵营')
+  assert.equal(linAfter.appearance, '左眉有一道细长旧疤', '空白字段应自动补全')
+  assert.equal(linAfter.motivation, '查清十年前灭门真相', '提案未提及的已有字段应保持原样')
+  assert.equal(linAfter.background, '作者亲手写的秘密背景：前朝遗孤', '提案未提及的已有字段应保持原样')
   assert.equal(linAfter._meta?.lastAutoUpdatedChapter, ch1.id)
 
   const gu = chars.find((c) => c.name === '顾长风')
@@ -258,23 +305,54 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
 
   const lore = book.lore()
   assert.ok(lore.some((l) => l.title === '玄铁令牌'), '关键词条玄铁令牌应免审批自动入库')
+  const mirrorAfter = lore.find((l) => l.id === mirrorId)!
+  assert.equal(mirrorAfter.summary, '已裂出前朝暗纹的残缺铜镜', '自动入库应按实际剧情覆盖更新物品摘要')
+  assert.equal(mirrorAfter.content, '镜背裂纹中显露出前朝密诏残图。', '自动入库应按实际剧情覆盖更新物品详情')
+  assert.equal(mirrorAfter.visibility, 'public', '自动入库应按实际剧情更新词条可见性')
+
+  // Verify non-overwrite mode (used by blueprint when overwriteExisting=false) still preserves existing values
+  const skipChar = autoMergeCharacter(
+    book,
+    ch1.id,
+    'blueprint',
+    { name: '林远', personality: '蓝图旧值不应覆盖' },
+    { overwriteExisting: false },
+  )
+  assert.equal(skipChar.action, 'skipped')
+  const skipLore = autoMergeLore(
+    book,
+    ch1.id,
+    'blueprint',
+    { title: '青铜古镜', summary: '蓝图旧值不应覆盖' },
+    { overwriteExisting: false },
+  )
+  assert.equal(skipLore.action, 'skipped')
 
   // 3. Audit log & one-click revert!
   const logs = await req('GET', `${bp}/assets/audit`)
-  assert.ok(logs.length >= 3)
+  assert.ok(logs.length >= 4)
   const guCreateLog = logs.find((l: any) => l.assetKind === 'character' && l.action === 'create' && l.assetId === gu.id)
   const linUpdateLog = logs.find((l: any) => l.assetKind === 'character' && l.action === 'update' && l.assetId === linId)
-  assert.ok(guCreateLog && linUpdateLog)
+  const mirrorUpdateLog = logs.find((l: any) => l.assetKind === 'lore' && l.action === 'update' && l.assetId === mirrorId)
+  assert.ok(guCreateLog && linUpdateLog && mirrorUpdateLog)
 
   // Revert auto-created 顾长风 -> card deleted cleanly
   await req('POST', `${bp}/assets/audit/${guCreateLog.id}/revert`, {})
   assert.equal(book.characters().some((c) => c.name === '顾长风'), false, '回滚 create 审计应移除自动新建卡片')
 
-  // Revert auto-updated 林远 -> appearance restored to empty while preserving author fields
+  // Revert auto-updated 林远 -> restores BOTH empty appearance AND author's original overwritten personality & faction!
   await req('POST', `${bp}/assets/audit/${linUpdateLog.id}/revert`, {})
   const linReverted = book.characters().find((c) => c.id === linId)!
   assert.equal(linReverted.appearance, '', '回滚 update 审计应还原之前的外貌字段')
-  assert.equal(linReverted.personality, '作者亲手写的性格：沉稳寡言')
+  assert.equal(linReverted.personality, '作者亲手写的性格：沉稳寡言', '回滚 update 审计应还原被覆盖的作者原性格')
+  assert.equal(linReverted.faction, '漕帮旧部', '回滚 update 审计应还原被覆盖的原阵营')
+
+  // Revert auto-updated 青铜古镜 -> restores original summary/content/visibility!
+  await req('POST', `${bp}/assets/audit/${mirrorUpdateLog.id}/revert`, {})
+  const mirrorReverted = book.lore().find((l) => l.id === mirrorId)!
+  assert.equal(mirrorReverted.summary, '完好无损的旧铜镜')
+  assert.equal(mirrorReverted.content, '表面布满铜绿，尚不知来历。')
+  assert.equal(mirrorReverted.visibility, 'secret')
 
   const loreLog = logs.find((l: any) => l.assetKind === 'lore' && l.action === 'create')
   const entry = book.lore().find(l => l.id === loreLog.assetId)!
@@ -324,4 +402,64 @@ test('V2 完章静默资产入库：别名合并、路人过滤、手工字段�
   assert.equal(messages.length, 2)
   assert.equal(messages[0].role, 'author')
   assert.equal(messages[1].role, 'chief')
+
+  // 5. Character custom fields: persistence, search, writer privacy firewall & auto-merge update
+  const latestLin = book.characters().find((c) => c.id === linId)!
+  const withCustom = await req('PUT', `${bp}/characters/${linId}`, {
+    ...latestLin,
+    customFields: [
+      { id: 'cf_weapon', label: '随身兵器', value: '三尺玄铁弯刀', visibility: 'public' },
+      { id: 'cf_secret', label: '秘密底牌', value: '其实暗中替铁木真传递密信多年', visibility: 'secret' },
+    ],
+  })
+  assert.equal(withCustom.customFields.length, 2)
+
+  // Search finds custom field content
+  const searchRes = await req('GET', `${bp}/search?q=${encodeURIComponent('玄铁弯刀')}`)
+  assert.ok(searchRes.some((hit: any) => hit.type === 'character' && hit.id === linId))
+
+  // Writer material exposes ONLY public custom fields; secret custom fields are blocked & added to sanitizer firewall
+  const pack = material(
+    book,
+    ch1.id,
+    { id: 's1', pov: '林远', time: '当天', goal: '渡口巡查', characters: ['林远'], topics: [], visible: [] },
+    0,
+    [],
+  )
+  const writerLin = (pack.characters as any[]).find((c) => c.name === '林远')
+  assert.ok(writerLin?.customFields?.some((f: any) => f.label === '随身兵器' && f.value === '三尺玄铁弯刀'))
+  assert.ok(!writerLin?.customFields?.some((f: any) => f.label === '秘密底牌'))
+  const secrets = collectBookSecrets(book, ch1.id)
+  assert.ok(secrets.includes('其实暗中替铁木真传递密信多年'))
+  const sanitized = sanitizeWriterPayload(
+    {
+      characters: [
+        {
+          name: '林远',
+          customFields: [
+            { label: '随身兵器', value: '三尺玄铁弯刀', visibility: 'public' },
+            { label: '秘密底牌', value: '其实暗中替铁木真传递密信多年', visibility: 'secret' },
+          ],
+        },
+      ],
+    },
+    secrets,
+  )
+  const sanChar = sanitized.value.characters[0] as any
+  assert.equal(sanChar.customFields.length, 1)
+  assert.equal(sanChar.customFields[0].label, '随身兵器')
+
+  // Auto-merge updates matching customField by label and appends new ones without dropping untouched entries
+  const cfMerge = autoMergeCharacter(book, ch1.id, completed.revision, {
+    name: '林远',
+    customFields: [
+      { label: '随身兵器', value: '断刃重铸后的玄铁短刀', visibility: 'public' },
+      { label: '口头禅', value: '风大，莫回头。', visibility: 'public' },
+    ],
+  })
+  assert.equal(cfMerge.action, 'update')
+  const linAfterCf = book.characters().find((c) => c.id === linId)!
+  assert.equal(linAfterCf.customFields.find((f) => f.label === '随身兵器')?.value, '断刃重铸后的玄铁短刀')
+  assert.equal(linAfterCf.customFields.find((f) => f.label === '秘密底牌')?.value, '其实暗中替铁木真传递密信多年')
+  assert.equal(linAfterCf.customFields.find((f) => f.label === '口头禅')?.value, '风大，莫回头。')
 })

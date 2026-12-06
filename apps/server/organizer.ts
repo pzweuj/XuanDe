@@ -22,7 +22,7 @@ import {
 } from './organizer-sandbox.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { wordCount, type Book } from './storage.js'
-import { characterSchema, loreSchema, normalizeProposalData } from './story.js'
+import { characterSchema, loreSchema, mergeCharacterCustomFields, normalizeProposalData } from './story.js'
 import { atomic, fail, hash, id, jsonResult, label, uid } from './util.js'
 
 const reservedVolume = /^(con|aux|nul|prn|com[1-9]|lpt[1-9])$/i
@@ -504,6 +504,7 @@ export function applyOrganizePlan(
           motivation: c.motivation.trim() || prev.motivation,
           relationships: c.relationships.trim() || prev.relationships,
           background: c.background.trim() || prev.background,
+          customFields: mergeCharacterCustomFields(prev.customFields, c.customFields, true),
         }
       : c
     const saved = book.saveCharacter(prev?.id ?? id(), merged, prev?.version ?? '')
@@ -716,6 +717,7 @@ function mergeOrganizePlans(plans: OrganizePlan[]): OrganizePlan {
               motivation: c.motivation || prev.motivation,
               relationships: c.relationships || prev.relationships,
               background: c.background || prev.background,
+              customFields: mergeCharacterCustomFields(prev.customFields, c.customFields, true),
             }
           : c,
       )

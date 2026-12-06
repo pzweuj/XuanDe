@@ -247,9 +247,9 @@ async function remove(entry: LoreEntry) {
             <span
               v-if="entry._meta?.manualFields?.length"
               class="v2-lock-badge"
-              :title="'作者手工锁定字段：' + entry._meta.manualFields.join('、')"
+              :title="'作者手工编辑过 ' + entry._meta.manualFields.length + ' 项字段（完章自动入库可按实际剧情覆盖更新，并可在审计页一键撤销）：' + entry._meta.manualFields.join('、')"
             >
-              🔒 {{ entry._meta.manualFields.length }}
+              手工编辑 {{ entry._meta.manualFields.length }}
             </span>
             <div class="entry-tools" @click.stop>
               <button

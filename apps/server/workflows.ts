@@ -25,6 +25,7 @@ import {
 } from './settings.js'
 import {
   available,
+  buildArchiveExistingAssets,
   buildArchiveExtractionUnits,
   buildArchiveSources,
   buildChiefPayload,
@@ -960,6 +961,7 @@ export class Jobs {
       if (ch.archive === 'ready') return { revision, unchanged: true }
       const text = book.revision(revision)
       const allCharacters = book.characters()
+      const allLore = book.lore()
       const filterDirectory = (scopeText: string) =>
         allCharacters
           .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && scopeText.includes(n.trim())))
@@ -968,6 +970,7 @@ export class Jobs {
             aliases: c.aliases,
           }))
       const characterDirectory = filterDirectory(text)
+      const existingAssets = buildArchiveExistingAssets(allCharacters, allLore, text)
       const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
       const validSourceIds = new Set<string>()
 
@@ -1100,6 +1103,7 @@ export class Jobs {
               buildSinglePassArchivePrompt(factFormat) +
               ' 优先直接调用 submit_archive_bundle 工具一次性提交结果（调用后即结束，无需再输出正文）；若不支持工具再输出纯 JSON。',
             characterDirectory,
+            existingAssets,
             text,
             sources,
           },
@@ -1170,7 +1174,7 @@ export class Jobs {
         stage('核对原文证据')
         const archiveTaskPrompt =
           factFormat +
-          ' 优先直接调用 submit_archive_extraction 工具提交 {facts,uses,proposals}（提交成功后任务立即结束）；若无法调用工具，则返回纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
+          ' 优先直接调用 submit_archive_extraction 工具提交 {facts,uses,proposals}（提交成功后任务立即结束）；若无法调用工具，则返回纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段，词条含title及变更字段；更新时只填发生变化的最新字段值，未变化字段省略}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
 
         type UnitExtractOutcome = {
           extracted: ReturnType<typeof parseArchiveAnswer>
@@ -1198,7 +1202,7 @@ export class Jobs {
             for (const p of item.extracted.proposals ?? []) {
               const nameKey = String(p.data?.name ?? p.data?.title ?? '').trim()
               const key = `${p.kind}\0${nameKey}`
-              if (mergedProposals.length < 5 && (!nameKey || !seenProposals.has(key))) {
+              if (mergedProposals.length < 8 && (!nameKey || !seenProposals.has(key))) {
                 if (nameKey) seenProposals.add(key)
                 mergedProposals.push(p)
               }
@@ -1239,6 +1243,7 @@ export class Jobs {
               {
                 task: archiveTaskPrompt,
                 characterDirectory: filterDirectory(unitText),
+                existingAssets: buildArchiveExistingAssets(allCharacters, allLore, unitText),
                 parts: unit,
                 sources: unitSources,
               },

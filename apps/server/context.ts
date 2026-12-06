@@ -379,6 +379,10 @@ export function material(
       if (c.identity.trim()) entry.identity = c.identity.trim()
       if (c.appearance.trim()) entry.appearance = c.appearance.trim()
       if (c.personality.trim()) entry.personality = c.personality.trim()
+      const publicCustom = (c.customFields ?? [])
+        .filter((f) => f.visibility !== 'secret' && f.label.trim() && f.value.trim())
+        .map((f) => ({ label: f.label.trim(), value: f.value.trim() }))
+      if (publicCustom.length) entry.customFields = publicCustom
       return entry
     })
     .filter((entry) => Object.keys(entry).length > 1)
@@ -523,6 +527,10 @@ function collectIsolatedChapterContext(
     if (c.identity.trim()) entry.identity = c.identity.trim()
     if (c.appearance.trim()) entry.appearance = c.appearance.trim()
     if (c.personality.trim()) entry.personality = c.personality.trim()
+    const publicCustom = (c.customFields ?? [])
+      .filter((f) => f.visibility !== 'secret' && f.label.trim() && f.value.trim())
+      .map((f) => ({ label: f.label.trim(), value: f.value.trim() }))
+    if (publicCustom.length) entry.customFields = publicCustom
     if (Object.keys(entry).length > 1) charMap.set(c.name, entry)
   }
   for (const l of loreEntries) {
@@ -1160,16 +1168,62 @@ export function splitArchiveUnitInHalf(unit: ArchivePart[]): ArchivePart[][] | n
 
 export const SINGLE_PASS_ARCHIVE_MAX_CHARS = 4500
 
+export function buildArchiveExistingAssets(
+  characters: ReturnType<Book['characters']>,
+  lore: ReturnType<Book['lore']>,
+  scopeText: string,
+) {
+  const clip = (s: string, max: number) => {
+    const trimmed = s.trim()
+    return trimmed.length > max ? trimmed.slice(0, max) + '…' : trimmed
+  }
+  const matchedCharacters = characters
+    .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && scopeText.includes(n.trim())))
+    .slice(0, 24)
+    .map((c) =>
+      stripEmpty({
+        name: c.name,
+        aliases: c.aliases,
+        role: c.role,
+        faction: clip(c.faction, 120),
+        status: c.status,
+        identity: clip(c.identity, 180),
+        appearance: clip(c.appearance, 180),
+        personality: clip(c.personality, 180),
+        motivation: clip(c.motivation, 180),
+        relationships: clip(c.relationships, 180),
+        background: clip(c.background, 180),
+        customFields: (c.customFields ?? [])
+          .filter((f) => f.label.trim() && f.value.trim())
+          .map((f) => ({ label: f.label.trim(), value: clip(f.value, 160), visibility: f.visibility })),
+      }),
+    )
+  const matchedLore = lore
+    .filter((l) => [l.title, ...l.aliases].some((n) => n.trim() && scopeText.includes(n.trim())))
+    .slice(0, 24)
+    .map((l) =>
+      stripEmpty({
+        title: l.title,
+        category: l.category,
+        aliases: l.aliases,
+        visibility: l.visibility,
+        summary: clip(l.summary, 200),
+        content: clip(l.content, 260),
+      }),
+    )
+  return { characters: matchedCharacters, lore: matchedLore }
+}
+
 export function buildSinglePassArchivePrompt(factFormatText: string): string {
   return (
     '一次性完成按实际正文分场与正史/资产抽取，快速扫读并直接输出紧凑 JSON 对象（无需冗长推演）：' +
     '{"segments":[{"id":"s1","start":"该场开头逐字引文（直接复制该场前10~25字，不加省略号）","time":"正文支持的日期或相对时间，不明填未知","pov":"视角人物"}],' +
     '"facts":[...],"uses":[{"source":"前文状态ID","quote":"本章实际依赖该状态的逐字原句"}],' +
-    '"proposals":[可选，仅限重要新人物/关键新词条，每章最多3条，无则省略或[]]}。' +
+    '"proposals":[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]]}。' +
     'segments 第一项从正文首句开始，仅在明确时间跳转、地点切换或视角切换处分场，每项 id 依次为 s1、s2…。' +
     'facts 中每项的 scene 填写对应的 segment id（如 "s1"），字段规则：' +
     factFormatText +
-    ' proposals 每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name/identity等或词条含title/category/summary等}}。前文索引仅用于关联，不充当新事实的证据。'
+    ' proposals 每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段如identity/faction/status/appearance/personality/motivation/relationships/background等；词条含title及变更字段如category/summary/content/visibility等}}。更新已有设定时 data 只填确实发生变化的最新字段值（可直接覆盖过时旧值），未变化字段省略。前文索引仅用于关联，不充当新事实的证据。'
   )
 }
 

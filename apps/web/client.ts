@@ -351,6 +351,12 @@ export interface Notes {
 }
 export type CharacterRole = 'protagonist' | 'major' | 'supporting' | 'antagonist' | 'other'
 export type CharacterStatus = 'active' | 'inactive' | 'deceased' | 'unknown'
+export interface CharacterCustomField {
+  id: string
+  label: string
+  value: string
+  visibility: 'public' | 'secret'
+}
 export interface CharacterCard {
   id: string
   version: string
@@ -366,6 +372,7 @@ export interface CharacterCard {
   motivation: string
   relationships: string
   background: string
+  customFields?: CharacterCustomField[]
   _meta?: AssetMeta
 }
 export type LoreCategory = 'location' | 'faction' | 'item' | 'rule' | 'term' | 'plot' | 'other'

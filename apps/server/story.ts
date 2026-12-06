@@ -14,6 +14,19 @@ export const assetMetaSchema = z
   .optional()
 export type AssetMeta = NonNullable<z.infer<typeof assetMetaSchema>>
 
+export const characterCustomFieldSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(() => 'cf_' + id().slice(0, 8)),
+  label: z.string().trim().min(1).max(80),
+  value: z.string().max(12000).default(''),
+  visibility: z.enum(['public', 'secret']).default('public'),
+})
+export type CharacterCustomField = z.infer<typeof characterCustomFieldSchema>
+
 export const characterSchema = z.object({
   name: label,
   aliases: z.array(label).max(20).default([]),
@@ -27,6 +40,7 @@ export const characterSchema = z.object({
   motivation: z.string().max(12000).default(''),
   relationships: z.string().max(12000).default(''),
   background: z.string().max(20000).default(''),
+  customFields: z.array(characterCustomFieldSchema).max(40).default([]),
   _meta: assetMetaSchema,
 })
 export type CharacterProfile = z.infer<typeof characterSchema>
@@ -244,6 +258,81 @@ export function normalizeCharacterStatus(val: unknown): (typeof characterStatuse
   return 'active'
 }
 
+export function normalizeCharacterCustomFields(val: unknown): CharacterCustomField[] {
+  const out: CharacterCustomField[] = []
+  const seen = new Map<string, number>()
+  const pushItem = (rawLabel: unknown, rawValue: unknown, rawVisibility?: unknown, rawId?: unknown) => {
+    const lbl = normalizeText(rawLabel, 80)
+    if (!lbl) return
+    const valStr = normalizeText(rawValue, 12000)
+    const vis = normalizeLoreVisibility(rawVisibility)
+    const itemId = normalizeText(rawId, 64) || 'cf_' + id().slice(0, 8)
+    const key = lbl.toLowerCase()
+    const existingIdx = seen.get(key)
+    if (existingIdx !== undefined) {
+      out[existingIdx] = { ...out[existingIdx], label: lbl, value: valStr, visibility: vis }
+    } else if (out.length < 40) {
+      seen.set(key, out.length)
+      out.push({ id: itemId, label: lbl, value: valStr, visibility: vis })
+    }
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      pushItem(obj.label ?? obj.name ?? obj.key ?? obj.title, obj.value ?? obj.content ?? obj.text, obj.visibility, obj.id)
+    }
+  } else if (val && typeof val === 'object') {
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const obj = v as Record<string, unknown>
+        pushItem(obj.label ?? k, obj.value ?? obj.content ?? '', obj.visibility, obj.id)
+      } else {
+        pushItem(k, v)
+      }
+    }
+  }
+  return out
+}
+
+export function mergeCharacterCustomFields(
+  existing: CharacterCustomField[] = [],
+  incoming: CharacterCustomField[] = [],
+  overwriteExisting = true,
+): CharacterCustomField[] {
+  const result = existing.map((f) => ({ ...f }))
+  const indexByLabel = new Map<string, number>()
+  result.forEach((f, idx) => indexByLabel.set(f.label.trim().toLowerCase(), idx))
+  for (const item of incoming) {
+    const lbl = item.label.trim()
+    const val = item.value.trim()
+    if (!lbl) continue
+    const key = lbl.toLowerCase()
+    const idx = indexByLabel.get(key)
+    if (idx !== undefined) {
+      const cur = result[idx]
+      if (!val) continue
+      if (overwriteExisting || !cur.value.trim()) {
+        result[idx] = {
+          ...cur,
+          label: lbl,
+          value: val,
+          visibility: overwriteExisting ? item.visibility : cur.visibility,
+        }
+      }
+    } else if (result.length < 40) {
+      indexByLabel.set(key, result.length)
+      result.push({
+        id: item.id || 'cf_' + id().slice(0, 8),
+        label: lbl,
+        value: val,
+        visibility: item.visibility ?? 'public',
+      })
+    }
+  }
+  return result
+}
+
 export function normalizeProposalData(
   kind: 'character' | 'lore',
   raw: Record<string, unknown>,
@@ -276,6 +365,9 @@ export function normalizeProposalData(
     if (raw.motivation !== undefined) out.motivation = normalizeText(raw.motivation, 12000)
     if (raw.relationships !== undefined) out.relationships = normalizeText(raw.relationships, 12000)
     if (raw.background !== undefined) out.background = normalizeText(raw.background, 20000)
+    if (raw.customFields !== undefined) {
+      out.customFields = normalizeCharacterCustomFields(raw.customFields)
+    }
     return out
   }
 

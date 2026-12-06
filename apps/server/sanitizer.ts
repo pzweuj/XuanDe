@@ -20,7 +20,14 @@ const FORBIDDEN_WRITER_KEYS = new Set([
   'world',
 ])
 
-const ALLOWED_CHARACTER_KEYS = new Set(['name', 'aliases', 'identity', 'appearance', 'personality'])
+const ALLOWED_CHARACTER_KEYS = new Set([
+  'name',
+  'aliases',
+  'identity',
+  'appearance',
+  'personality',
+  'customFields',
+])
 
 /**
  * Patterns that indicate negative-spoiler or meta-foreshadowing leaks in instructions/goals
@@ -59,6 +66,12 @@ export function collectBookSecrets(book: Book, cid?: string): string[] {
   for (const c of book.characters()) {
     const bg = c.background?.trim()
     if (bg && bg.length >= 8) secrets.add(bg)
+    for (const cf of c.customFields ?? []) {
+      if (cf.visibility === 'secret') {
+        const val = cf.value?.trim()
+        if (val && val.length >= 8) secrets.add(val)
+      }
+    }
   }
   for (const l of book.lore()) {
     if (l.visibility === 'secret') {
@@ -175,6 +188,20 @@ function stripForbiddenKeysDeep(
           for (const [ck, cv] of Object.entries(item as Record<string, unknown>)) {
             if (!ALLOWED_CHARACTER_KEYS.has(ck)) {
               stats.strippedCount++
+              continue
+            }
+            if (ck === 'customFields' && Array.isArray(cv)) {
+              const publicFields = cv
+                .filter((cf) => {
+                  if (cf && typeof cf === 'object' && (cf as any).visibility === 'secret') {
+                    stats.strippedCount++
+                    stats.warnings.push('已过滤人物隐藏自定义条目（visibility=secret）')
+                    return false
+                  }
+                  return true
+                })
+                .map((cf) => stripForbiddenKeysDeep(cf, secretSnippets, stats))
+              if (publicFields.length) filtered[ck] = publicFields
               continue
             }
             filtered[ck] = stripForbiddenKeysDeep(cv, secretSnippets, stats)

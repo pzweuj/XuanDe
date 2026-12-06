@@ -342,6 +342,11 @@ function currentSettingsRole(): keyof typeof roleNames | undefined {
   return role && role in roleNames ? (role as keyof typeof roleNames) : undefined
 }
 const sidebarOpen = ref(false)
+const desktopNavCollapsed = ref(localStorage.getItem('xuande.desktopNavCollapsed') === '1')
+function toggleDesktopNav() {
+  desktopNavCollapsed.value = !desktopNavCollapsed.value
+  localStorage.setItem('xuande.desktopNavCollapsed', desktopNavCollapsed.value ? '1' : '0')
+}
 const assistantVisible = ref(true)
 const assistantWidth = ref<number>(Number(localStorage.getItem('xuande.assistantWidth') || 0))
 const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '' })
@@ -2300,14 +2305,27 @@ function archiveRange() {
     class="studio"
     :class="{
       'nav-open': sidebarOpen,
+      'desktop-nav-collapsed': desktopNavCollapsed,
       'mobile-focus': mobileFocus && !settingsPage && !agentsPage && !workPage && !!detail && mobilePane === '正文',
     }"
   >
     <aside class="app-nav" aria-label="主导航">
-      <a class="brand" href="/" aria-label="XuanDe 主页" @click.left.exact.prevent="goHome">
-        <img src="/xuande-icon.png" width="28" height="28" alt="" />
-        <strong>Xuan<span>De</span></strong>
-      </a>
+      <div class="app-nav-head">
+        <a class="brand" href="/" aria-label="XuanDe 主页" @click.left.exact.prevent="goHome">
+          <img src="/xuande-icon.png" width="28" height="28" alt="" />
+          <strong>Xuan<span>De</span></strong>
+        </a>
+        <button
+          type="button"
+          class="desktop-nav-toggle icon"
+          title="收起左侧边栏"
+          aria-label="收起左侧边栏"
+          :aria-expanded="!desktopNavCollapsed"
+          @click="toggleDesktopNav"
+        >
+          <UiIcon name="panel-left-close" />
+        </button>
+      </div>
       <section class="library book-switch">
         <div class="library-title">
           <h2>当前作品</h2>
@@ -2597,6 +2615,17 @@ function archiveRange() {
             @click="sidebarOpen = !sidebarOpen"
           >
             <UiIcon name="menu" />
+          </button>
+          <button
+            v-if="desktopNavCollapsed"
+            type="button"
+            class="desktop-nav-expand icon"
+            title="展开左侧边栏"
+            aria-label="展开左侧边栏"
+            aria-expanded="false"
+            @click="toggleDesktopNav"
+          >
+            <UiIcon name="panel-left-open" />
           </button>
           <UiIcon
             class="desktop-crumb"

@@ -6,6 +6,7 @@ import {
   characterSchema,
   dates,
   loreSchema,
+  mergeCharacterCustomFields,
   normalizeProposalData,
   type AnnotationRecord,
   type AnnotationSource,
@@ -13,6 +14,7 @@ import {
   type AssetAuditLogRecord,
   type AssetProposal,
   type ChapterStoryboard,
+  type CharacterCustomField,
   type CharacterProfile,
   type ChiefMessageRecord,
   type EditorialDecision,
@@ -1310,6 +1312,7 @@ export class Book {
         'motivation',
         'relationships',
         'background',
+        'customFields',
       ] as const
       for (const k of trackable) {
         const nextVal = fields[k]
@@ -1562,6 +1565,7 @@ export class Book {
             c.motivation,
             c.relationships,
             c.background,
+            ...(c.customFields ?? []).flatMap((f) => [f.label, f.value]),
           ]
             .filter(Boolean)
             .join(' · '),
@@ -1880,6 +1884,11 @@ export class Book {
           ),
           aliases: [...new Set([...existing.aliases, ...(Array.isArray(raw.aliases) ? raw.aliases.map(String) : [])])],
           tags: [...new Set([...existing.tags, ...(Array.isArray(raw.tags) ? raw.tags.map(String) : [])])],
+          customFields: mergeCharacterCustomFields(
+            existing.customFields,
+            Array.isArray(patch.customFields) ? (patch.customFields as CharacterCustomField[]) : [],
+            true,
+          ),
         })
         saved = this.saveCharacter(existing.id, merged, existing.version)
       } else {

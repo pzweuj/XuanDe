@@ -215,7 +215,7 @@ test('模拟网关的双协议、分场写作、定稿修订与恢复', async (t
   assert.match(agentSettings.writer.prompt, /九、/)
   assert.match(agentSettings.writer.prompt, /十一、严禁高频 AI 腔/)
   assert.match(agentSettings.editor.prompt, /五、叙事效率/)
-  assert.equal(JSON.parse(generated.calls[0].profile).version, '6')
+  assert.equal(JSON.parse(generated.calls[0].profile).version, '7')
   assert.equal(calls.length, 2)
   assert.match(calls[0].raw, /手背擦伤/)
   assert.doesNotMatch(calls[1].raw, /擦伤|伤口|青鸟/)

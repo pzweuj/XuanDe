@@ -54,14 +54,41 @@ async function load() {
   }
 }
 
+const auditFieldLabels: Record<string, string> = {
+  name: '姓名',
+  aliases: '别名',
+  title: '名称',
+  status: '状态',
+  role: '定位',
+  faction: '阵营',
+  tags: '标签',
+  identity: '身份',
+  appearance: '外貌',
+  personality: '性格',
+  motivation: '动机',
+  relationships: '关系',
+  background: '背景',
+  customFields: '自定义条目',
+  summary: '摘要',
+  content: '内容',
+  relatedCharacters: '关联人物',
+  category: '分类',
+  visibility: '可见性',
+  _meta: '编辑记录',
+}
+
+function auditChangedSummary(log: AssetAuditLog): string {
+  if (log.action !== 'update' || !log.before || !log.after) return ''
+  const changed = Object.keys(log.after)
+    .filter((k) => k !== '_meta' && JSON.stringify(log.before?.[k]) !== JSON.stringify(log.after?.[k]))
+    .map((k) => auditFieldLabels[k] ?? k)
+  return changed.length ? '已更新字段：' + changed.join('、') : ''
+}
+
 function revertLabel(log: AssetAuditLog) {
   const result = log.revertResult
   if (!result) return '已撤销'
-  const labels: Record<string, string> = { name: '姓名', aliases: '别名', title: '名称', status: '状态',
-    role: '定位', faction: '阵营', tags: '标签', identity: '身份', appearance: '外貌', personality: '性格',
-    motivation: '动机', relationships: '关系', background: '背景', summary: '摘要', content: '内容',
-    category: '分类', visibility: '可见性', _meta: '编辑记录' }
-  const fieldNames = (keys: string[]) => keys.map(k => labels[k] ?? k).join('、')
+  const fieldNames = (keys: string[]) => keys.map((k) => auditFieldLabels[k] ?? k).join('、')
   return [result.outcome === 'partial' ? '部分撤销' : result.outcome === 'preserved' ? '已保留' : '全部撤销',
     result.restored.length ? '已撤销：' + fieldNames(result.restored) : '',
     result.preserved.length ? '已保留：' + fieldNames(result.preserved) : ''].filter(Boolean).join(' · ')
@@ -286,7 +313,7 @@ async function runCurate() {
         <div class="v2-audit-top">
           <span class="v2-auto-badge">
             {{ log.assetKind === 'character' ? '人物卡' : log.assetKind === 'lore' ? '词条百科' : '正史记录' }} ·
-            {{ log.action === 'create' ? '自动新建' : '自动增量补全' }}
+            {{ log.action === 'create' ? '自动新建' : '自动更新' }}
           </span>
           <strong>
             {{
@@ -306,6 +333,9 @@ async function runCurate() {
             <UiIcon name="reset" />{{ revertingId === log.id ? '撤销中…' : '一键撤销' }}
           </button>
           <span v-else-if="log.reverted" class="v2-muted">{{ revertLabel(log) }}</span>
+        </div>
+        <div v-if="auditChangedSummary(log)" class="v2-audit-desc">
+          {{ auditChangedSummary(log) }}
         </div>
         <div v-if="log.after?.value || log.after?.summary || log.after?.identity" class="v2-audit-desc">
           {{ log.after?.value || log.after?.summary || log.after?.identity }}

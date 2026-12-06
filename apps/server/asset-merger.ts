@@ -3,8 +3,10 @@ import {
   buildAliasMap,
   characterSchema,
   loreSchema,
+  mergeCharacterCustomFields,
   normalizeProposalData,
   type AssetAuditLogRecord,
+  type CharacterCustomField,
   type CharacterProfile,
   type LoreProfile,
   type ProposalItem,
@@ -52,11 +54,19 @@ interface MergeContext {
   chapterTitle?: string
   characters?: ReturnType<Book['characters']>
   lore?: ReturnType<Book['lore']>
+  /**
+   * When true (default), incoming non-empty fields from actual chapter text overwrite existing
+   * values (including previously author-edited fields), while omitted/empty incoming fields are
+   * preserved and full before/after snapshots are logged for one-click rollback.
+   * When false (e.g. blueprint initialization with overwriteExisting=false), only empty non-locked
+   * fields are filled.
+   */
+  overwriteExisting?: boolean
 }
 
 /**
  * Merge a single character proposal automatically into the book's character library,
- * honoring `_meta.manualFields` (author field lock) and alias canonicalization.
+ * with alias canonicalization and full audit logging for one-click rollback.
  */
 export function autoMergeCharacter(
   book: Book,
@@ -84,6 +94,7 @@ export function autoMergeCharacter(
   )
 
   const now = Date.now()
+  const allowOverwrite = ctx?.overwriteExisting ?? true
 
   if (existing) {
     const manualLocked = new Set<string>(existing._meta?.manualFields ?? [])
@@ -92,8 +103,8 @@ export function autoMergeCharacter(
     const next: CharacterProfile = { ...beforeProfile }
     let changed = false
 
-    // Array fields: union deduplication unless explicitly locked by author
-    if (!manualLocked.has('aliases')) {
+    // Array fields: union deduplication
+    if (allowOverwrite || !manualLocked.has('aliases')) {
       const extraAliases = [
         ...(Array.isArray(patch.aliases) ? patch.aliases.map(String) : []),
         ...(rawName !== existing.name ? [rawName] : []),
@@ -104,7 +115,7 @@ export function autoMergeCharacter(
         changed = true
       }
     }
-    if (!manualLocked.has('tags') && Array.isArray(patch.tags) && patch.tags.length) {
+    if ((allowOverwrite || !manualLocked.has('tags')) && Array.isArray(patch.tags) && patch.tags.length) {
       const mergedTags = mergeArrayUnion(existing.tags, patch.tags)
       if (mergedTags.length !== existing.tags.length) {
         next.tags = mergedTags
@@ -112,7 +123,8 @@ export function autoMergeCharacter(
       }
     }
 
-    // Text fields: strictly fill ONLY empty fields, never overwrite existing non-empty or author-locked fields
+    // Text fields: overwrite with actual incoming updates when allowOverwrite is enabled;
+    // empty/omitted incoming values never erase existing content.
     const textFields = [
       'faction',
       'identity',
@@ -123,25 +135,56 @@ export function autoMergeCharacter(
       'background',
     ] as const
     for (const field of textFields) {
-      if (manualLocked.has(field)) continue
+      if (!allowOverwrite && manualLocked.has(field)) continue
       const incoming = typeof patch[field] === 'string' ? (patch[field] as string).trim() : ''
       if (!incoming) continue
-      if (!existing[field].trim()) {
+      if (allowOverwrite ? incoming !== existing[field].trim() : !existing[field].trim()) {
         next[field] = incoming
         changed = true
       }
     }
 
-    // Status update: only if not author-locked and status actually changed to a specific new state
+    // Role update (only when explicitly supplied in patch, never accidentally demoting protagonist to 'other')
     if (
-      !manualLocked.has('status') &&
-      typeof patch.status === 'string' &&
-      patch.status !== existing.status &&
-      existing.status === 'active' &&
-      (patch.status === 'deceased' || patch.status === 'inactive')
+      allowOverwrite &&
+      typeof patch.role === 'string' &&
+      patch.role !== existing.role &&
+      !(existing.role === 'protagonist' && patch.role === 'other')
     ) {
-      next.status = patch.status as CharacterProfile['status']
+      next.role = patch.role as CharacterProfile['role']
       changed = true
+    }
+
+    // Custom fields: merge/overwrite by label when provided
+    if (
+      (allowOverwrite || !manualLocked.has('customFields')) &&
+      Array.isArray(patch.customFields) &&
+      patch.customFields.length
+    ) {
+      const mergedCustom = mergeCharacterCustomFields(
+        existing.customFields,
+        patch.customFields as CharacterCustomField[],
+        allowOverwrite,
+      )
+      if (!equal(mergedCustom, existing.customFields)) {
+        next.customFields = mergedCustom
+        changed = true
+      }
+    }
+
+    // Status update
+    if (typeof patch.status === 'string' && patch.status !== existing.status) {
+      if (allowOverwrite) {
+        next.status = patch.status as CharacterProfile['status']
+        changed = true
+      } else if (
+        !manualLocked.has('status') &&
+        existing.status === 'active' &&
+        (patch.status === 'deceased' || patch.status === 'inactive')
+      ) {
+        next.status = patch.status as CharacterProfile['status']
+        changed = true
+      }
     }
 
     if (!changed) return { action: 'skipped', cardId: existingId }
@@ -203,8 +246,8 @@ export function autoMergeCharacter(
 }
 
 /**
- * Merge a single lore entry automatically into the book's lore vault,
- * honoring `_meta.manualFields` (author field lock) and alias matching.
+ * Merge a single lore entry (item, location, faction, rule, term, plot) automatically into
+ * the book's lore vault, with alias matching and full audit logging for one-click rollback.
  */
 export function autoMergeLore(
   book: Book,
@@ -229,6 +272,7 @@ export function autoMergeLore(
   )
 
   const now = Date.now()
+  const allowOverwrite = ctx?.overwriteExisting ?? true
 
   if (existing) {
     const manualLocked = new Set<string>(existing._meta?.manualFields ?? [])
@@ -237,7 +281,7 @@ export function autoMergeLore(
     const next: LoreProfile = { ...beforeProfile }
     let changed = false
 
-    if (!manualLocked.has('aliases')) {
+    if (allowOverwrite || !manualLocked.has('aliases')) {
       const extraAliases = [
         ...(Array.isArray(patch.aliases) ? patch.aliases.map(String) : []),
         ...(rawTitle !== existing.title ? [rawTitle] : []),
@@ -248,7 +292,7 @@ export function autoMergeLore(
         changed = true
       }
     }
-    if (!manualLocked.has('tags') && Array.isArray(patch.tags) && patch.tags.length) {
+    if ((allowOverwrite || !manualLocked.has('tags')) && Array.isArray(patch.tags) && patch.tags.length) {
       const merged = mergeArrayUnion(existing.tags, patch.tags)
       if (merged.length !== existing.tags.length) {
         next.tags = merged
@@ -256,7 +300,7 @@ export function autoMergeLore(
       }
     }
     if (
-      !manualLocked.has('relatedCharacters') &&
+      (allowOverwrite || !manualLocked.has('relatedCharacters')) &&
       Array.isArray(patch.relatedCharacters) &&
       patch.relatedCharacters.length
     ) {
@@ -267,21 +311,22 @@ export function autoMergeLore(
       }
     }
     for (const field of ['summary', 'content'] as const) {
-      if (manualLocked.has(field)) continue
+      if (!allowOverwrite && manualLocked.has(field)) continue
       const incoming = typeof patch[field] === 'string' ? (patch[field] as string).trim() : ''
       if (!incoming) continue
-      if (!existing[field].trim()) {
+      if (allowOverwrite ? incoming !== existing[field].trim() : !existing[field].trim()) {
         next[field] = incoming
         changed = true
       }
     }
-    if (
-      !manualLocked.has('category') &&
-      existing.category === 'other' &&
-      typeof patch.category === 'string' &&
-      patch.category !== 'other'
-    ) {
-      next.category = patch.category as LoreProfile['category']
+    if (typeof patch.category === 'string' && patch.category !== existing.category && patch.category !== 'other') {
+      if (allowOverwrite || (!manualLocked.has('category') && existing.category === 'other')) {
+        next.category = patch.category as LoreProfile['category']
+        changed = true
+      }
+    }
+    if (allowOverwrite && typeof patch.visibility === 'string' && patch.visibility !== existing.visibility) {
+      next.visibility = patch.visibility as LoreProfile['visibility']
       changed = true
     }
 
@@ -348,7 +393,7 @@ export function autoMergeChapterAssets(
   revision: string,
   proposals: ProposalItem[],
   facts: RecordFact[] = [],
-  opts: { autoAcceptInferredFacts?: boolean } = {},
+  opts: { autoAcceptInferredFacts?: boolean; overwriteExisting?: boolean } = {},
 ): AutoMergeReport {
   const report: AutoMergeReport = {
     charactersCreated: 0,
@@ -368,6 +413,7 @@ export function autoMergeChapterAssets(
     chapterTitle,
     characters: proposals.some((p) => p.kind === 'character') ? book.characters() : undefined,
     lore: proposals.some((p) => p.kind === 'lore') ? book.lore() : undefined,
+    overwriteExisting: opts.overwriteExisting ?? true,
   }
 
   for (const item of proposals) {
@@ -457,9 +503,14 @@ export function revertAuditLog(book: Book, logId: string): AssetAuditLogRecord {
         } else preserved.push(...Object.keys(fields).filter(k => !equal(fields[k], after[k])))
       } else if (log.before && log.after) {
         const locks = new Set(profile._meta?.manualFields ?? [])
+        const rawBeforeLocks = (log.before as { _meta?: { manualFields?: unknown } })._meta?.manualFields
+        const beforeLocks = new Set<string>(
+          Array.isArray(rawBeforeLocks) ? rawBeforeLocks.map(String) : [],
+        )
         for (const key of Object.keys(after)) {
           if (key === '_meta' || equal(log.before[key], after[key])) continue
-          if (locks.has(key) || !equal(fields[key], after[key])) {
+          const lockedAfterMerge = locks.has(key) && !beforeLocks.has(key)
+          if (lockedAfterMerge || !equal(fields[key], after[key])) {
             preserved.push(key)
             continue
           }

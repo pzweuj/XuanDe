@@ -9,6 +9,7 @@ import {
   formatDay,
   type CanonFact,
   type CharacterCard,
+  type CharacterCustomField,
   type CharacterRole,
   type CharacterStatus,
 } from './client'
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 
 const draft = ref<CharacterCard>()
 const inspecting = ref<CharacterCard>()
+const returnToInspect = ref(false)
 const nameField = ref<HTMLInputElement>()
 const saving = ref(false)
 const error = ref('')
@@ -31,6 +33,22 @@ const roleFilter = ref<'all' | CharacterRole>('all')
 const aliasInput = ref('')
 const tagInput = ref('')
 const facts = ref<CanonFact[]>([])
+
+// Quick inline custom-field creator on dossier detail view
+const showQuickCustom = ref(false)
+const quickCustomLabel = ref('')
+const quickCustomValue = ref('')
+const quickCustomVisibility = ref<'public' | 'secret'>('public')
+const quickCustomSaving = ref(false)
+const quickCustomError = ref('')
+
+const customFieldPresets: Array<{ label: string; visibility: 'public' | 'secret' }> = [
+  { label: '武功 / 能力', visibility: 'public' },
+  { label: '随身物品', visibility: 'public' },
+  { label: '口头禅 / 习惯', visibility: 'public' },
+  { label: '弱点 / 禁忌', visibility: 'public' },
+  { label: '秘密底牌', visibility: 'secret' },
+]
 
 const fields = [
   ['appearance', '外貌特征'],
@@ -83,6 +101,7 @@ const filtered = computed(() => {
       c.motivation,
       c.relationships,
       c.background,
+      ...(c.customFields ?? []).flatMap((f) => [f.label, f.value]),
     ]
       .join(' ')
       .toLowerCase()
@@ -94,9 +113,45 @@ function splitList(text: string) {
   return [...new Set(text.split(/[，,\n]/).map((s) => s.trim()).filter(Boolean))]
 }
 
-async function edit(card?: CharacterCard) {
+function cloneCustomFields(list?: CharacterCustomField[]): CharacterCustomField[] {
+  return (list ?? []).map((f) => ({
+    id: f.id || 'cf_' + clientId().slice(0, 8),
+    label: f.label ?? '',
+    value: f.value ?? '',
+    visibility: f.visibility === 'secret' ? 'secret' : 'public',
+  }))
+}
+
+function addDraftCustomField(label = '', visibility: 'public' | 'secret' = 'public') {
+  if (!draft.value) return
+  if (!draft.value.customFields) draft.value.customFields = []
+  if (draft.value.customFields.length >= 40) return
+  draft.value.customFields.push({
+    id: 'cf_' + clientId().slice(0, 8),
+    label,
+    value: '',
+    visibility,
+  })
+}
+
+function removeDraftCustomField(index: number) {
+  draft.value?.customFields?.splice(index, 1)
+}
+
+function moveDraftCustomField(index: number, delta: number) {
+  const list = draft.value?.customFields
+  if (!list) return
+  const next = index + delta
+  if (next < 0 || next >= list.length) return
+  const [item] = list.splice(index, 1)
+  list.splice(next, 0, item)
+}
+
+async function edit(card?: CharacterCard, fromInspect = false) {
   if (props.readonly) return
+  returnToInspect.value = fromInspect && !!card
   inspecting.value = undefined
+  showQuickCustom.value = false
   draft.value = card
     ? {
         ...card,
@@ -105,6 +160,7 @@ async function edit(card?: CharacterCard) {
         role: card.role ?? 'supporting',
         faction: card.faction ?? '',
         status: card.status ?? 'active',
+        customFields: cloneCustomFields(card.customFields),
       }
     : {
         id: clientId(),
@@ -121,6 +177,7 @@ async function edit(card?: CharacterCard) {
         motivation: '',
         relationships: '',
         background: '',
+        customFields: [],
       }
   aliasInput.value = draft.value.aliases.join('，')
   tagInput.value = draft.value.tags.join('，')
@@ -129,8 +186,35 @@ async function edit(card?: CharacterCard) {
   nameField.value?.focus()
 }
 
+function cancelEdit() {
+  const prevId = draft.value?.id
+  const shouldReturn = returnToInspect.value
+  draft.value = undefined
+  returnToInspect.value = false
+  if (shouldReturn && prevId) {
+    inspecting.value = props.cards.find((c) => c.id === prevId)
+  }
+}
+
 async function save() {
   if (!draft.value || saving.value) return
+  const rawCustom = draft.value.customFields ?? []
+  const cleanedCustom: CharacterCustomField[] = []
+  for (const item of rawCustom) {
+    const label = item.label.trim()
+    const value = item.value.trim()
+    if (!label && !value) continue
+    if (!label) {
+      error.value = '请为已填写内容的自定义条目补充条目名称'
+      return
+    }
+    cleanedCustom.push({
+      id: item.id || 'cf_' + clientId().slice(0, 8),
+      label,
+      value,
+      visibility: item.visibility === 'secret' ? 'secret' : 'public',
+    })
+  }
   saving.value = true
   error.value = ''
   try {
@@ -138,6 +222,7 @@ async function save() {
       ...draft.value,
       aliases: splitList(aliasInput.value),
       tags: splitList(tagInput.value),
+      customFields: cleanedCustom,
     }
     const card = await api<CharacterCard>(
       '/books/' + props.bookId + '/characters/' + payload.id,
@@ -145,7 +230,10 @@ async function save() {
       payload,
     )
     emit('saved', card)
+    const shouldReturn = returnToInspect.value
     draft.value = undefined
+    returnToInspect.value = false
+    if (shouldReturn) inspecting.value = card
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -153,10 +241,83 @@ async function save() {
   }
 }
 
+function openQuickCustom(preset?: { label: string; visibility: 'public' | 'secret' }) {
+  quickCustomLabel.value = preset?.label ?? ''
+  quickCustomValue.value = ''
+  quickCustomVisibility.value = preset?.visibility ?? 'public'
+  quickCustomError.value = ''
+  showQuickCustom.value = true
+}
+
+async function saveQuickCustom() {
+  if (!inspecting.value || quickCustomSaving.value) return
+  const label = quickCustomLabel.value.trim()
+  const value = quickCustomValue.value.trim()
+  if (!label) {
+    quickCustomError.value = '请输入自定义条目名称'
+    return
+  }
+  quickCustomSaving.value = true
+  quickCustomError.value = ''
+  try {
+    const nextFields = [
+      ...cloneCustomFields(inspecting.value.customFields),
+      {
+        id: 'cf_' + clientId().slice(0, 8),
+        label,
+        value,
+        visibility: quickCustomVisibility.value,
+      },
+    ]
+    const payload = {
+      ...inspecting.value,
+      customFields: nextFields,
+    }
+    const card = await api<CharacterCard>(
+      '/books/' + props.bookId + '/characters/' + payload.id,
+      'PUT',
+      payload,
+    )
+    inspecting.value = card
+    emit('saved', card)
+    showQuickCustom.value = false
+    quickCustomLabel.value = ''
+    quickCustomValue.value = ''
+  } catch (e) {
+    quickCustomError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    quickCustomSaving.value = false
+  }
+}
+
+async function removeInspectCustomField(fieldId: string) {
+  if (!inspecting.value || props.readonly || quickCustomSaving.value) return
+  quickCustomSaving.value = true
+  try {
+    const nextFields = cloneCustomFields(inspecting.value.customFields).filter((f) => f.id !== fieldId)
+    const payload = {
+      ...inspecting.value,
+      customFields: nextFields,
+    }
+    const card = await api<CharacterCard>(
+      '/books/' + props.bookId + '/characters/' + payload.id,
+      'PUT',
+      payload,
+    )
+    inspecting.value = card
+    emit('saved', card)
+  } catch (e) {
+    quickCustomError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    quickCustomSaving.value = false
+  }
+}
+
 function onCardClick(card: CharacterCard, e: MouseEvent) {
   const target = e.target as HTMLElement | null
   if (target?.closest('button, a, input, select, textarea, label')) return
   if (window.getSelection?.()?.toString().trim()) return
+  showQuickCustom.value = false
   inspecting.value = card
 }
 
@@ -223,10 +384,94 @@ async function remove(card: CharacterCard) {
             :maxlength="key === 'background' ? 20000 : 12000"
           ></textarea>
         </label>
+        <div class="wide custom-fields-editor">
+          <div class="custom-fields-head">
+            <div>
+              <strong>自定义条目</strong>
+              <small class="field-hint">
+                可自由补充武功、装备、口头禅、弱点、秘密底牌等任意设定；「仅幕后」条目绝不自动泄露给执笔
+              </small>
+            </div>
+            <button
+              type="button"
+              class="v2-mini-btn"
+              :disabled="(draft.customFields?.length ?? 0) >= 40"
+              @click="addDraftCustomField()"
+            >
+              <UiIcon name="plus" />添加自定义条目
+            </button>
+          </div>
+          <div class="custom-field-presets">
+            <span class="field-hint">快捷添加：</span>
+            <button
+              v-for="preset in customFieldPresets"
+              :key="preset.label"
+              type="button"
+              class="preset-chip"
+              :disabled="(draft.customFields?.length ?? 0) >= 40"
+              @click="addDraftCustomField(preset.label, preset.visibility)"
+            >
+              + {{ preset.label }}
+            </button>
+          </div>
+          <div v-if="draft.customFields?.length" class="custom-fields-list">
+            <div v-for="(cf, idx) in draft.customFields" :key="cf.id" class="custom-field-row">
+              <div class="custom-field-row-head">
+                <input
+                  v-model="cf.label"
+                  type="text"
+                  maxlength="80"
+                  placeholder="条目名称（例如：武功境界、随身兵器、弱点）"
+                  aria-label="自定义条目名称"
+                />
+                <select v-model="cf.visibility" aria-label="自定义条目可见性">
+                  <option value="public">公开设定（执笔可见）</option>
+                  <option value="secret">仅幕后（不泄露给执笔）</option>
+                </select>
+                <div class="custom-field-row-ops">
+                  <button
+                    type="button"
+                    class="v2-mini-btn"
+                    title="上移"
+                    :disabled="idx === 0"
+                    @click="moveDraftCustomField(idx, -1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="v2-mini-btn"
+                    title="下移"
+                    :disabled="idx === (draft.customFields?.length ?? 0) - 1"
+                    @click="moveDraftCustomField(idx, 1)"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    class="v2-mini-btn"
+                    title="删除此条目"
+                    aria-label="删除自定义条目"
+                    @click="removeDraftCustomField(idx)"
+                  >
+                    <UiIcon name="trash" />
+                  </button>
+                </div>
+              </div>
+              <textarea
+                v-model="cf.value"
+                rows="2"
+                maxlength="12000"
+                placeholder="填写该条目的具体设定内容…"
+                aria-label="自定义条目内容"
+              ></textarea>
+            </div>
+          </div>
+        </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <div class="actions">
           <button class="primary">保存人物卡</button>
-          <button type="button" @click="draft = undefined">取消</button>
+          <button type="button" @click="cancelEdit">取消</button>
         </div>
       </fieldset>
     </form>
@@ -244,18 +489,77 @@ async function remove(card: CharacterCard) {
           <p v-if="inspecting.identity">{{ inspecting.identity }}</p>
         </div>
         <div class="actions">
-          <button v-if="!readonly" @click="edit(inspecting)"><UiIcon name="write" />编辑设定</button>
+          <button v-if="!readonly" @click="edit(inspecting, true)"><UiIcon name="write" />编辑设定</button>
           <button @click="inspecting = undefined">返回列表</button>
         </div>
       </header>
 
       <div class="dossier-grid">
         <div class="dossier-static">
-          <h3>静态人物设定</h3>
+          <div class="dossier-static-head">
+            <h3>静态人物设定</h3>
+            <button
+              v-if="!readonly"
+              type="button"
+              class="v2-mini-btn"
+              @click="showQuickCustom ? (showQuickCustom = false) : openQuickCustom()"
+            >
+              <UiIcon name="plus" />{{ showQuickCustom ? '收起' : '添加自定义条目' }}
+            </button>
+          </div>
+          <form v-if="showQuickCustom && !readonly" class="quick-custom-form" @submit.prevent="saveQuickCustom">
+            <div class="quick-custom-row">
+              <input
+                v-model="quickCustomLabel"
+                type="text"
+                maxlength="80"
+                placeholder="条目名称（例如：武器装备、武功、弱点）"
+                aria-label="新自定义条目名称"
+              />
+              <select v-model="quickCustomVisibility" aria-label="新自定义条目可见性">
+                <option value="public">公开设定</option>
+                <option value="secret">仅幕后</option>
+              </select>
+            </div>
+            <textarea
+              v-model="quickCustomValue"
+              rows="2"
+              maxlength="12000"
+              placeholder="输入条目设定内容…"
+              aria-label="新自定义条目内容"
+            ></textarea>
+            <p v-if="quickCustomError" class="error" role="alert">{{ quickCustomError }}</p>
+            <div class="quick-custom-actions">
+              <button type="submit" class="primary v2-mini-btn" :disabled="quickCustomSaving">
+                {{ quickCustomSaving ? '保存中…' : '保存条目' }}
+              </button>
+              <button type="button" class="v2-mini-btn" @click="showQuickCustom = false">取消</button>
+            </div>
+          </form>
           <dl class="dossier-dl">
             <template v-for="[key, label] in fields" :key="key">
               <dt>{{ label }}</dt>
               <dd>{{ inspecting[key] || '尚未填写' }}</dd>
+            </template>
+            <template v-for="cf in inspecting.customFields ?? []" :key="cf.id">
+              <dt class="custom-dt">
+                <span>{{ cf.label }}</span>
+                <span v-if="cf.visibility === 'secret'" class="secret-chip" title="仅策划与连续性审稿可见，绝不泄露给执笔">
+                  仅幕后
+                </span>
+                <button
+                  v-if="!readonly"
+                  type="button"
+                  class="dt-del-btn"
+                  title="删除自定义条目"
+                  :aria-label="'删除条目' + cf.label"
+                  :disabled="quickCustomSaving"
+                  @click="removeInspectCustomField(cf.id)"
+                >
+                  <UiIcon name="trash" />
+                </button>
+              </dt>
+              <dd>{{ cf.value || '尚未填写' }}</dd>
             </template>
           </dl>
         </div>
@@ -389,9 +693,9 @@ async function remove(card: CharacterCard) {
             <span
               v-if="card._meta?.manualFields?.length"
               class="v2-lock-badge"
-              :title="'作者手工锁定字段（自动入库绝不覆盖）：' + card._meta.manualFields.join('、')"
+              :title="'作者手工编辑过 ' + card._meta.manualFields.length + ' 项字段（完章自动入库可按实际剧情覆盖更新，并可在审计页一键撤销）：' + card._meta.manualFields.join('、')"
             >
-              🔒 手工锁定 {{ card._meta.manualFields.length }} 项
+              手工编辑 {{ card._meta.manualFields.length }} 项
             </span>
           </div>
           <p v-if="card.identity">{{ card.identity }}</p>
@@ -544,6 +848,140 @@ async function remove(card: CharacterCard) {
   margin: 0 0 12px;
   font-size: 15px;
   color: var(--accent);
+}
+.dossier-static-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.dossier-static-head h3 {
+  margin: 0;
+}
+.custom-fields-editor {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.custom-fields-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.custom-fields-head > div {
+  display: grid;
+  gap: 2px;
+}
+.custom-field-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.preset-chip {
+  padding: 2px 9px;
+  font-size: 12px;
+  border-radius: 99px;
+  border: 1px dashed var(--line-strong);
+  background: var(--sheet, #fff);
+  color: var(--ink);
+}
+.preset-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.custom-fields-list {
+  display: grid;
+  gap: 10px;
+}
+.custom-field-row {
+  display: grid;
+  gap: 7px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sheet, #fff);
+}
+.custom-field-row-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.custom-field-row-head input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.custom-field-row-head select {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+}
+.custom-field-row-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.quick-custom-form {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.quick-custom-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.quick-custom-row input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.quick-custom-row select {
+  width: auto;
+}
+.quick-custom-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.dossier-dl dt.custom-dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.secret-chip {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--neutral-pill-bg);
+  color: var(--neutral-pill-ink);
+}
+.dt-del-btn {
+  margin-left: auto;
+  padding: 2px 5px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+}
+.dt-del-btn:hover {
+  color: var(--err-ink);
+}
+.dt-del-btn .ui-icon {
+  width: 13px;
+  height: 13px;
 }
 .dossier-dl {
   margin: 0;

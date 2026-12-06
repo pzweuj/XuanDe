@@ -276,12 +276,13 @@ export class BlueprintService {
           // Merge initial characters & lore extracted from master outline (if any)
           const firstCid = book.chapters()[0]?.id
           if (firstCid) {
+            const mergeOpts = { overwriteExisting: input.overwriteExisting }
             for (const chData of plan.characters ?? []) {
-              const res = autoMergeCharacter(book, firstCid, 'blueprint', chData)
+              const res = autoMergeCharacter(book, firstCid, 'blueprint', chData, mergeOpts)
               if (res.action !== 'skipped') initialAssetsMerged++
             }
             for (const lData of plan.lore ?? []) {
-              const res = autoMergeLore(book, firstCid, 'blueprint', lData)
+              const res = autoMergeLore(book, firstCid, 'blueprint', lData, mergeOpts)
               if (res.action !== 'skipped') initialAssetsMerged++
             }
           }
