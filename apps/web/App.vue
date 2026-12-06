@@ -36,7 +36,11 @@ import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import ReviewSelectPane from './ReviewSelectPane.vue'
-import { getTextareaSelectionPosition, type SelectionPosition } from './textarea-caret'
+import {
+  getTextareaRangeMetrics,
+  getTextareaSelectionPosition,
+  type SelectionPosition,
+} from './textarea-caret'
 
 const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
 
@@ -1190,7 +1194,7 @@ watch(
   text,
   (val) => {
     clearTimeout(highlightTimer)
-    if (val.length <= 4000 || !chapterAnnotations.value.length || !showAnnotationRail.value) {
+    if (val.length <= 4000 || !chapterAnnotations.value.length) {
       highlightText.value = val
     } else {
       highlightTimer = setTimeout(() => {
@@ -1202,27 +1206,88 @@ watch(
 )
 onBeforeUnmount(() => clearTimeout(highlightTimer))
 
+watch(showAnnotationRail, (open) => {
+  if (!open) annotationFilter.value = 'all'
+})
+
+function resolveQuoteSpan(
+  body: string,
+  quote: string,
+  startOffset = -1,
+  endOffset = -1,
+): { start: number; end: number } | null {
+  if (!body) return null
+  const rawQuote = quote || ''
+  const trimmed = rawQuote.trim()
+  const hint = typeof startOffset === 'number' ? startOffset : -1
+  const hintEnd = typeof endOffset === 'number' ? endOffset : -1
+
+  if (hint >= 0 && hintEnd > hint && hintEnd <= body.length) {
+    const slice = body.slice(hint, hintEnd)
+    if (!trimmed || slice === rawQuote || slice === trimmed || slice.trim() === trimmed) {
+      return { start: hint, end: hintEnd }
+    }
+  }
+  if (!trimmed) return null
+
+  const positions: number[] = []
+  let idx = body.indexOf(trimmed)
+  while (idx >= 0) {
+    positions.push(idx)
+    idx = body.indexOf(trimmed, idx + Math.max(1, trimmed.length))
+  }
+  if (positions.length > 0) {
+    const best =
+      hint >= 0
+        ? positions.reduce((a, b) => (Math.abs(a - hint) <= Math.abs(b - hint) ? a : b))
+        : positions[0]
+    return { start: best, end: best + trimmed.length }
+  }
+
+  const strippedQuote = trimmed.replace(/\s+/g, '')
+  if (!strippedQuote) return null
+  let strippedBody = ''
+  const rawIndices: number[] = []
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]
+    if (!/\s/.test(ch)) {
+      strippedBody += ch
+      rawIndices.push(i)
+    }
+  }
+  const fuzzyPositions: Array<{ start: number; end: number }> = []
+  let fIdx = strippedBody.indexOf(strippedQuote)
+  while (fIdx >= 0) {
+    const start = rawIndices[fIdx]
+    const end = rawIndices[fIdx + strippedQuote.length - 1] + 1
+    fuzzyPositions.push({ start, end })
+    fIdx = strippedBody.indexOf(strippedQuote, fIdx + Math.max(1, strippedQuote.length))
+  }
+  if (fuzzyPositions.length > 0) {
+    return hint >= 0
+      ? fuzzyPositions.reduce((a, b) =>
+          Math.abs(a.start - hint) <= Math.abs(b.start - hint) ? a : b,
+        )
+      : fuzzyPositions[0]
+  }
+  return null
+}
+
 const resolvedAnnotationRanges = computed<HighlightRange[]>(() => {
-  if (!showAnnotationRail.value || chapterMode.value !== 'prose') return []
+  if (chapterMode.value !== 'prose') return []
   const body = highlightText.value
   if (!body) return []
+  const activeFilter = showAnnotationRail.value ? annotationFilter.value : 'all'
   const ranges: HighlightRange[] = []
   for (const ann of chapterAnnotations.value) {
     if (ann.status !== 'open' && ann.status !== 'accepted') continue
-    if (annotationFilter.value === 'continuity' && ann.source !== 'continuity') continue
-    if (annotationFilter.value === 'editor' && ann.source !== 'editor' && ann.source !== 'storyboard') continue
-    if (annotationFilter.value === 'author' && ann.source !== 'author') continue
-    let s = typeof ann.startOffset === 'number' ? ann.startOffset : -1
-    let e = typeof ann.endOffset === 'number' ? ann.endOffset : -1
-    const q = (ann.quote || '').trim()
-    if (s < 0 || e <= s || e > body.length || (q && body.slice(s, e) !== q)) {
-      if (!q) continue
-      const idx = body.indexOf(q)
-      if (idx < 0) continue
-      s = idx
-      e = idx + q.length
+    if (activeFilter === 'continuity' && ann.source !== 'continuity') continue
+    if (activeFilter === 'editor' && ann.source !== 'editor' && ann.source !== 'storyboard') continue
+    if (activeFilter === 'author' && ann.source !== 'author') continue
+    const span = resolveQuoteSpan(body, ann.quote || '', ann.startOffset, ann.endOffset)
+    if (span && span.end > span.start) {
+      ranges.push({ id: ann.id, source: ann.source, start: span.start, end: span.end })
     }
-    if (e > s) ranges.push({ id: ann.id, source: ann.source, start: s, end: e })
   }
   return ranges
 })
@@ -1315,6 +1380,27 @@ function syncBackdropScroll() {
   backdrop.value.scrollLeft = editor.value.scrollLeft
 }
 watch(backdrop, syncBackdropScroll, { flush: 'post' })
+watch([showAnnotationRail, showStoryboardDrawer, fontSize], syncBackdropScroll, { flush: 'post' })
+
+let editorResizeObserver: ResizeObserver | null = null
+watch(
+  editor,
+  (el) => {
+    editorResizeObserver?.disconnect()
+    editorResizeObserver = null
+    if (el && typeof ResizeObserver !== 'undefined') {
+      editorResizeObserver = new ResizeObserver(() => {
+        syncBackdropScroll()
+      })
+      editorResizeObserver.observe(el)
+    }
+  },
+  { flush: 'post' },
+)
+onBeforeUnmount(() => {
+  editorResizeObserver?.disconnect()
+  editorResizeObserver = null
+})
 
 function syncActiveAnnotationFromCaret() {
   const el = editor.value
@@ -1448,6 +1534,10 @@ async function handleSelectionAnnotate(issue: string) {
     },
   )
   clearEditorSelection()
+  chapterAnnotations.value = [created, ...chapterAnnotations.value.filter((a) => a.id !== created.id)]
+  openAnnotationCount.value = chapterAnnotations.value.filter(
+    (a) => a.status === 'open' || a.status === 'accepted',
+  ).length
   annotationFilter.value = 'all'
   showAnnotationRail.value = true
   activeAnnotationId.value = created.id
@@ -1455,6 +1545,46 @@ async function handleSelectionAnnotate(issue: string) {
   annotationRailRef.value?.setFilter?.('all')
   await annotationRailRef.value?.refresh?.()
   notice('已添加批注到批注轨道（确认后才执行修改）')
+}
+
+function scrollTextareaToRange(
+  el: HTMLTextAreaElement,
+  start: number,
+  end: number,
+  options: { focus?: boolean } = {},
+) {
+  const clampedStart = Math.max(0, Math.min(el.value.length, start))
+  const clampedEnd = Math.max(clampedStart, Math.min(el.value.length, end))
+  const metrics = getTextareaRangeMetrics(el, clampedStart, clampedEnd)
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+  let targetScroll = el.scrollTop
+  if (metrics) {
+    const spanHeight = Math.max(metrics.lineHeight, metrics.bottom - metrics.startTop)
+    const anchorOffset =
+      spanHeight < el.clientHeight * 0.4
+        ? (el.clientHeight - spanHeight) * 0.35
+        : el.clientHeight * 0.2
+    targetScroll = Math.max(0, Math.min(maxScroll, Math.round(metrics.startTop - anchorOffset)))
+  } else {
+    const approxRatio = el.value.length > 0 ? clampedStart / el.value.length : 0
+    targetScroll = Math.max(
+      0,
+      Math.min(maxScroll, Math.round(approxRatio * el.scrollHeight - el.clientHeight * 0.35)),
+    )
+  }
+  if (options.focus) {
+    el.focus({ preventScroll: true })
+    el.setSelectionRange(clampedStart, clampedEnd)
+  }
+  el.scrollTop = targetScroll
+  syncBackdropScroll()
+  requestAnimationFrame(() => {
+    if (editor.value !== el) return
+    if (Math.abs(el.scrollTop - targetScroll) > 2) {
+      el.scrollTop = targetScroll
+    }
+    syncBackdropScroll()
+  })
 }
 
 function locateAnnotationQuote(
@@ -1465,31 +1595,31 @@ function locateAnnotationQuote(
 ) {
   if (annotationId) activeAnnotationId.value = annotationId
   chapterMode.value = 'prose'
+  mobilePane.value = '正文'
+  viewFinalizedDiff.value = false
   nextTick(() => {
     const body = text.value
-    let s = startOffset
-    let e = endOffset
-    if (s < 0 || e <= s || body.slice(s, e) !== quote) {
-      const idx = body.indexOf(quote)
-      if (idx >= 0) {
-        s = idx
-        e = idx + quote.length
+    const resolved = resolveQuoteSpan(body, quote, startOffset, endOffset)
+    let s = resolved?.start ?? -1
+    let e = resolved?.end ?? -1
+    if (!resolved) {
+      if (startOffset >= 0 && body.length > 0) {
+        s = Math.min(body.length, startOffset)
+        e = s
+        notice('该批注对应原句已在工作稿中改动，已定位至附近位置')
+      } else {
+        notice('该批注对应原句已在工作稿中改动')
+        return
       }
     }
     if (reviewSelectMode.value) {
-      if (s >= 0) reviewPaneRef.value?.scrollToOffset(s)
+      if (s >= 0) reviewPaneRef.value?.scrollToOffset(s, e)
       return
     }
     const el = editor.value
     if (!el) return
-    if (s >= 0 && e > s) {
-      el.focus()
-      el.setSelectionRange(s, e)
-      // Smoothly bring target position into view and sync backdrop
-      const approxRatio = el.value.length > 0 ? s / el.value.length : 0
-      const targetScroll = Math.max(0, approxRatio * el.scrollHeight - el.clientHeight * 0.35)
-      el.scrollTop = targetScroll
-      syncBackdropScroll()
+    if (s >= 0) {
+      scrollTextareaToRange(el, s, e, { focus: !isMobileViewport() && e > s })
     }
   })
 }
@@ -2112,24 +2242,26 @@ async function handleSelectionCopy() {
   }
 }
 async function locate(quote: string) {
-  const pos = text.value.indexOf(quote)
-  if (pos < 0) {
+  const span = resolveQuoteSpan(text.value, quote)
+  if (!span) {
     notice('该段已在工作稿中改动')
     return
   }
   chapterMode.value = 'prose'
   mobilePane.value = '正文'
+  viewFinalizedDiff.value = false
   await nextTick()
   if (reviewSelectMode.value) {
-    reviewSelectionRange.value = { start: pos, end: pos + quote.length }
-    editorSelection.value = { start: pos, text: quote }
-    reviewPaneRef.value?.scrollToOffset(pos)
+    reviewSelectionRange.value = { start: span.start, end: span.end }
+    editorSelection.value = { start: span.start, text: text.value.slice(span.start, span.end) }
+    reviewPaneRef.value?.scrollToOffset(span.start, span.end)
     await nextTick()
     void reviewPaneRef.value?.syncGeometry(false)
     return
   }
-  editor.value?.focus()
-  editor.value?.setSelectionRange(pos, pos + quote.length)
+  if (editor.value) {
+    scrollTextareaToRange(editor.value, span.start, span.end, { focus: !isMobileViewport() })
+  }
   syncSelection()
 }
 function archiveRange() {

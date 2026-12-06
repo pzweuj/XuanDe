@@ -231,10 +231,13 @@ try {
   await rail.waitFor()
   await rail.getByText('动作略平，可加强压迫感').waitFor()
 
-  // Verify inline highlight mark renders in backdrop & hides cleanly when closing the annotation rail
+  // Verify inline highlight mark renders in backdrop & stays visible even when closing the annotation rail
   await page.locator('.manuscript-backdrop mark').first().waitFor()
+  const openMarkCount = await page.locator('.manuscript-backdrop mark').count()
+  assert.ok(openMarkCount > 0)
   await page.locator('.v2-rail-toggle').click()
-  assert.equal(await page.locator('.manuscript-backdrop mark').count(), 0)
+  assert.equal(await rail.count(), 0)
+  assert.equal(await page.locator('.manuscript-backdrop mark').count(), openMarkCount)
   await page.locator('.v2-rail-toggle').click()
   await rail.waitFor()
   await page.locator('.manuscript-backdrop mark').first().waitFor()

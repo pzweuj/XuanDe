@@ -3515,17 +3515,25 @@ summary {
 }
 .v2-ann-inline-form {
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 4px;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 6px;
 }
 .v2-ann-inline-form input {
-  flex: 1;
-  min-width: 160px;
-  padding: 4px 7px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px 9px;
   border: 1px solid var(--line-input);
-  border-radius: 5px;
-  font-size: 0.8rem;
+  border-radius: 6px;
+  font-size: 0.82rem;
+}
+.v2-ann-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  width: 100%;
 }
 .v2-show-resolved {
   display: inline-flex;
@@ -4667,7 +4675,11 @@ summary {
   color: transparent;
   background: transparent;
   user-select: none;
-  scrollbar-color: transparent transparent;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .manuscript-backdrop {
+    scrollbar-color: transparent transparent;
+  }
 }
 .manuscript-backdrop::-webkit-scrollbar-thumb,
 .manuscript-backdrop::-webkit-scrollbar-track {
@@ -6292,6 +6304,31 @@ summary {
   .v2-annotation-rail.is-mobile-modal .v2-ar-extra-input {
     font-size: 14px;
     padding: 6px 9px;
+  }
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-form {
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-form input {
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 11px;
+    font-size: 14px;
+    border-radius: 8px;
+  }
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-actions button {
+    flex: 1 1 0;
+    min-height: 38px;
+    padding: 6px 12px;
+    justify-content: center;
+    font-size: 13px;
+    border-radius: 8px;
   }
   .v2-annotation-rail.is-mobile-modal .v2-ar-confirm-row {
     flex-wrap: nowrap;

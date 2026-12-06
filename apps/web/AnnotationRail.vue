@@ -335,6 +335,21 @@ function locateQuote(ann: AnnotationItem) {
   if (isMobile.value) emit('close')
 }
 
+function onCardClick(ann: AnnotationItem, idx: number, e: MouseEvent) {
+  if (isMobile.value) {
+    selectCardAt(idx)
+    return
+  }
+  const target = e.target as HTMLElement | null
+  if (target?.closest('button, input, textarea, select, a, form')) return
+  const sel = typeof window !== 'undefined' ? window.getSelection() : null
+  if (sel && !sel.isCollapsed && sel.toString().trim()) return
+  emit('activeChanged', ann.id)
+  if (ann.quote) {
+    emit('locate', ann.quote, ann.startOffset, ann.endOffset, ann.id)
+  }
+}
+
 async function setStatus(
   ann: AnnotationItem,
   status: AnnotationItem['status'],
@@ -890,8 +905,10 @@ function onGraphFailed(g: WorkflowGraph) {
                     type="text"
                     placeholder="追加具体改法指示（如：按此方向改，但保留他摸刀的动作）"
                   />
-                  <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存</button>
-                  <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+                  <div class="v2-ann-inline-actions">
+                    <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存</button>
+                    <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+                  </div>
                 </form>
 
                 <!-- Inline dismiss reason form -->
@@ -905,8 +922,10 @@ function onGraphFailed(g: WorkflowGraph) {
                     type="text"
                     placeholder="可选：说明忽略理由（记入本章决议，防复审重复误报）"
                   />
-                  <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
-                  <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+                  <div class="v2-ann-inline-actions">
+                    <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
+                    <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+                  </div>
                 </form>
 
                 <!-- Mobile spacious touch action buttons -->
@@ -970,7 +989,7 @@ function onGraphFailed(g: WorkflowGraph) {
               'ann-st-' + ann.status,
               { 'is-active': activeAnnotationId === ann.id, 'is-syncing': pendingIds[ann.id] },
             ]"
-            @click="isMobile ? selectCardAt(idx) : emit('activeChanged', ann.id)"
+            @click="onCardClick(ann, idx, $event)"
           >
             <div class="v2-ann-top">
               <span class="v2-ann-badge" :class="sourceMeta(ann.source).cls">
@@ -1037,8 +1056,10 @@ function onGraphFailed(g: WorkflowGraph) {
                 type="text"
                 placeholder="追加具体改法指示（如：按此方向改，但保留他摸刀的动作）"
               />
-              <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存追注</button>
-              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+              <div class="v2-ann-inline-actions">
+                <button type="submit" class="primary v2-mini-btn v2-nowrap-btn">采纳并保存追注</button>
+                <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="editingNoteId = ''">取消</button>
+              </div>
             </form>
 
             <!-- Inline dismiss reason form -->
@@ -1053,8 +1074,10 @@ function onGraphFailed(g: WorkflowGraph) {
                 type="text"
                 placeholder="可选：说明忽略理由（记入本章决议，防复审重复误报）"
               />
-              <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
-              <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+              <div class="v2-ann-inline-actions">
+                <button type="submit" class="v2-mini-btn v2-nowrap-btn">确认忽略</button>
+                <button type="button" class="v2-mini-btn v2-nowrap-btn" @click.stop="dismissingId = ''">取消</button>
+              </div>
             </form>
 
             <!-- Lightweight action buttons -->

@@ -751,22 +751,63 @@ function onContentTouchCancel() {
   touchStartOffset = null
 }
 
-function scrollToOffset(offset: number) {
+function scrollToOffset(offset: number, endOffset?: number) {
   const pane = paneEl.value
   const root = contentEl.value
   if (!pane || !root) return
+  const clamped = Math.max(0, Math.min(props.text.length, offset))
   const spans = root.querySelectorAll<HTMLElement>('[data-seg-start]')
+  let targetSpan: HTMLElement | null = null
+  let targetSegStart = 0
   for (let i = 0; i < spans.length; i++) {
     const s = Number(spans[i].dataset.segStart)
     const e = Number(spans[i].dataset.segEnd)
-    if (offset >= s && offset <= e) {
-      const paneRect = pane.getBoundingClientRect()
-      const spanRect = spans[i].getBoundingClientRect()
-      const target = pane.scrollTop + (spanRect.top - paneRect.top) - pane.clientHeight * 0.35
-      pane.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
-      return
+    if (clamped >= s && (clamped < e || (clamped === e && e === props.text.length))) {
+      targetSpan = spans[i]
+      targetSegStart = s
+      break
     }
   }
+  if (!targetSpan) return
+  let rectTop = targetSpan.getBoundingClientRect().top
+  let spanHeight = Math.max(targetSpan.getBoundingClientRect().height, 24)
+  const textNode = targetSpan.firstChild
+  if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+    const len = textNode.textContent?.length ?? 0
+    if (len > 0) {
+      const localStart = Math.max(0, Math.min(len - 1, clamped - targetSegStart))
+      const localEnd =
+        typeof endOffset === 'number' && endOffset > clamped
+          ? Math.max(localStart + 1, Math.min(len, endOffset - targetSegStart))
+          : Math.min(len, localStart + 1)
+      const range = document.createRange()
+      range.setStart(textNode, localStart)
+      range.setEnd(textNode, localEnd)
+      const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0)
+      const fallbackRect = range.getBoundingClientRect()
+      const firstRect = rects[0] ?? fallbackRect
+      const lastRect = rects[rects.length - 1] ?? fallbackRect
+      if (firstRect.height > 0 || firstRect.width > 0) {
+        rectTop = firstRect.top
+        spanHeight = Math.max(lastRect.bottom - firstRect.top, 24)
+      }
+    }
+  }
+  const paneRect = pane.getBoundingClientRect()
+  const anchorOffset =
+    spanHeight < pane.clientHeight * 0.4
+      ? (pane.clientHeight - spanHeight) * 0.35
+      : pane.clientHeight * 0.2
+  const maxScroll = Math.max(0, pane.scrollHeight - pane.clientHeight)
+  const target = Math.max(
+    0,
+    Math.min(maxScroll, Math.round(pane.scrollTop + (rectTop - paneRect.top) - anchorOffset)),
+  )
+  const distance = Math.abs(target - pane.scrollTop)
+  pane.scrollTo({
+    top: target,
+    behavior: distance > pane.clientHeight * 2.5 ? 'auto' : 'smooth',
+  })
 }
 
 function onResize() {
