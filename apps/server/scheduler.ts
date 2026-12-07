@@ -858,6 +858,9 @@ export class WorkflowScheduler {
         if (count <= 0) this.activeBooks.delete(book.bookId)
         else this.activeBooks.set(book.bookId, count)
         emitUpdate()
+        if (handle.snapshot) {
+          this.events.emit('graph-settled', { book, graph: handle.snapshot })
+        }
         try {
           book.pruneWorkflows(spec.chapter || undefined)
         } catch {

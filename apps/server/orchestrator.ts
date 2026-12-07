@@ -189,6 +189,7 @@ export class Orchestrator {
       alreadySanitized?: boolean
       delta?: (chunk: string) => void
       onToolDesc?: (desc: string) => void
+      onRegistered?: (entryId: string) => void
     } = {},
   ): Promise<{ text: string; data: T; usage: TokenUsage }> {
     signal.throwIfAborted()
@@ -285,6 +286,7 @@ export class Orchestrator {
         graphId: opts.ctx?.graphId,
         nodeKey: opts.ctx?.nodeKey,
         multiNodeWorkflow: Boolean(opts.ctx && opts.ctx.nodeCount > 1),
+        suppressAutoNotify: isChiefChat,
         canCancel: true,
         gatewayKey,
         model: cfg.model,
@@ -300,6 +302,7 @@ export class Orchestrator {
             return true
           },
     )
+    if (agentHandle?.id) opts.onRegistered?.(agentHandle.id)
 
     const run = () => {
       agentHandle?.setPhase('connecting')
@@ -2409,15 +2412,27 @@ export class Orchestrator {
       }),
     ]
 
-    const { text } = await this.invokeRole(book, cid, 'chief', payload, signal, {
-      callRunId: 'chief_chat:' + authorMessage.id,
-      stepLabel: scope === 'chapter' ? '主编本章对话' : '主编全书对话',
-      tools: chiefTools,
-      maxTurns: 8,
-      allowEmptyWithTools: true,
-      delta: callbacks.onDelta,
-      onToolDesc: callbacks.onTool,
-    })
+    let chiefAgentEntryId: string | undefined
+    let text = ''
+    try {
+      const res = await this.invokeRole(book, cid, 'chief', payload, signal, {
+        callRunId: 'chief_chat:' + authorMessage.id,
+        stepLabel: scope === 'chapter' ? '主编本章对话' : '主编全书对话',
+        tools: chiefTools,
+        maxTurns: 8,
+        allowEmptyWithTools: true,
+        delta: callbacks.onDelta,
+        onToolDesc: callbacks.onTool,
+        onRegistered: (entryId) => {
+          chiefAgentEntryId = entryId
+        },
+      })
+      text = res.text
+    } finally {
+      this.registry?.completeDeferred(chiefAgentEntryId, {
+        suppress: Boolean(linkedWorkflowId),
+      })
+    }
 
     const replyText =
       text.trim() ||

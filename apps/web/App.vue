@@ -21,6 +21,7 @@ import {
   subscribeWorkflowGraph,
   type AgentRuntimeItem,
   type AgentRuntimeSummary,
+  type AgentTaskNotification,
   type AnnotationItem,
   type Book,
   type BookSummary,
@@ -36,6 +37,12 @@ import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import ReviewSelectPane from './ReviewSelectPane.vue'
+import AgentNotificationToast from './AgentNotificationToast.vue'
+import {
+  clearAllNotifications,
+  dispatchTaskNotification,
+  initNotificationListeners,
+} from './notifications'
 import {
   getTextareaRangeMetrics,
   getTextareaSelectionPosition,
@@ -304,23 +311,38 @@ watch(
     stopAgentSummaryStream = null
     if (!isAuthed) {
       agentSummary.value = null
+      clearAllNotifications()
       stopAllBgArchiveWatchers()
       return
     }
-    stopAgentSummaryStream = subscribeAgentRuntime('summary', (s) => {
-      const prevActive = agentSummary.value?.activeCount ?? 0
-      agentSummary.value = s
-      if (agentsPage.value && s.latestFailureAt > 0) {
-        markAgentFailuresSeen(s.latestFailureAt)
-      }
-      if (
-        book.value &&
-        ((prevActive > 0 && s.activeCount < prevActive) ||
-          (s.activeCount === 0 && bgArchivingChapters.value.length > 0))
-      ) {
-        void syncBookRunningArchives(book.value.id, true)
-      }
-    })
+    initNotificationListeners()
+    stopAgentSummaryStream = subscribeAgentRuntime(
+      'summary',
+      (s) => {
+        const prevActive = agentSummary.value?.activeCount ?? 0
+        agentSummary.value = s
+        if (agentsPage.value && s.latestFailureAt > 0) {
+          markAgentFailuresSeen(s.latestFailureAt)
+        }
+        if (
+          book.value &&
+          ((prevActive > 0 && s.activeCount < prevActive) ||
+            (s.activeCount === 0 && bgArchivingChapters.value.length > 0))
+        ) {
+          void syncBookRunningArchives(book.value.id, true)
+        }
+      },
+      undefined,
+      (notif: AgentTaskNotification) => {
+        dispatchTaskNotification(
+          notif,
+          (target) => {
+            void jumpFromAgent(target)
+          },
+          { suppressed: codeViewActive.value },
+        )
+      },
+    )
   },
   { immediate: true },
 )
@@ -559,7 +581,9 @@ async function navigateAgents(open: boolean) {
   await syncPage()
   mobilePane.value = '正文'
 }
-async function jumpFromAgent(item: AgentRuntimeItem) {
+async function jumpFromAgent(
+  item: Pick<AgentRuntimeItem, 'bookId' | 'chapterId' | 'source' | 'workflowKind'>,
+) {
   await flushIfNeeded()
   agentsPage.value = false
   settingsPage.value = false
@@ -605,6 +629,7 @@ let exitSeq = ''
 
 function enterCodeView() {
   if (codeViewActive.value) return
+  clearAllNotifications()
   savedTitle = document.title
   document.title = 'setup.py'
   exitSeq = ''
@@ -3766,5 +3791,7 @@ function archiveRange() {
         </section>
       </div>
     </Teleport>
+
+    <AgentNotificationToast @jump="jumpFromAgent" />
   </main>
 </template>

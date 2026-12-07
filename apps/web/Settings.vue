@@ -4,6 +4,13 @@ import { api, roleNames, thinkingLevelNames, type GatewayEntry, type ModelEntry,
 import GatewayCard from './GatewayCard.vue'
 import ModelCard from './ModelCard.vue'
 import UiIcon from './UiIcon.vue'
+import {
+  browserPermission,
+  notifyEnabled,
+  refreshBrowserPermission,
+  showPreviewNotification,
+  toggleNotifications,
+} from './notifications'
 const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
@@ -64,7 +71,49 @@ async function refresh() {
   data.value = await api('/settings')
   emit('changed', data.value.models.length > 0)
 }
+const notifyBusy = ref(false)
+const notifyStatus = computed<{ tone: 'off' | 'ok' | 'warn'; text: string }>(() => {
+  if (!notifyEnabled.value) {
+    return { tone: 'off', text: '已关闭 · 仅在打开开关时向浏览器申请通知权限' }
+  }
+  if (browserPermission.value === 'granted') {
+    return {
+      tone: 'ok',
+      text: '已授权 · 前台展示定制浮窗卡片，切到后台标签页时同步弹出浏览器通知',
+    }
+  }
+  if (browserPermission.value === 'denied') {
+    return {
+      tone: 'warn',
+      text: '浏览器已拦截系统通知 · 前台仍展示定制浮窗，如需后台提醒请在地址栏允许通知',
+    }
+  }
+  if (browserPermission.value === 'unsupported') {
+    return {
+      tone: 'warn',
+      text: '当前环境不支持浏览器系统通知 · 前台将展示定制浮窗卡片',
+    }
+  }
+  return {
+    tone: 'warn',
+    text: '尚未授予浏览器通知权限 · 前台展示定制浮窗，重新开启可再次申请权限',
+  }
+})
+async function onToggleNotify() {
+  if (notifyBusy.value) return
+  notifyBusy.value = true
+  try {
+    const res = await toggleNotifications(!notifyEnabled.value)
+    emit('notice', res.message)
+  } finally {
+    notifyBusy.value = false
+  }
+}
+function previewNotify() {
+  showPreviewNotification()
+}
 onMounted(async () => {
+  refreshBrowserPermission()
   await refresh()
   for (const role of Object.keys(roleNames) as (keyof typeof roleNames)[])
     prompts[role] = data.value.agents![role].prompt
@@ -155,6 +204,41 @@ async function openNewGateway() {
         前往模型设置<UiIcon name="arrow-right" />
       </button>
     </div>
+    <section v-if="tab === 'agents' && data.agents" class="notify-pref-card" aria-label="任务完成通知设置">
+      <div class="notify-pref-main">
+        <span class="notify-pref-icon" :data-enabled="notifyEnabled ? 'true' : 'false'" aria-hidden="true">
+          <UiIcon name="bell" />
+        </span>
+        <div class="notify-pref-copy">
+          <div class="notify-pref-title-row">
+            <h2>任务完成通知</h2>
+            <span class="notify-pref-badge" :data-tone="notifyStatus.tone">
+              {{ notifyEnabled ? '已开启' : '未开启' }}
+            </span>
+          </div>
+          <p class="notify-pref-desc">
+            Agent 完成任务后单次弹出定制提醒；多 Agent 拆分任务仅在全部完成后以最后完成的 Agent 为主触发一次。
+          </p>
+          <p class="notify-pref-status" :data-tone="notifyStatus.tone">{{ notifyStatus.text }}</p>
+        </div>
+      </div>
+      <div class="notify-pref-controls">
+        <button type="button" class="notify-preview-btn" @click="previewNotify">
+          <UiIcon name="eye" />预览样式
+        </button>
+        <button
+          type="button"
+          role="switch"
+          class="notify-switch"
+          aria-label="开启 Agent 任务完成通知"
+          :aria-checked="notifyEnabled"
+          :disabled="notifyBusy"
+          @click="onToggleNotify"
+        >
+          <span class="notify-switch-thumb" aria-hidden="true"></span>
+        </button>
+      </div>
+    </section>
     <div class="role-workspace" v-if="tab === 'agents' && data.agents">
       <nav aria-label="选择角色" class="role-list">
         <h2>协作角色</h2>
@@ -208,7 +292,29 @@ async function openNewGateway() {
 </template>
 <style scoped>
 .settings-page { overflow:auto; flex:1; padding:clamp(16px,2.3vw,44px) clamp(20px,3vw,60px) 48px; }
-.page-head,.role-workspace,.models-sections,.setup-banner { max-width:1480px; margin-inline:auto; }
+.page-head,.role-workspace,.models-sections,.setup-banner,.notify-pref-card { max-width:1480px; margin-inline:auto; }
+.notify-pref-card { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; padding:15px 18px; margin-bottom:22px; border:1px solid var(--line); border-radius:12px; background:var(--paper); }
+.notify-pref-main { display:flex; align-items:flex-start; gap:12px; min-width:0; flex:1 1 320px; }
+.notify-pref-icon { width:36px; height:36px; border-radius:10px; flex:none; display:inline-flex; align-items:center; justify-content:center; border:1px solid var(--line-strong); background:var(--sheet); color:var(--muted); transition:background .18s ease, color .18s ease, border-color .18s ease; }
+.notify-pref-icon[data-enabled=true] { background:var(--info-bg); border-color:var(--info-border); color:var(--accent); }
+.notify-pref-copy { min-width:0; flex:1; }
+.notify-pref-title-row { display:flex; align-items:center; gap:8px; }
+.notify-pref-title-row h2 { margin:0; font-size:15px; font-weight:600; color:var(--ink); }
+.notify-pref-badge { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11px; font-weight:500; background:var(--neutral-pill-bg); color:var(--neutral-pill-ink); }
+.notify-pref-badge[data-tone=ok] { background:var(--ok-bg); color:var(--ok-ink); }
+.notify-pref-badge[data-tone=warn] { background:var(--warn-bg); color:var(--warn-ink); }
+.notify-pref-desc { margin:4px 0 0; font-size:13px; color:var(--ink-soft); line-height:1.5; }
+.notify-pref-status { margin:4px 0 0; font-size:12px; color:var(--muted); line-height:1.45; }
+.notify-pref-status[data-tone=ok] { color:var(--ok-ink); }
+.notify-pref-status[data-tone=warn] { color:var(--warn-ink); }
+.notify-pref-controls { display:flex; align-items:center; gap:12px; flex:none; }
+.notify-preview-btn { font-size:12.5px; padding:6px 11px; }
+.notify-switch { position:relative; width:46px; height:26px; padding:2px; border-radius:999px; border:1px solid var(--line-strong); background:var(--field); cursor:pointer; display:inline-flex; align-items:center; transition:background .2s ease, border-color .2s ease; }
+.notify-switch:hover { border-color:var(--line-hover); }
+.notify-switch[aria-checked=true] { background:var(--primary-bg); border-color:var(--primary-border); }
+.notify-switch:disabled { opacity:.6; cursor:wait; }
+.notify-switch-thumb { width:20px; height:20px; border-radius:50%; background:var(--sheet); box-shadow:0 1px 3px rgba(0,0,0,.22); transform:translateX(0); transition:transform .2s cubic-bezier(.22,1,.36,1); }
+.notify-switch[aria-checked=true] .notify-switch-thumb { transform:translateX(20px); background:#fff; }
 .setup-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:12px 16px; margin-bottom:20px; border:1px solid var(--warn-border); border-radius:11px; background:var(--warn-soft-bg); }
 .setup-banner-copy { display:flex; align-items:flex-start; gap:10px; min-width:0; flex:1 1 260px; }
 .setup-banner-copy .ui-icon { margin-top:2px; color:var(--warn-ink); }
@@ -249,6 +355,8 @@ async function openNewGateway() {
 }
 @media(max-width:850px) {
   .settings-page { padding:20px 16px 32px; }
+  .notify-pref-card { padding:13px 14px; gap:12px; margin-bottom:16px; }
+  .notify-pref-controls { width:100%; justify-content:space-between; padding-top:8px; border-top:1px solid var(--line-soft); }
   .page-head { align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
   .page-head .actions { gap:6px; }
   .page-head .actions button { padding:5px 10px; font-size:12.5px; }

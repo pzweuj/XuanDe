@@ -485,6 +485,7 @@ export class Jobs {
         book.db
           .prepare("UPDATE runs SET status='done',result=? WHERE id=?")
           .run(JSON.stringify(finalResult), rid)
+        this.registry?.completeLegacyJob(book, cid, rid, input.kind, 'done')
       } catch (e) {
         flushStreamToDb()
         const status = controller.signal.aborted ? 'cancelled' : 'failed'
@@ -497,6 +498,7 @@ export class Jobs {
         book.db
           .prepare('UPDATE runs SET status=?,error=?,result=? WHERE id=?')
           .run(status, errMsg, JSON.stringify({ activity: streamState.activity }), rid)
+        this.registry?.completeLegacyJob(book, cid, rid, input.kind, status, errMsg)
       } finally {
         this.controller.delete(rid)
         this.runUsage.delete(rid)

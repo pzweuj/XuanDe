@@ -5,7 +5,7 @@ import type {
   TokenUsage,
   ToolTraceItem,
 } from './runtime-pi.js'
-import type { WorkflowScheduler } from './scheduler.js'
+import type { WorkflowGraphRecord, WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_GATEWAY_CONCURRENCY, type Role, type Settings, type ThinkingLevel } from './settings.js'
 import type { Book, Library } from './storage.js'
 import { id } from './util.js'
@@ -74,6 +74,30 @@ export interface GatewaySlotItem {
   queued: number
 }
 
+export interface AgentTaskNotification {
+  id: string
+  seq: number
+  source: AgentSourceKind
+  status: 'done' | 'failed'
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  volumeName: string
+  role: Role
+  roleLabel: string
+  workflowKind: string
+  workflowLabel: string
+  taskLabel: string
+  agentCount: number
+  graphId?: string
+  jobId?: string
+  model: string
+  error: string
+  startedAt: number
+  finishedAt: number
+}
+
 export interface AgentRuntimeSummary {
   runningCount: number
   queuedCount: number
@@ -81,6 +105,7 @@ export interface AgentRuntimeSummary {
   activeBookCount: number
   recentFailedCount: number
   latestFailureAt: number
+  completionSeq: number
   serverTime: number
 }
 
@@ -102,6 +127,7 @@ export interface RegisterAgentInput {
   nodeKey?: string
   jobId?: string
   multiNodeWorkflow?: boolean
+  suppressAutoNotify?: boolean
   canCancel?: boolean
   gatewayKey: string
   model: string
@@ -171,6 +197,7 @@ export const RETRYABLE_WORKFLOW_KINDS = new Set([
 ])
 
 const MAX_RECENT_ITEMS = 50
+const MAX_RECENT_COMPLETIONS = 30
 const MAX_EVENTS_PER_ITEM = 40
 const MAX_TOOL_TRACE_PER_ITEM = 40
 
@@ -203,6 +230,26 @@ export class AgentRegistry {
   private active = new Map<string, AgentRuntimeItem>()
   private recent: AgentRuntimeItem[] = []
   private cancelHandlers = new Map<string, () => boolean>()
+  private completionSeq = 0
+  private recentCompletions: AgentTaskNotification[] = []
+  private graphAgents = new Map<string, AgentRuntimeItem[]>()
+  private jobAgents = new Map<string, AgentRuntimeItem[]>()
+  private jobToBatch = new Map<string, string>()
+  private batches = new Map<
+    string,
+    {
+      total: number
+      settled: number
+      agentCount: number
+      book: Book
+      workflowKind: string
+      startedAt: number
+      lastDone?: AgentRuntimeItem
+      lastFailed?: AgentRuntimeItem
+      failedError: string
+    }
+  >()
+  private deferredItems = new Map<string, AgentRuntimeItem>()
 
   constructor(
     private readonly settings: Settings,
@@ -212,6 +259,12 @@ export class AgentRegistry {
     this.scheduler.gatewayPool.events.on('change', () => {
       this.emitChange(true)
     })
+    this.scheduler.events.on(
+      'graph-settled',
+      ({ book, graph }: { book: Book; graph: WorkflowGraphRecord }) => {
+        this.handleGraphSettled(book, graph)
+      },
+    )
   }
 
   private emitChange(urgent: boolean) {
@@ -427,9 +480,284 @@ export class AgentRegistry {
         this.active.delete(entryId)
         this.cancelHandlers.delete(entryId)
         this.pushRecent(item)
+        if (item.graphId) {
+          const list = this.graphAgents.get(item.graphId) ?? []
+          list.push(item)
+          this.graphAgents.set(item.graphId, list)
+        } else if (item.source === 'legacy_job' && item.jobId) {
+          const list = this.jobAgents.get(item.jobId) ?? []
+          list.push(item)
+          this.jobAgents.set(item.jobId, list)
+        } else if (input.suppressAutoNotify) {
+          this.deferredItems.set(entryId, item)
+        } else if (status === 'done' || status === 'failed') {
+          this.emitCompletionFromItem(item, status, 1)
+        }
         this.emitChange(true)
       },
     }
+  }
+
+  private pickLastAgent(
+    agents: AgentRuntimeItem[],
+    targetStatus: 'done' | 'failed',
+  ): AgentRuntimeItem | undefined {
+    let preferred: AgentRuntimeItem | undefined
+    let fallback: AgentRuntimeItem | undefined
+    for (const a of agents) {
+      const ts = a.finishedAt ?? a.updatedAt
+      if (!fallback || ts >= (fallback.finishedAt ?? fallback.updatedAt)) {
+        fallback = a
+      }
+      if (a.status === targetStatus) {
+        if (!preferred || ts >= (preferred.finishedAt ?? preferred.updatedAt)) {
+          preferred = a
+        }
+      }
+    }
+    return preferred ?? fallback
+  }
+
+  private emitCompletion(payload: Omit<AgentTaskNotification, 'id' | 'seq'>) {
+    const seq = ++this.completionSeq
+    const notif: AgentTaskNotification = {
+      id: id(),
+      seq,
+      ...payload,
+    }
+    this.recentCompletions.push(notif)
+    if (this.recentCompletions.length > MAX_RECENT_COMPLETIONS) {
+      this.recentCompletions.splice(0, this.recentCompletions.length - MAX_RECENT_COMPLETIONS)
+    }
+    this.events.emit('completion', notif)
+  }
+
+  private emitCompletionFromItem(
+    item: AgentRuntimeItem,
+    status: 'done' | 'failed',
+    agentCount: number,
+    overrides?: Partial<Omit<AgentTaskNotification, 'id' | 'seq'>>,
+  ) {
+    this.emitCompletion({
+      source: item.source,
+      status,
+      bookId: item.bookId,
+      bookTitle: item.bookTitle,
+      chapterId: item.chapterId,
+      chapterTitle: item.chapterTitle,
+      volumeName: item.volumeName,
+      role: item.role,
+      roleLabel: item.roleLabel,
+      workflowKind: item.workflowKind,
+      workflowLabel: item.workflowLabel,
+      taskLabel: item.taskLabel,
+      agentCount,
+      graphId: item.graphId,
+      jobId: item.jobId,
+      model: item.model,
+      error: status === 'failed' ? item.error : '',
+      startedAt: item.startedAt,
+      finishedAt: item.finishedAt ?? item.updatedAt,
+      ...overrides,
+    })
+  }
+
+  private handleGraphSettled(book: Book, graph: WorkflowGraphRecord) {
+    const agents = this.graphAgents.get(graph.id) ?? []
+    this.graphAgents.delete(graph.id)
+    if (graph.status !== 'done' && graph.status !== 'failed') return
+
+    const lastAgent = this.pickLastAgent(agents, graph.status)
+    const executedNodes = graph.nodes.filter((n) => n.status === 'done' || n.status === 'failed')
+    if (!lastAgent && executedNodes.length === 0) return
+
+    let lastNode = executedNodes[executedNodes.length - 1]
+    for (const n of executedNodes) {
+      const nTs = n.finishedAt ?? n.startedAt ?? 0
+      const curTs = lastNode?.finishedAt ?? lastNode?.startedAt ?? 0
+      const nMatches = n.status === graph.status
+      const curMatches = lastNode?.status === graph.status
+      if ((nMatches && !curMatches) || (nMatches === curMatches && nTs >= curTs)) {
+        lastNode = n
+      }
+    }
+
+    const chMeta = lastAgent?.chapterId
+      ? {
+          chapterId: lastAgent.chapterId,
+          chapterTitle: lastAgent.chapterTitle,
+          volumeName: lastAgent.volumeName,
+        }
+      : this.resolveChapterMeta(book, graph.chapter)
+
+    const role = lastAgent?.role ?? safeRole(lastNode?.role ?? 'chief')
+    const wfLabel = workflowLabel(graph.kind)
+    const agentCount = agents.length > 0 ? agents.length : Math.max(executedNodes.length, 1)
+    const summaryError =
+      graph.summary && typeof graph.summary.error === 'string' ? graph.summary.error : ''
+
+    this.emitCompletion({
+      source: 'workflow',
+      status: graph.status,
+      bookId: lastAgent?.bookId || book.bookId,
+      bookTitle: lastAgent?.bookTitle || book.title,
+      chapterId: chMeta.chapterId,
+      chapterTitle: chMeta.chapterTitle,
+      volumeName: chMeta.volumeName,
+      role,
+      roleLabel: lastAgent?.roleLabel ?? ROLE_LABELS[role],
+      workflowKind: graph.kind,
+      workflowLabel: wfLabel,
+      taskLabel: lastAgent?.taskLabel || lastNode?.label || wfLabel,
+      agentCount,
+      graphId: graph.id,
+      model: lastAgent?.model ?? '',
+      error: graph.status === 'failed' ? lastAgent?.error || lastNode?.error || summaryError : '',
+      startedAt: graph.created || lastAgent?.startedAt || Date.now(),
+      finishedAt: lastAgent?.finishedAt ?? graph.updated ?? Date.now(),
+    })
+  }
+
+  registerJobBatch(batchId: string, jobIds: string[], book: Book, workflowKind: string) {
+    if (jobIds.length <= 1) return
+    for (const jid of jobIds) {
+      this.jobToBatch.set(jid, batchId)
+    }
+    this.batches.set(batchId, {
+      total: jobIds.length,
+      settled: 0,
+      agentCount: 0,
+      book,
+      workflowKind,
+      startedAt: Date.now(),
+      failedError: '',
+    })
+  }
+
+  completeLegacyJob(
+    book: Book,
+    chapterId: string,
+    jobId: string,
+    kind: string,
+    status: 'done' | 'failed' | 'cancelled',
+    error = '',
+  ) {
+    const agents = this.jobAgents.get(jobId) ?? []
+    this.jobAgents.delete(jobId)
+
+    const batchId = this.jobToBatch.get(jobId)
+    if (batchId) {
+      this.jobToBatch.delete(jobId)
+      const batch = this.batches.get(batchId)
+      if (!batch) return
+      batch.settled++
+      batch.agentCount += Math.max(agents.length, status === 'cancelled' ? 0 : 1)
+      if (status === 'done') {
+        const picked = this.pickLastAgent(agents, 'done')
+        if (
+          picked &&
+          (!batch.lastDone ||
+            (picked.finishedAt ?? picked.updatedAt) >=
+              (batch.lastDone.finishedAt ?? batch.lastDone.updatedAt))
+        ) {
+          batch.lastDone = picked
+        }
+      } else if (status === 'failed') {
+        const picked = this.pickLastAgent(agents, 'failed')
+        if (picked) batch.lastFailed = picked
+        if (error) batch.failedError = error
+      }
+      if (batch.settled < batch.total) return
+      this.batches.delete(batchId)
+
+      const finalStatus: 'done' | 'failed' | null = batch.lastFailed
+        ? 'failed'
+        : batch.lastDone || status === 'done'
+          ? 'done'
+          : null
+      if (!finalStatus) return
+
+      const anchor = finalStatus === 'failed' ? batch.lastFailed ?? batch.lastDone : batch.lastDone
+      const wfLabel = workflowLabel(batch.workflowKind)
+      if (anchor) {
+        this.emitCompletionFromItem(anchor, finalStatus, Math.max(batch.agentCount, batch.total), {
+          taskLabel: `按章归档（共 ${batch.total} 章）`,
+          startedAt: batch.startedAt,
+          error: finalStatus === 'failed' ? batch.failedError || anchor.error : '',
+        })
+      } else {
+        const chMeta = this.resolveChapterMeta(book, chapterId)
+        this.emitCompletion({
+          source: 'legacy_job',
+          status: finalStatus,
+          bookId: book.bookId,
+          bookTitle: book.title,
+          chapterId: chMeta.chapterId,
+          chapterTitle: chMeta.chapterTitle,
+          volumeName: chMeta.volumeName,
+          role: 'archivist',
+          roleLabel: ROLE_LABELS.archivist,
+          workflowKind: batch.workflowKind,
+          workflowLabel: wfLabel,
+          taskLabel: `按章归档（共 ${batch.total} 章）`,
+          agentCount: Math.max(batch.agentCount, batch.total),
+          jobId,
+          model: '',
+          error: finalStatus === 'failed' ? batch.failedError : '',
+          startedAt: batch.startedAt,
+          finishedAt: Date.now(),
+        })
+      }
+      return
+    }
+
+    if (status !== 'done' && status !== 'failed') return
+    const lastAgent = this.pickLastAgent(agents, status)
+    if (lastAgent) {
+      this.emitCompletionFromItem(lastAgent, status, Math.max(agents.length, 1), {
+        workflowKind: kind,
+        workflowLabel: workflowLabel(kind),
+        error: status === 'failed' ? error || lastAgent.error : '',
+      })
+      return
+    }
+    const chMeta = this.resolveChapterMeta(book, chapterId)
+    const wfLabel = workflowLabel(kind)
+    this.emitCompletion({
+      source: 'legacy_job',
+      status,
+      bookId: book.bookId,
+      bookTitle: book.title,
+      chapterId: chMeta.chapterId,
+      chapterTitle: chMeta.chapterTitle,
+      volumeName: chMeta.volumeName,
+      role: 'chief',
+      roleLabel: ROLE_LABELS.chief,
+      workflowKind: kind,
+      workflowLabel: wfLabel,
+      taskLabel: wfLabel,
+      agentCount: 1,
+      jobId,
+      model: '',
+      error: status === 'failed' ? error : '',
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+    })
+  }
+
+  completeDeferred(entryId: string | undefined, opts?: { suppress?: boolean }) {
+    if (!entryId) return
+    const item = this.deferredItems.get(entryId)
+    this.deferredItems.delete(entryId)
+    if (!item || opts?.suppress) return
+    if (item.status !== 'done' && item.status !== 'failed') return
+    this.emitCompletionFromItem(item, item.status, 1)
+  }
+
+  getCompletionsSince(afterSeq: number, maxAgeMs = 120_000): AgentTaskNotification[] {
+    if (!Number.isFinite(afterSeq) || afterSeq < 0) return []
+    const cutoff = Date.now() - maxAgeMs
+    return this.recentCompletions.filter((c) => c.seq > afterSeq && c.finishedAt >= cutoff)
   }
 
   private pushRecent(item: AgentRuntimeItem) {
@@ -659,6 +987,7 @@ export class AgentRegistry {
       activeBookCount: books.size,
       recentFailedCount,
       latestFailureAt,
+      completionSeq: this.completionSeq,
       serverTime: Date.now(),
     }
   }

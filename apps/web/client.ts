@@ -889,6 +889,30 @@ export interface GatewaySlotItem {
   queued: number
 }
 
+export interface AgentTaskNotification {
+  id: string
+  seq: number
+  source: AgentSourceKind
+  status: 'done' | 'failed'
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  volumeName: string
+  role: string
+  roleLabel: string
+  workflowKind: string
+  workflowLabel: string
+  taskLabel: string
+  agentCount: number
+  graphId?: string
+  jobId?: string
+  model: string
+  error: string
+  startedAt: number
+  finishedAt: number
+}
+
 export interface AgentRuntimeSummary {
   runningCount: number
   queuedCount: number
@@ -896,6 +920,7 @@ export interface AgentRuntimeSummary {
   activeBookCount: number
   recentFailedCount: number
   latestFailureAt: number
+  completionSeq?: number
   serverTime: number
 }
 
@@ -910,38 +935,70 @@ export function subscribeAgentRuntime(
   mode: 'full',
   onData: (data: AgentRuntimeSnapshot) => void,
   onStatus?: (connected: boolean) => void,
+  onCompletion?: (item: AgentTaskNotification) => void,
 ): () => void
 export function subscribeAgentRuntime(
   mode: 'summary',
   onData: (data: AgentRuntimeSummary) => void,
   onStatus?: (connected: boolean) => void,
+  onCompletion?: (item: AgentTaskNotification) => void,
 ): () => void
 export function subscribeAgentRuntime(
   mode: 'full' | 'summary',
   onData: (data: any) => void,
   onStatus?: (connected: boolean) => void,
+  onCompletion?: (item: AgentTaskNotification) => void,
 ): () => void {
   let closed = false
   let es: EventSource | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let backoffMs = 1000
+  let hasConnectedOnce = false
+  let lastSeq = -1
 
-  const url =
-    mode === 'summary' ? '/api/runtime/agents/stream?mode=summary' : '/api/runtime/agents/stream'
+  const buildUrl = () => {
+    const qs = new URLSearchParams()
+    if (mode === 'summary') qs.set('mode', 'summary')
+    if (hasConnectedOnce && lastSeq >= 0) qs.set('afterSeq', String(lastSeq))
+    const suffix = qs.toString()
+    return suffix ? `/api/runtime/agents/stream?${suffix}` : '/api/runtime/agents/stream'
+  }
 
   const connect = () => {
     if (closed) return
-    es = new EventSource(url)
+    es = new EventSource(buildUrl())
     es.onopen = () => {
+      hasConnectedOnce = true
       backoffMs = 1000
       onStatus?.(true)
     }
     es.onmessage = (evt) => {
       try {
-        onData(JSON.parse(evt.data))
+        const parsed = JSON.parse(evt.data)
+        const seq =
+          mode === 'summary'
+            ? parsed?.completionSeq
+            : parsed?.summary?.completionSeq
+        if (typeof seq === 'number' && Number.isFinite(seq)) {
+          lastSeq = seq
+        }
+        onData(parsed)
       } catch {
         // ignore keepalive comments
       }
+    }
+    if (onCompletion) {
+      es.addEventListener('completion', (evt) => {
+        try {
+          const notif = JSON.parse((evt as MessageEvent).data) as AgentTaskNotification
+          if (typeof notif.seq === 'number' && Number.isFinite(notif.seq) && notif.seq > lastSeq) {
+            lastSeq = notif.seq
+          }
+          onCompletion(notif)
+        } catch {
+          // ignore malformed completion payload
+        }
+      })
     }
     es.onerror = () => {
       onStatus?.(false)

@@ -7,7 +7,7 @@ import { Library } from './storage.js'
 import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels } from './settings.js'
 import { Jobs, taskSchema } from './workflows.js'
 import { WorkflowScheduler } from './scheduler.js'
-import { AgentRegistry } from './agent-registry.js'
+import { AgentRegistry, type AgentTaskNotification } from './agent-registry.js'
 import { BlueprintService, batchOutlinesSchema, blueprintGenerateSchema } from './blueprint.js'
 import { Orchestrator } from './orchestrator.js'
 import { listReconciledAnnotations, locateQuoteOffset } from './annotations.js'
@@ -584,6 +584,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
           c.archive !== 'ready',
       )
     const ids = chapters.map((c) => jobs.start(b, c.id, taskSchema.parse({ kind: 'archive' }), true))
+    if (ids.length > 1) {
+      agentRegistry.registerJobBatch(id(), ids, b, 'archive')
+    }
     if (ids.length) {
       const existing = jobs.activeArchiveBatch(b)
       const existingHasActive = existing.jobs.some((j) => ['queued', 'running'].includes(j.status))
@@ -1299,7 +1302,13 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return agentRegistry.getSnapshot()
   })
   app.get('/api/runtime/agents/stream', async (r, p) => {
-    const summaryOnly = (r.query as Record<string, string>)?.mode === 'summary'
+    const query = (r.query as Record<string, string>) ?? {}
+    const summaryOnly = query.mode === 'summary'
+    const rawAfterSeq = query.afterSeq
+    const afterSeq =
+      rawAfterSeq !== undefined && rawAfterSeq !== '' && Number.isFinite(Number(rawAfterSeq))
+        ? Number(rawAfterSeq)
+        : null
     p.hijack()
     p.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1320,12 +1329,20 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         throttleTimer = undefined
       }
       agentRegistry.events.off('change', onChange)
+      agentRegistry.events.off('completion', onCompletion)
     }
     const closeStream = () => {
       cleanup()
       if (!p.raw.destroyed && !p.raw.writableEnded) {
         p.raw.end()
       }
+    }
+    const onCompletion = (notif: AgentTaskNotification) => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write('event: completion\ndata: ' + JSON.stringify(notif) + '\n\n')
     }
     const flush = () => {
       if (closed || p.raw.destroyed || p.raw.writableEnded) {
@@ -1334,7 +1351,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       }
       if (summaryOnly) {
         const s = agentRegistry.getSummary()
-        const key = `${s.runningCount}:${s.queuedCount}:${s.activeBookCount}:${s.recentFailedCount}:${s.latestFailureAt}`
+        const key = `${s.runningCount}:${s.queuedCount}:${s.activeBookCount}:${s.recentFailedCount}:${s.latestFailureAt}:${s.completionSeq}`
         if (key === lastSummaryKey) return
         lastSummaryKey = key
         p.raw.write('data: ' + JSON.stringify(s) + '\n\n')
@@ -1366,8 +1383,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }, 15000)
     activeRuntimeStreams.add(closeStream)
     agentRegistry.events.on('change', onChange)
+    agentRegistry.events.on('completion', onCompletion)
     p.raw.on('close', cleanup)
     flush()
+    if (afterSeq !== null) {
+      for (const missed of agentRegistry.getCompletionsSince(afterSeq)) {
+        onCompletion(missed)
+      }
+    }
   })
   app.post('/api/runtime/agents/:id/cancel', async (r) => {
     const entryId = decodeURIComponent(params(r).id ?? '')
