@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Library } from '../apps/server/storage.js'
 import { WorkflowScheduler } from '../apps/server/scheduler.js'
+import { runParallelFailFast } from '../apps/server/util.js'
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -303,4 +304,215 @@ test('V2 调度器：网关并发 Semaphore 限流、单节点失败重试与取
   assert.equal(scheduler.cancelGraph(slow.graphId), true)
   await slow.done
   assert.equal(scheduler.getGraph(book, slow.graphId).status, 'cancelled')
+})
+
+test('V2 调度器：并行多节点任一失败立即中止其余节点、释放网关槽位且支持重试恢复', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-dag-failfast-'))
+  const lib = new Library(dir)
+  const scheduler = new WorkflowScheduler()
+  t.after(async () => {
+    await scheduler.close()
+    lib.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const { id: bid } = lib.create('失败联动中止测试')
+  const book = lib.get(bid)
+
+  let upstreamCalls = 0
+  let shouldFailA = true
+  let slowAborted = false
+  let queuedBodyRan = false
+  let downstreamRan = false
+
+  const makeSpec = () => ({
+    kind: 'failfast_dag',
+    nodes: [
+      {
+        nodeKey: 'upstream',
+        role: 'chief',
+        label: '前置节点',
+        run: async () => {
+          upstreamCalls++
+          return { seed: 'ok' }
+        },
+      },
+      {
+        nodeKey: 'branch_a',
+        role: 'continuity',
+        label: '分支A（失败源）',
+        dependsOn: ['upstream'],
+        run: async (ctx: import('../apps/server/scheduler.js').NodeContext) => {
+          return await ctx.withGatewaySlot('gw-ff', 2, async () => {
+            await delay(25)
+            if (shouldFailA) throw new Error('模拟分支A上游 500 故障')
+            return { a: 1 }
+          })
+        },
+      },
+      {
+        nodeKey: 'branch_b',
+        role: 'editor',
+        label: '分支B（运行中）',
+        dependsOn: ['upstream'],
+        run: async (ctx: import('../apps/server/scheduler.js').NodeContext) => {
+          return await ctx.withGatewaySlot('gw-ff', 2, async () => {
+            if (!shouldFailA) return { b: 2 }
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 5000)
+              ctx.signal.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer)
+                  slowAborted = true
+                  reject(ctx.signal.reason)
+                },
+                { once: true },
+              )
+            })
+            return { b: 2 }
+          })
+        },
+      },
+      {
+        nodeKey: 'branch_c',
+        role: 'writer',
+        label: '分支C（排队等槽位）',
+        dependsOn: ['upstream'],
+        run: async (ctx: import('../apps/server/scheduler.js').NodeContext) => {
+          // Slight delay so branch_a and branch_b acquire the 2 slots first and branch_c queues in semaphore
+          await delay(5)
+          return await ctx.withGatewaySlot('gw-ff', 2, async () => {
+            if (shouldFailA) queuedBodyRan = true
+            return { c: 3 }
+          })
+        },
+      },
+      {
+        nodeKey: 'merge',
+        role: 'chief',
+        label: '汇总节点',
+        dependsOn: ['branch_a', 'branch_b', 'branch_c'],
+        run: async (ctx: import('../apps/server/scheduler.js').NodeContext) => {
+          downstreamRan = true
+          return {
+            sum:
+              Number(ctx.results.get('branch_a')?.a ?? 0) +
+              Number(ctx.results.get('branch_b')?.b ?? 0) +
+              Number(ctx.results.get('branch_c')?.c ?? 0),
+          }
+        },
+      },
+    ],
+    onComplete: (results: ReadonlyMap<string, Record<string, unknown>>) => ({
+      sum: results.get('merge')?.sum,
+    }),
+  })
+
+  const startedAt = Date.now()
+  const run1 = scheduler.startGraph(book, makeSpec())
+  // An unrelated task waiting on the same gateway should promptly take over the freed slot once run1 aborts
+  const unrelatedTask = (async () => {
+    await delay(10)
+    return await scheduler.gatewayPool.run('gw-ff', 2, async () => 'other-task-ok')
+  })()
+  await run1.done
+  assert.equal(await unrelatedTask, 'other-task-ok', '同网关的其他无关任务应当在槽位释放后正常执行完成')
+  const elapsed = Date.now() - startedAt
+
+  assert.ok(elapsed < 1500, `期望失败后立即中止其余节点而非等待 5s，实际耗时 ${elapsed}ms`)
+  assert.equal(slowAborted, true, '运行中的同级节点 B 应当收到中止信号并退出')
+  assert.equal(queuedBodyRan, false, '排队等待网关槽位的同级节点 C 应当直接退出队列，不得继续执行')
+  assert.equal(downstreamRan, false, '下游汇总节点不应执行')
+  assert.equal(scheduler.gatewayPool.activeCount('gw-ff'), 0, '失败中止后网关槽位必须立即完全释放')
+  assert.equal(scheduler.gatewayPool.snapshot().length, 0, '失败中止后不应残留排队中的网关等待者')
+
+  const g1 = scheduler.getGraph(book, run1.graphId)
+  assert.equal(g1.status, 'failed', '节点失败引发的联动中止仍应将整图标记为 failed 而非 cancelled')
+  assert.equal(g1.summary.error, '模拟分支A上游 500 故障')
+  assert.equal(g1.summary.failedNodeKey, 'branch_a')
+  const nodeB = g1.nodes.find((n) => n.nodeKey === 'branch_b')
+  const nodeC = g1.nodes.find((n) => n.nodeKey === 'branch_c')
+  const nodeMerge = g1.nodes.find((n) => n.nodeKey === 'merge')
+  assert.equal(nodeB?.status, 'failed')
+  assert.equal(nodeB?.result.abortedBySiblingFailure, true)
+  assert.equal(nodeC?.status, 'failed')
+  assert.equal(nodeC?.result.abortedBySiblingFailure, true)
+  assert.equal(nodeMerge?.status, 'pending')
+
+  // Retry after fixing branch_a: preserves done upstream, re-runs branch_a/b/c and merge
+  shouldFailA = false
+  const run2 = scheduler.retryGraph(book, run1.graphId, makeSpec())
+  await run2.done
+  const g2 = scheduler.getGraph(book, run1.graphId)
+  assert.equal(g2.status, 'done')
+  assert.equal(upstreamCalls, 1, '已完成的前置节点重试时不应重复执行')
+  assert.equal(downstreamRan, true)
+  assert.equal(g2.summary.sum, 6)
+})
+
+test('runParallelFailFast：单节点内多子 Agent 并发任一失败即中止其余子任务并释放网关槽位', async (t) => {
+  const scheduler = new WorkflowScheduler()
+  t.after(async () => {
+    await scheduler.close()
+  })
+
+  let siblingAborted = false
+  let queuedRan = false
+  const startedAt = Date.now()
+
+  await assert.rejects(
+    () =>
+      runParallelFailFast(undefined, [
+        async (signal) =>
+          scheduler.gatewayPool.run(
+            'gw-sub',
+            2,
+            async () => {
+              await delay(25)
+              throw new Error('子任务 1 失败')
+            },
+            signal,
+          ),
+        async (signal) =>
+          scheduler.gatewayPool.run(
+            'gw-sub',
+            2,
+            async () => {
+              await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(resolve, 5000)
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(timer)
+                    siblingAborted = true
+                    reject(signal.reason)
+                  },
+                  { once: true },
+                )
+              })
+            },
+            signal,
+          ),
+        async (signal) => {
+          await delay(5)
+          return scheduler.gatewayPool.run(
+            'gw-sub',
+            2,
+            async () => {
+              queuedRan = true
+            },
+            signal,
+          )
+        },
+      ]),
+    /子任务 1 失败/,
+  )
+
+  const elapsed = Date.now() - startedAt
+  assert.ok(elapsed < 1500, `期望快速中止，实际耗时 ${elapsed}ms`)
+  assert.equal(siblingAborted, true, '运行中的同级子 Agent 应收到中止信号')
+  assert.equal(queuedRan, false, '排队等待槽位的子 Agent 不应继续执行')
+  assert.equal(scheduler.gatewayPool.activeCount('gw-sub'), 0, '退出时所有网关槽位应已释放')
+  assert.equal(scheduler.gatewayPool.snapshot().length, 0, '退出时不应残留等待队列')
 })

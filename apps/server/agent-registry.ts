@@ -571,14 +571,24 @@ export class AgentRegistry {
     const executedNodes = graph.nodes.filter((n) => n.status === 'done' || n.status === 'failed')
     if (!lastAgent && executedNodes.length === 0) return
 
-    let lastNode = executedNodes[executedNodes.length - 1]
-    for (const n of executedNodes) {
-      const nTs = n.finishedAt ?? n.startedAt ?? 0
-      const curTs = lastNode?.finishedAt ?? lastNode?.startedAt ?? 0
-      const nMatches = n.status === graph.status
-      const curMatches = lastNode?.status === graph.status
-      if ((nMatches && !curMatches) || (nMatches === curMatches && nTs >= curTs)) {
-        lastNode = n
+    const failedNodeKey =
+      graph.status === 'failed' &&
+      graph.summary &&
+      typeof graph.summary.failedNodeKey === 'string'
+        ? graph.summary.failedNodeKey
+        : ''
+    let lastNode =
+      (failedNodeKey ? executedNodes.find((n) => n.nodeKey === failedNodeKey) : undefined) ??
+      executedNodes[executedNodes.length - 1]
+    if (!failedNodeKey || lastNode?.nodeKey !== failedNodeKey) {
+      for (const n of executedNodes) {
+        const nTs = n.finishedAt ?? n.startedAt ?? 0
+        const curTs = lastNode?.finishedAt ?? lastNode?.startedAt ?? 0
+        const nMatches = n.status === graph.status
+        const curMatches = lastNode?.status === graph.status
+        if ((nMatches && !curMatches) || (nMatches === curMatches && nTs >= curTs)) {
+          lastNode = n
+        }
       }
     }
 
@@ -803,7 +813,8 @@ export class AgentRegistry {
           .all()
         if (!graphRows.length) continue
         const nodeStmt = b.db.prepare(
-          `SELECT id, node_key, role, label, status, error, call_ids_json, started_at, finished_at
+          `SELECT id, node_key, role, label, status, error, call_ids_json, started_at, finished_at,
+                  json_extract(result_json, '$.abortedBySiblingFailure') AS aborted_by_sibling
            FROM workflow_nodes
            WHERE graph_id=?
            ORDER BY rowid ASC`,
@@ -833,12 +844,15 @@ export class AgentRegistry {
           const picked = executedNodes.length ? executedNodes : nodeRows.slice(0, 1)
           for (const nr of picked) {
             const nodeStatusRaw = String(nr.status)
+            const abortedBySibling = Boolean(nr.aborted_by_sibling)
             const status: 'done' | 'failed' | 'cancelled' | 'interrupted' =
               nodeStatusRaw === 'done'
                 ? 'done'
-                : nodeStatusRaw === 'failed'
-                  ? 'failed'
-                  : graphStatus
+                : abortedBySibling
+                  ? 'cancelled'
+                  : nodeStatusRaw === 'failed'
+                    ? 'failed'
+                    : graphStatus
             const role = safeRole(String(nr.role ?? 'chief'))
             let model = ''
             let protocol = ''

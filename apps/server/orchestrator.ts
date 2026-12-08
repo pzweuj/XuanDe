@@ -77,7 +77,7 @@ import {
   type Scene,
   type StoryboardBeat,
 } from './story.js'
-import { fail, hash, id, jsonResult, label, transaction, uid } from './util.js'
+import { fail, hash, id, jsonResult, label, runParallelFailFast, transaction, uid } from './util.js'
 
 export const MAX_AUTO_REPAIR_ROUNDS = 1
 
@@ -376,7 +376,7 @@ export class Orchestrator {
 
     try {
       const res = opts.ctx
-        ? await opts.ctx.withGatewaySlot(gatewayKey, cfg.maxConcurrency, run)
+        ? await opts.ctx.withGatewaySlot(gatewayKey, cfg.maxConcurrency, run, effectiveSignal)
         : await this.scheduler.gatewayPool.run(gatewayKey, cfg.maxConcurrency, run, effectiveSignal)
 
       agentHandle?.finish('done', {
@@ -409,8 +409,14 @@ export class Orchestrator {
       return { text: res.text, data: res.data, usage: res.usage }
     } catch (err) {
       const errObj = err instanceof Error ? err : new Error(String(err))
+      const abortMsg =
+        effectiveSignal.aborted &&
+        effectiveSignal.reason instanceof Error &&
+        effectiveSignal.reason.message
+          ? effectiveSignal.reason.message
+          : '已中止执行'
       agentHandle?.finish(effectiveSignal.aborted ? 'cancelled' : 'failed', {
-        error: effectiveSignal.aborted ? '已中止执行' : errObj.message,
+        error: effectiveSignal.aborted ? abortMsg : errObj.message,
       })
       if (callId !== null) {
         try {
@@ -484,7 +490,7 @@ export class Orchestrator {
     const actualWords = wordCount(text)
     const notes = book.notes()
 
-    const runChunk = async (chunk: (typeof chunks)[number]) => {
+    const runChunk = async (chunk: (typeof chunks)[number], chunkSignal: AbortSignal) => {
       // Static chapter-level fields come FIRST to maximize LLM prompt-prefix cache hit rate across chunks;
       // volatile per-chunk text and task instructions come LAST.
       const payload: Record<string, unknown> = {
@@ -513,7 +519,7 @@ export class Orchestrator {
       payload.task = isChunked
         ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 输出 JSON 数组，每项含 quote、severity(critical|major|minor)、type、issue、evidence、suggestion、edit(allowedEdits)。没有问题输出 []。`
         : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type、issue、evidence、suggestion、edit（allowedEdits 中的一项）。聚焦真正影响逻辑成立或阅读体验的明确问题，没有问题输出 []。'
-      const { data } = await this.invokeRole(book, cid, role, payload, signal, {
+      const { data } = await this.invokeRole(book, cid, role, payload, chunkSignal, {
         ctx,
         tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
         allowRetryWithTools: role === 'continuity',
@@ -530,7 +536,11 @@ export class Orchestrator {
       return aligned
     }
 
-    const slices = await Promise.all(chunks.map((c) => runChunk(c)))
+    const slices = await runParallelFailFast(
+      signal,
+      chunks.map((c) => (chunkSignal) => runChunk(c, chunkSignal)),
+      '同任务审稿分片失败，已中止其余分片',
+    )
     const seen = new Set<string>()
     const merged: z.infer<typeof reviewReportSchema> = []
     for (const list of slices) {
@@ -807,8 +817,9 @@ export class Orchestrator {
                 `执笔群第 ${waveNum} 批${ready.length > 1 ? `并行起草 ${ready.length} 场` : `起草第 ${ready[0] + 1}/${compiledScenes.length} 场`}…`,
               )
 
-              await Promise.all(
-                ready.map(async (idx) => {
+              await runParallelFailFast(
+                ctx.signal,
+                ready.map((idx) => async (sceneSignal) => {
                   const sc = compiledScenes[idx]
                   const prevIdx = idx - 1
                   const sameDayPrev =
@@ -822,7 +833,7 @@ export class Orchestrator {
                   const pack = material(book, cid, sc, days[idx], [...tempFacts], sameDayPrev, compiledScenes.length)
                   const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
                   materialsLog[idx] = sanitizedPack
-                  const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
+                  const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, sceneSignal, {
                     ctx,
                     maxTokens: roleMaxTokens.writer,
                     alreadySanitized: true,
@@ -832,6 +843,7 @@ export class Orchestrator {
                     localUsed.push({ source: f.source, excerpt: text.slice(0, 120) })
                   }
                 }),
+                '同任务分场起草失败，已中止其余分场',
               )
 
               for (const idx of ready) {
@@ -1770,6 +1782,12 @@ export class Orchestrator {
     if (book.draft(ch).version !== input.version && !(ch.revision && book.revision(ch.revision) === input.text)) {
       fail(409, '工作稿已更新，请先比较')
     }
+    const sameRevisionAlreadyFinalized = Boolean(
+      ch.revision && book.revHash(ch.revision) === hash(input.text),
+    )
+    if (sameRevisionAlreadyFinalized && this.scheduler.isArchiveRunning(book.bookId, cid)) {
+      fail(409, '本章当前版本正在后台归档中，请等待当前归档完成')
+    }
     const revision = book.finalize(cid, input.text, input.base)
 
     // If archivist model isn't bound yet, return cleanly after finalizing
@@ -2111,7 +2129,9 @@ export class Orchestrator {
               stepLabel: string,
               sourceLimit: number,
               depth = 0,
+              unitSignal: AbortSignal = ctx.signal,
             ): Promise<UnitExtractOutcome> => {
+              unitSignal.throwIfAborted()
               const unitText = unit.map((p) => p.text).join('\n')
               const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, sourceLimit)
               for (const s of unitSources) validSourceIds.add(s.id)
@@ -2136,7 +2156,7 @@ export class Orchestrator {
                     parts: unit,
                     sources: unitSources,
                   },
-                  ctx.signal,
+                  unitSignal,
                   {
                     ctx,
                     stepLabel,
@@ -2160,16 +2180,25 @@ export class Orchestrator {
                 )
                 return data
               } catch (err) {
-                if (ctx.signal.aborted || obsolete() || depth >= 2 || !isArchiveOverloadErr(err)) {
+                if (unitSignal.aborted || obsolete() || depth >= 2 || !isArchiveOverloadErr(err)) {
                   throw err
                 }
                 const halves = splitArchiveUnitInHalf(unit)
                 if (!halves) throw err
                 ctx.setActivity(`${stepLabel} 思考过长/超时，自动拆分为 2 个小段重试…`)
-                const subResults = await Promise.all(
-                  halves.map((sub, subIdx) =>
-                    extractUnit(sub, `${stepLabel}·细分${subIdx + 1}/2`, Math.min(24, sourceLimit), depth + 1),
+                const subResults = await runParallelFailFast(
+                  unitSignal,
+                  halves.map(
+                    (sub, subIdx) => (subSignal) =>
+                      extractUnit(
+                        sub,
+                        `${stepLabel}·细分${subIdx + 1}/2`,
+                        Math.min(24, sourceLimit),
+                        depth + 1,
+                        subSignal,
+                      ),
                   ),
+                  '同任务归档细分段失败，已中止其余分段',
                 )
                 return mergeUnitOutcomes(subResults)
               }
@@ -2184,22 +2213,28 @@ export class Orchestrator {
               const unitResults: Array<UnitExtractOutcome | null> = new Array(units.length).fill(null)
               let nextIdx = 0
 
-              const worker = async () => {
+              const worker = async (workerSignal: AbortSignal) => {
                 while (true) {
-                  if (obsolete()) break
+                  if (workerSignal.aborted || obsolete()) break
                   const idx = nextIdx++
                   if (idx >= units.length) break
                   unitResults[idx] = await extractUnit(
                     units[idx],
                     `归档第2步：分段提取（${idx + 1}/${units.length}）`,
                     32,
+                    0,
+                    workerSignal,
                   )
                   completed++
                   ctx.setActivity(`归档专员正在并发提取正史与资产（${completed}/${units.length} 段）…`)
                 }
               }
 
-              await Promise.all(Array.from({ length: concurrency }, () => worker()))
+              await runParallelFailFast(
+                ctx.signal,
+                Array.from({ length: concurrency }, () => (workerSignal) => worker(workerSignal)),
+                '同任务归档分段失败，已中止其余分段',
+              )
               if (obsolete()) return skipped
 
               const merged = mergeUnitOutcomes(unitResults)

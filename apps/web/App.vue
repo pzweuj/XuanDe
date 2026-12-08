@@ -137,6 +137,10 @@ const seenAutoOpenRevisionIds = new Set<string>()
 const draftGenerating = ref(false)
 const bgArchivingChapters = ref<string[]>([])
 const completingChapter = ref(false)
+const confirmReArchiveOpen = ref(false)
+const currentChapterArchiving = computed(() =>
+  Boolean(detail.value && bgArchivingChapters.value.includes(detail.value.id)),
+)
 const workPage = ref('')
 const title = ref('')
 const volume = ref('第一卷')
@@ -326,7 +330,7 @@ watch(
         }
         if (
           book.value &&
-          ((prevActive > 0 && s.activeCount < prevActive) ||
+          (s.activeCount !== prevActive ||
             (s.activeCount === 0 && bgArchivingChapters.value.length > 0))
         ) {
           void syncBookRunningArchives(book.value.id, true)
@@ -695,6 +699,11 @@ function handleShortcut(e: KeyboardEvent) {
     return
   }
   if (!authed.value) return
+  if (e.key === 'Escape' && confirmReArchiveOpen.value && !completingChapter.value) {
+    e.preventDefault()
+    confirmReArchiveOpen.value = false
+    return
+  }
   if (e.key === 'Escape' && confirmAiReviewOpen.value && !aiReviewSubmitting.value) {
     e.preventDefault()
     confirmAiReviewOpen.value = false
@@ -998,6 +1007,7 @@ function setDetail(d: Detail) {
   const switchedChapter = detail.value?.id !== d.id
   if (switchedChapter) {
     cancelPendingProseScrollRestore()
+    confirmReArchiveOpen.value = false
     editorSelection.value = { start: 0, text: '' }
     reviewSelectionRange.value = { start: 0, end: 0 }
     selectionPos.value = null
@@ -1178,6 +1188,7 @@ async function toggleBookLock(bookId: string, nextLocked: boolean) {
         showTocMenu.value = false
         showWordTarget.value = false
         confirmAiReviewOpen.value = false
+        confirmReArchiveOpen.value = false
         selectionPos.value = null
         if (lockedBlockedPages.has(workPage.value)) {
           workPage.value = '作品总览'
@@ -1801,6 +1812,7 @@ async function startV2DraftGenerate(instruction = '') {
 // App-level tracking of background silent archive workflows so switching chapters,
 // visiting other pages, or closing the Assistant panel never leaves TOC badges stuck.
 const bgArchiveWatchers = new Map<string, { bookId: string; chapterId: string; stop: () => void }>()
+const batchArchivingByBook = new Map<string, Set<string>>()
 const handledArchiveGraphIds = new Set<string>()
 
 function syncBgArchivingChapters() {
@@ -1813,12 +1825,17 @@ function syncBgArchivingChapters() {
   for (const entry of bgArchiveWatchers.values()) {
     if (entry.bookId === curBookId) active.add(entry.chapterId)
   }
+  const batchChapters = batchArchivingByBook.get(curBookId)
+  if (batchChapters) {
+    for (const cid of batchChapters) active.add(cid)
+  }
   bgArchivingChapters.value = [...active]
 }
 
 function stopAllBgArchiveWatchers() {
   for (const entry of bgArchiveWatchers.values()) entry.stop()
   bgArchiveWatchers.clear()
+  batchArchivingByBook.clear()
   bgArchivingChapters.value = []
 }
 
@@ -1877,17 +1894,31 @@ function trackBgArchive(bookId: string, chapterId: string, graphId: string) {
 async function syncBookRunningArchives(bookId: string, refreshOnChange = false) {
   if (!bookId) return
   try {
-    const graphs = await api<WorkflowGraph[]>(`/books/${bookId}/workflows?compact=1`)
+    const [graphs, batchRes] = await Promise.all([
+      api<WorkflowGraph[]>(`/books/${bookId}/workflows?compact=1`),
+      api<{ jobs?: Array<{ chapter: string; status: string }> }>(`/books/${bookId}/archive-range`).catch(
+        () => ({ jobs: [] }),
+      ),
+    ])
     const runningArchives = graphs.filter(
       (g) => g.kind === 'complete_archive' && g.chapter && ['queued', 'running'].includes(g.status),
     )
     const runningIds = new Set(runningArchives.map((g) => g.id))
 
+    const prevBatch = batchArchivingByBook.get(bookId)
+    const nextBatch = new Set(
+      (batchRes.jobs ?? [])
+        .filter((j) => j.chapter && ['queued', 'running'].includes(j.status))
+        .map((j) => j.chapter),
+    )
+    let clearedAny = Boolean(prevBatch && [...prevBatch].some((cid) => !nextBatch.has(cid)))
+    if (nextBatch.size > 0) batchArchivingByBook.set(bookId, nextBatch)
+    else batchArchivingByBook.delete(bookId)
+
     for (const g of runningArchives) {
       trackBgArchive(bookId, g.chapter!, g.id)
     }
 
-    let clearedAny = false
     for (const [gid, entry] of [...bgArchiveWatchers.entries()]) {
       if (entry.bookId !== bookId || runningIds.has(gid)) continue
       bgArchiveWatchers.delete(gid)
@@ -1900,7 +1931,8 @@ async function syncBookRunningArchives(bookId: string, refreshOnChange = false) 
     }
     syncBgArchivingChapters()
     if (refreshOnChange && clearedAny && book.value?.id === bookId) {
-      await refreshBookOnly().catch(() => {})
+      if (detail.value) await refresh().catch(() => {})
+      else await refreshBookOnly().catch(() => {})
     }
   } catch {
     // ignore background archive sync probe errors
@@ -1912,8 +1944,45 @@ function onAssistantGraphDispatched(gid: string) {
   if (book.value) void syncBookRunningArchives(book.value.id)
 }
 
+function requestCompleteChapterV2() {
+  if (
+    !book.value ||
+    !detail.value ||
+    completingChapter.value ||
+    currentChapterArchiving.value ||
+    !text.value.trim() ||
+    bookLocked.value
+  ) {
+    return
+  }
+  if (detail.value.archive === 'ready') {
+    confirmReArchiveOpen.value = true
+    return
+  }
+  void completeChapterV2()
+}
+
+function cancelReArchive() {
+  if (completingChapter.value) return
+  confirmReArchiveOpen.value = false
+}
+
+async function confirmReArchive() {
+  if (completingChapter.value || currentChapterArchiving.value) return
+  await completeChapterV2()
+}
+
 async function completeChapterV2() {
-  if (!book.value || !detail.value || completingChapter.value || !text.value.trim() || bookLocked.value) return
+  if (
+    !book.value ||
+    !detail.value ||
+    completingChapter.value ||
+    currentChapterArchiving.value ||
+    !text.value.trim() ||
+    bookLocked.value
+  ) {
+    return
+  }
   completingChapter.value = true
   try {
     const draft = await flush()
@@ -1924,6 +1993,7 @@ async function completeChapterV2() {
       'POST',
       { text: draft.text, base: draft.base, version: draft.version },
     )
+    confirmReArchiveOpen.value = false
     viewFinalizedDiff.value = false
     if (res.graphId) {
       trackBgArchive(bid, cid, res.graphId)
@@ -1934,6 +2004,7 @@ async function completeChapterV2() {
     }
     await refresh()
   } catch (e) {
+    confirmReArchiveOpen.value = false
     caught(e)
   } finally {
     completingChapter.value = false
@@ -2991,11 +3062,19 @@ function archiveRange() {
                 v-if="!bookLocked"
                 type="button"
                 class="primary"
-                :disabled="!text.trim() || completingChapter"
-                title="确认本章完成：落盘定稿并在后台静默自动归档合并人物/词条/正史，零阻塞进入下一章"
-                @click="completeChapterV2"
+                :disabled="!text.trim() || completingChapter || currentChapterArchiving"
+                :title="
+                  currentChapterArchiving
+                    ? '本章正在后台归档中，请等待当前归档完成'
+                    : detail.archive === 'ready'
+                      ? '本章已完成归档，再次点击将弹出二次确认并重新归档'
+                      : '确认本章完成：落盘定稿并在后台静默自动归档合并人物/词条/正史，零阻塞进入下一章'
+                "
+                @click="requestCompleteChapterV2"
               >
-                <UiIcon name="check" />{{ completingChapter ? '提交中…' : '确认本章完成' }}
+                <UiIcon name="check" />{{
+                  currentChapterArchiving ? '归档中…' : completingChapter ? '提交中…' : '确认本章完成'
+                }}
               </button>
             </div>
 
@@ -3167,8 +3246,23 @@ function archiveRange() {
                   <button v-if="!bookLocked" type="button" @click="discardFinalizedRevision">
                     <UiIcon name="reset" />放弃修订
                   </button>
-                  <button v-if="!bookLocked" type="button" class="primary" :disabled="completingChapter" @click="completeChapterV2">
-                    <UiIcon name="check" />更新定稿并静默归档
+                  <button
+                    v-if="!bookLocked"
+                    type="button"
+                    class="primary"
+                    :disabled="completingChapter || currentChapterArchiving"
+                    :title="
+                      currentChapterArchiving
+                        ? '本章正在后台归档中，请等待当前归档完成'
+                        : detail.archive === 'ready'
+                          ? '本章已完成归档，再次点击将弹出二次确认并更新定稿重新归档'
+                          : '更新正式定稿并在后台静默自动归档'
+                    "
+                    @click="requestCompleteChapterV2"
+                  >
+                    <UiIcon name="check" />{{
+                      currentChapterArchiving ? '归档中…' : completingChapter ? '提交中…' : '更新定稿并静默归档'
+                    }}
                   </button>
                 </div>
               </div>
@@ -3678,7 +3772,7 @@ function archiveRange() {
           v-if="workPage === '按章归档' && book"
           :book-id="book.id"
           :chapters="book.chapters"
-          @refresh="refresh"
+          @refresh="refresh(); if (book) void syncBookRunningArchives(book.id)"
           @notice="notice"
         />
       </section>
@@ -3752,6 +3846,68 @@ function archiveRange() {
                 <UiIcon name="check" />{{ applyingRevision ? '应用中…' : '确认应用修改' }}
               </button>
             </div>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="confirmReArchiveOpen && detail"
+        class="v2-confirm-modal-backdrop"
+        role="presentation"
+        @click.self="cancelReArchive"
+      >
+        <section
+          class="v2-confirm-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="rearchive-confirm-title"
+          aria-describedby="rearchive-confirm-desc"
+        >
+          <header class="v2-confirm-modal-head">
+            <h3 id="rearchive-confirm-title">
+              {{ hasFinalizedEdits ? '确认更新定稿并重新归档' : '确认重新归档本章' }}
+            </h3>
+            <button
+              type="button"
+              class="v2-icon-btn"
+              aria-label="关闭重新归档确认"
+              :disabled="completingChapter"
+              @click="cancelReArchive"
+            >
+              <UiIcon name="x" />
+            </button>
+          </header>
+          <div id="rearchive-confirm-desc" class="v2-confirm-modal-body">
+            <p v-if="hasFinalizedEdits">
+              章节「<strong>{{ detail.title }}</strong>」已完成归档。本次操作会将修订稿更新为正式定稿，并重新在后台执行正史与人物/词条归档，确定继续吗？
+            </p>
+            <p v-else>
+              章节「<strong>{{ detail.title }}</strong>」已完成归档，当前正文较正式定稿无改动。确定要重新发起后台归档吗？
+            </p>
+            <p class="v2-confirm-modal-warn">
+              重新归档会重新提取本章正史与资产增量并消耗新一轮模型调用额度{{
+                hasFinalizedEdits ? '；若后续章节已定稿，其归档状态可能标记为待重建' : ''
+              }}。
+            </p>
+          </div>
+          <footer class="v2-confirm-modal-foot">
+            <button type="button" :disabled="completingChapter" @click="cancelReArchive">取消</button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="completingChapter || currentChapterArchiving"
+              @click="confirmReArchive"
+            >
+              {{
+                completingChapter
+                  ? '提交中…'
+                  : hasFinalizedEdits
+                    ? '确认更新并归档'
+                    : '确认重新归档'
+              }}
+            </button>
           </footer>
         </section>
       </div>

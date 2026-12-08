@@ -215,3 +215,57 @@ export function jsonResult(text: string): unknown {
     '模型返回内容不是有效的 JSON 结构' + (lastErr ? `（${lastErr.slice(0, 100)}）` : ''),
   )
 }
+
+/**
+ * Execute multiple concurrent sub-tasks with fail-fast abort semantics:
+ * as soon as any sub-task fails, immediately abort sibling sub-tasks via a linked child AbortController
+ * so they release gateway slots and cancel in-flight LLM requests, wait for all siblings to settle cleanly,
+ * then rethrow the first failure.
+ */
+export async function runParallelFailFast<T>(
+  parentSignal: AbortSignal | undefined,
+  tasks: Array<(signal: AbortSignal) => Promise<T>>,
+  abortReason = '同任务其他子 Agent 失败，已中止其余执行',
+): Promise<T[]> {
+  if (!tasks.length) return []
+  parentSignal?.throwIfAborted()
+  if (tasks.length === 1) {
+    return [await tasks[0](parentSignal ?? new AbortController().signal)]
+  }
+
+  const child = new AbortController()
+  const onParentAbort = () => {
+    child.abort(parentSignal?.reason ?? new DOMException('Aborted', 'AbortError'))
+  }
+  if (parentSignal) {
+    if (parentSignal.aborted) onParentAbort()
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  }
+
+  let firstErr: unknown = null
+  let hasErr = false
+
+  try {
+    const wrapped = tasks.map(async (task) => {
+      try {
+        return await task(child.signal)
+      } catch (err) {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = err
+          if (!child.signal.aborted) {
+            child.abort(new Error(abortReason))
+          }
+        }
+        throw err
+      }
+    })
+    const settled = await Promise.allSettled(wrapped)
+    if (hasErr) throw firstErr
+    return settled.map((r) => (r as PromiseFulfilledResult<T>).value)
+  } finally {
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort)
+    }
+  }
+}

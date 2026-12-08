@@ -74,6 +74,7 @@ export interface NodeContext {
     gatewayId: string,
     maxConcurrency: number | undefined,
     fn: () => Promise<T>,
+    signal?: AbortSignal,
   ) => Promise<T>
 }
 
@@ -104,8 +105,9 @@ export interface WorkflowGraphSpec {
 interface SemaphoreBucket {
   active: number
   limit: number
+  pumpScheduled?: boolean
   waiters: Array<{
-    resolve: (release: () => void) => void
+    resolve: (release: (deferPump?: boolean) => void) => void
     reject: (err: unknown) => void
     signal?: AbortSignal
     onAbort?: () => void
@@ -139,7 +141,7 @@ export class GatewaySemaphorePool {
     gatewayKey: string,
     maxConcurrency = DEFAULT_GATEWAY_CONCURRENCY,
     signal?: AbortSignal,
-  ): Promise<() => void> {
+  ): Promise<(deferPump?: boolean) => void> {
     signal?.throwIfAborted()
     const key = gatewayKey || 'default'
     const limit = Math.max(1, Math.min(32, Math.round(maxConcurrency || DEFAULT_GATEWAY_CONCURRENCY)))
@@ -153,22 +155,26 @@ export class GatewaySemaphorePool {
 
     const makeRelease = (b: SemaphoreBucket) => {
       let released = false
-      return () => {
+      return (deferPump = false) => {
         if (released) return
         released = true
         b.active = Math.max(0, b.active - 1)
-        this.pump(key, b)
+        if (deferPump && b.waiters.length > 0) {
+          this.schedulePump(key, b)
+        } else {
+          this.pump(key, b)
+        }
         this.notify()
       }
     }
 
-    if (bucket.active < bucket.limit) {
+    if (bucket.active < bucket.limit && bucket.waiters.length === 0) {
       bucket.active++
       this.notify()
       return makeRelease(bucket)
     }
 
-    return new Promise<() => void>((resolve, reject) => {
+    return new Promise<(deferPump?: boolean) => void>((resolve, reject) => {
       const waiter: SemaphoreBucket['waiters'][number] = {
         resolve,
         reject,
@@ -180,6 +186,8 @@ export class GatewaySemaphorePool {
           if (idx >= 0) bucket!.waiters.splice(idx, 1)
           if (bucket!.active === 0 && bucket!.waiters.length === 0) {
             this.buckets.delete(key)
+          } else if (bucket!.active < bucket!.limit && bucket!.waiters.length > 0) {
+            this.schedulePump(key, bucket!)
           }
           this.notify()
           reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
@@ -188,6 +196,17 @@ export class GatewaySemaphorePool {
         signal.addEventListener('abort', onAbort, { once: true })
       }
       bucket!.waiters.push(waiter)
+      this.notify()
+    })
+  }
+
+  private schedulePump(key: string, bucket: SemaphoreBucket) {
+    if (bucket.pumpScheduled) return
+    bucket.pumpScheduled = true
+    setImmediate(() => {
+      bucket.pumpScheduled = false
+      if (this.buckets.get(key) !== bucket) return
+      this.pump(key, bucket)
       this.notify()
     })
   }
@@ -201,11 +220,15 @@ export class GatewaySemaphorePool {
       if (next.signal?.aborted) continue
       bucket.active++
       let released = false
-      const release = () => {
+      const release = (deferPump = false) => {
         if (released) return
         released = true
         bucket.active = Math.max(0, bucket.active - 1)
-        this.pump(key, bucket)
+        if (deferPump && bucket.waiters.length > 0) {
+          this.schedulePump(key, bucket)
+        } else {
+          this.pump(key, bucket)
+        }
         this.notify()
       }
       next.resolve(release)
@@ -222,10 +245,15 @@ export class GatewaySemaphorePool {
     signal?: AbortSignal,
   ): Promise<T> {
     const release = await this.acquire(gatewayKey, maxConcurrency, signal)
+    let errored = false
     try {
+      signal?.throwIfAborted()
       return await fn()
+    } catch (err) {
+      errored = true
+      throw err
     } finally {
-      release()
+      release(errored)
     }
   }
 
@@ -321,6 +349,7 @@ export class ResourceLockManager {
 interface ActiveGraphHandle {
   bookId: string
   controller: AbortController
+  cancelledExternally: boolean
   promise: Promise<void>
   liveActivities: Map<string, string>
   liveStates: Map<string, WorkflowNodeLiveState>
@@ -612,6 +641,7 @@ export class WorkflowScheduler {
         const inFlight = new Map<string, Promise<void>>()
         let firstError: Error | null = null
         let firstFailedMeta: { nodeKey: string; label: string; role: string } | null = null
+        let failAbortReason: Error | null = null
 
         const serializeErr = (errObj: Error) => {
           const anyErr = errObj as Error & { code?: unknown; cause?: unknown; status?: unknown }
@@ -632,6 +662,7 @@ export class WorkflowScheduler {
         }
 
         const scheduleReady = (): boolean => {
+          if (firstError || controller.signal.aborted) return false
           let startedAny = false
           for (const nodeSpec of spec.nodes) {
             const st = statuses.get(nodeSpec.nodeKey)
@@ -652,7 +683,7 @@ export class WorkflowScheduler {
               }
             }
 
-            if (firstError || controller.signal.aborted) continue
+            if (firstError || controller.signal.aborted) break
 
             statuses.set(nodeSpec.nodeKey, 'running')
             const startedAt = Date.now()
@@ -709,8 +740,13 @@ export class WorkflowScheduler {
               skipNode: (targetKey: string, reason?: string) => {
                 if (specByKey.has(targetKey)) markSkipped(targetKey, reason)
               },
-              withGatewaySlot: (gatewayId, maxConcurrency, fn) =>
-                this.gatewayPool.run(gatewayId, maxConcurrency, fn, controller.signal),
+              withGatewaySlot: (gatewayId, maxConcurrency, fn, signal) => {
+                const effective =
+                  signal && signal !== controller.signal
+                    ? AbortSignal.any([controller.signal, signal])
+                    : controller.signal
+                return this.gatewayPool.run(gatewayId, maxConcurrency, fn, effective)
+              },
             }
 
             const p = (async () => {
@@ -738,16 +774,29 @@ export class WorkflowScheduler {
                 emitUpdate()
               } catch (err) {
                 const errObj = err instanceof Error ? err : new Error(String(err))
-                if (!firstError) {
+                const abortedBySiblingFailure = Boolean(
+                  firstError && failAbortReason && !handle.cancelledExternally,
+                )
+                if (!firstError && !handle.cancelledExternally) {
                   firstError = errObj
                   firstFailedMeta = {
                     nodeKey: nodeSpec.nodeKey,
                     label: nodeSpec.label,
                     role: nodeSpec.role,
                   }
+                  failAbortReason = new Error(`同任务节点「${nodeSpec.label}」失败，已中止其余节点`)
+                  if (!controller.signal.aborted) {
+                    controller.abort(failAbortReason)
+                  }
                 }
                 const finishedAt = Date.now()
-                const errResult = { _error: serializeErr(errObj) }
+                const displayErr = abortedBySiblingFailure ? failAbortReason! : errObj
+                const errResult = {
+                  _error: serializeErr(displayErr),
+                  ...(abortedBySiblingFailure
+                    ? { abortedBySiblingFailure: true, failedNodeKey: firstFailedMeta?.nodeKey }
+                    : {}),
+                }
                 statuses.set(nodeSpec.nodeKey, 'failed')
                 liveActivities.delete(nodeSpec.nodeKey)
                 liveStates.delete(nodeSpec.nodeKey)
@@ -757,7 +806,7 @@ export class WorkflowScheduler {
                     "UPDATE workflow_nodes SET status='failed',error=?,result_json=?,finished_at=? WHERE graph_id=? AND node_key=?",
                   )
                   .run(
-                    errObj.message,
+                    displayErr.message,
                     JSON.stringify(errResult),
                     finishedAt,
                     graphId,
@@ -765,7 +814,7 @@ export class WorkflowScheduler {
                   )
                 patchSnapshotNode(nodeSpec.nodeKey, {
                   status: 'failed',
-                  error: errObj.message,
+                  error: displayErr.message,
                   result: errResult,
                   finishedAt,
                   liveActivity: undefined,
@@ -794,7 +843,7 @@ export class WorkflowScheduler {
           }
         }
 
-        if (controller.signal.aborted) {
+        if (handle.cancelledExternally) {
           const now = Date.now()
           book.db
             .prepare("UPDATE workflow_graphs SET status='cancelled',updated=? WHERE id=?")
@@ -843,7 +892,7 @@ export class WorkflowScheduler {
           await executeInner()
         }
       } catch (err) {
-        const status: WorkflowGraphStatus = controller.signal.aborted ? 'cancelled' : 'failed'
+        const status: WorkflowGraphStatus = handle.cancelledExternally ? 'cancelled' : 'failed'
         const msg = err instanceof Error ? err.message : String(err)
         const errSummary = { error: msg }
         const now = Date.now()
@@ -872,6 +921,7 @@ export class WorkflowScheduler {
     const handle: ActiveGraphHandle = {
       bookId: book.bookId,
       controller,
+      cancelledExternally: false,
       promise: Promise.resolve(),
       liveActivities,
       liveStates,
@@ -884,7 +934,8 @@ export class WorkflowScheduler {
 
   cancelGraph(graphId: string): boolean {
     const handle = this.activeGraphs.get(graphId)
-    if (!handle) return false
+    if (!handle || handle.controller.signal.aborted) return false
+    handle.cancelledExternally = true
     handle.controller.abort(new Error('作者已取消工作流'))
     return true
   }
@@ -1068,7 +1119,10 @@ export class WorkflowScheduler {
 
   async close() {
     for (const handle of this.activeGraphs.values()) {
-      handle.controller.abort(new Error('服务关闭'))
+      if (!handle.controller.signal.aborted) {
+        handle.cancelledExternally = true
+        handle.controller.abort(new Error('服务关闭'))
+      }
     }
     await Promise.allSettled([...this.activeGraphs.values()].map((h) => h.promise))
     await Promise.allSettled([...this.archivePromises.values()])

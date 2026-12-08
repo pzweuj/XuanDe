@@ -6,7 +6,7 @@ import { roleMaxTokens, roleTemperatures, runAgent, systemText } from './runtime
 import type { WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import type { Book } from './storage.js'
-import { atomic, fail, jsonResult, label, prose, uid } from './util.js'
+import { atomic, fail, jsonResult, label, prose, runParallelFailFast, uid } from './util.js'
 
 export const blueprintGenerateSchema = z.object({
   masterOutline: prose.refine((s) => s.trim().length > 0, '请提供故事总大纲'),
@@ -101,7 +101,12 @@ export class BlueprintService {
     payload: unknown,
     signal: AbortSignal,
     validate: (text: string) => T,
-    withSlot: <R>(gw: string, maxConc: number | undefined, fn: () => Promise<R>) => Promise<R>,
+    withSlot: <R>(
+      gw: string,
+      maxConc: number | undefined,
+      fn: () => Promise<R>,
+      slotSignal?: AbortSignal,
+    ) => Promise<R>,
     ctx?: import('./scheduler.js').NodeContext,
     sessionSuffix?: string,
   ): Promise<T> {
@@ -136,37 +141,42 @@ export class BlueprintService {
     )
     let outputChars = 0
     try {
-      const res = await withSlot(gatewayKey, cfg.maxConcurrency, () => {
-        agentHandle?.setPhase('connecting')
-        ctx?.setLiveState({
-          phase: 'connecting',
-          model: cfg.model,
-          thinkingLevel,
-          thinkingChars: 0,
-          outputChars: 0,
-        })
-        return runAgent<T>(cfg, sys, msg, signal, {
-          temperature: roleTemperatures[role],
-          maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
-          timeoutSec,
-          thinkingLevel,
-          cacheRetention: 'short',
-          sessionId,
-          tools: [],
-          maxTurns: 2,
-          validate,
-          onActivity: (evt) => {
-            if (evt.outputChars !== undefined) outputChars = evt.outputChars
-            agentHandle?.onActivity(evt)
-            ctx?.setLiveState({
-              phase: evt.phase,
-              ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
-              ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
-              ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
-            })
-          },
-        })
-      })
+      const res = await withSlot(
+        gatewayKey,
+        cfg.maxConcurrency,
+        () => {
+          agentHandle?.setPhase('connecting')
+          ctx?.setLiveState({
+            phase: 'connecting',
+            model: cfg.model,
+            thinkingLevel,
+            thinkingChars: 0,
+            outputChars: 0,
+          })
+          return runAgent<T>(cfg, sys, msg, signal, {
+            temperature: roleTemperatures[role],
+            maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
+            timeoutSec,
+            thinkingLevel,
+            cacheRetention: 'short',
+            sessionId,
+            tools: [],
+            maxTurns: 2,
+            validate,
+            onActivity: (evt) => {
+              if (evt.outputChars !== undefined) outputChars = evt.outputChars
+              agentHandle?.onActivity(evt)
+              ctx?.setLiveState({
+                phase: evt.phase,
+                ...(evt.thinkingChars !== undefined ? { thinkingChars: evt.thinkingChars } : {}),
+                ...(evt.outputChars !== undefined ? { outputChars: evt.outputChars } : {}),
+                ...(evt.thinkingLevel !== undefined ? { thinkingLevel: evt.thinkingLevel } : {}),
+              })
+            },
+          })
+        },
+        signal,
+      )
       agentHandle?.finish('done', {
         usage: res.usage,
         outputChars: outputChars || res.text.length,
@@ -174,8 +184,12 @@ export class BlueprintService {
       return res.data
     } catch (err) {
       const errObj = err instanceof Error ? err : new Error(String(err))
+      const abortMsg =
+        signal.aborted && signal.reason instanceof Error && signal.reason.message
+          ? signal.reason.message
+          : '已中止执行'
       agentHandle?.finish(signal.aborted ? 'cancelled' : 'failed', {
-        error: signal.aborted ? '已中止执行' : errObj.message,
+        error: signal.aborted ? abortMsg : errObj.message,
       })
       throw err
     }
@@ -308,13 +322,14 @@ export class BlueprintService {
           let batchCount = 0
 
           // Cross-volume controlled parallel execution; within each volume, sequential batch relay!
-          await Promise.all(
-            volumeEntries.map(async ([volName, volData]) => {
+          await runParallelFailFast(
+            ctx.signal,
+            volumeEntries.map(([volName, volData]) => async (volSignal) => {
               const batchSize = Math.max(5, Math.min(15, input.batchSize))
               let priorBatchTail: Array<{ title: string; outline: string }> = []
 
               for (let start = 0; start < volData.chapters.length; start += batchSize) {
-                ctx.signal.throwIfAborted()
+                volSignal.throwIfAborted()
                 const slice = volData.chapters.slice(start, start + batchSize)
                 const targets = slice.filter((item) => {
                   const ch = book.chapter(item.id)
@@ -375,7 +390,7 @@ export class BlueprintService {
                       '紧扣本卷卷纲与首尾锚点，顺畅承接上一批末尾章节的剧情落点，避免后半段敷衍缩水。' +
                       '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
                   },
-                  ctx.signal,
+                  volSignal,
                   (t) => {
                     const data = batchOutlineAnswerSchema.parse(jsonResult(t))
                     return Array.isArray(data) ? data : data.chapters
@@ -404,6 +419,7 @@ export class BlueprintService {
                 }))
               }
             }),
+            '同任务其他卷小纲生成失败，已中止其余卷',
           )
 
           return {

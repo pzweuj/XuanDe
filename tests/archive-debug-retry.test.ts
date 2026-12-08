@@ -251,6 +251,16 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
   const older = await req('POST', cp + '/complete', { ...chapter.draft, text: chapter.text + '旧稿。' })
   await started.promise
   try {
+    // Re-submitting the exact same revision while archiving must be rejected with 409
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api' + cp + '/complete',
+      headers: { cookie },
+      payload: { ...(await req('GET', cp)).draft, text: chapter.text + '旧稿。' },
+    })
+    assert.equal(dupRes.statusCode, 409, '同章同版本归档进行中再次提交应返回 409 阻断')
+    assert.match(dupRes.body, /正在后台归档中/)
+
     const newer = await req('POST', cp + '/complete', { ...(await req('GET', cp)).draft, text: chapter.text + '新版。' })
     await scheduler.waitGraph(newer.graphId)
     const book = library.get(b.id)

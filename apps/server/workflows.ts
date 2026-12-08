@@ -67,7 +67,7 @@ import {
   type RecordFact,
   type Scene,
 } from './story.js'
-import { fail, id, jsonResult, label, prose, transaction, uid } from './util.js'
+import { fail, id, jsonResult, label, prose, runParallelFailFast, transaction, uid } from './util.js'
 import { WorkflowScheduler } from './scheduler.js'
 import type { AgentRegistry } from './agent-registry.js'
 import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
@@ -593,9 +593,11 @@ export class Jobs {
         maxTokens?: number
         maxThinkingLevel?: ThinkingLevel
         maxThinkingChars?: number
+        signal?: AbortSignal
       } = {},
     ): Promise<{ text: string; data: T; toolTrace: ToolTraceItem[]; usage: TokenUsage }> => {
-      signal.throwIfAborted()
+      const callSignal = opts.signal ?? signal
+      callSignal.throwIfAborted()
       const cfg = this.settings.profile(role)
       const sys = systemText(
         role,
@@ -685,7 +687,7 @@ export class Jobs {
           cfg.maxConcurrency,
           () => {
             agentHandle?.setPhase('connecting')
-            return runAgent<T>(cfg, sys, msg, signal, {
+            return runAgent<T>(cfg, sys, msg, callSignal, {
               delta: opts.stream ? append : undefined,
               temperature: roleTemperatures[role],
               maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
@@ -738,7 +740,7 @@ export class Jobs {
               },
             })
           },
-          signal,
+          callSignal,
         )
         agentHandle?.finish('done', {
           usage: res.usage,
@@ -758,8 +760,12 @@ export class Jobs {
         return res
       } catch (err) {
         const errObj = err instanceof Error ? err : new Error(String(err))
-        agentHandle?.finish(signal.aborted ? 'cancelled' : 'failed', {
-          error: signal.aborted ? '已中止执行' : errObj.message,
+        const abortMsg =
+          callSignal.aborted && callSignal.reason instanceof Error && callSignal.reason.message
+            ? callSignal.reason.message
+            : '已中止执行'
+        agentHandle?.finish(callSignal.aborted ? 'cancelled' : 'failed', {
+          error: callSignal.aborted ? abortMsg : errObj.message,
         })
         if (traceSnapshot.length) {
           book.db
@@ -1226,7 +1232,9 @@ export class Jobs {
           unit: ArchivePart[],
           sourceLimit: number,
           depth = 0,
+          unitSignal: AbortSignal = signal,
         ): Promise<UnitExtractOutcome> => {
+          unitSignal.throwIfAborted()
           const unitText = unit.map((p) => p.text).join('\n')
           const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, sourceLimit)
           for (const s of unitSources) validSourceIds.add(s.id)
@@ -1250,6 +1258,7 @@ export class Jobs {
                 sources: unitSources,
               },
               {
+                signal: unitSignal,
                 maxThinkingLevel: depth > 0 ? 'off' : 'low',
                 maxThinkingChars: depth > 0 ? 3500 : ARCHIVIST_MAX_THINKING_CHARS,
                 maxTokens: 6144,
@@ -1270,12 +1279,16 @@ export class Jobs {
             )
             return data
           } catch (err) {
-            if (signal.aborted || depth >= 2 || !isArchiveOverloadErr(err)) throw err
+            if (unitSignal.aborted || depth >= 2 || !isArchiveOverloadErr(err)) throw err
             const halves = splitArchiveUnitInHalf(unit)
             if (!halves) throw err
             stage('单段思考过长，自动拆分为更小分片重试…')
-            const subResults = await Promise.all(
-              halves.map((sub) => extractUnit(sub, Math.min(24, sourceLimit), depth + 1)),
+            const subResults = await runParallelFailFast(
+              unitSignal,
+              halves.map(
+                (sub) => (subSignal) => extractUnit(sub, Math.min(24, sourceLimit), depth + 1, subSignal),
+              ),
+              '同任务归档细分段失败，已中止其余分段',
             )
             return mergeUnitOutcomes(subResults)
           }
@@ -1287,14 +1300,19 @@ export class Jobs {
           const concurrency = Math.min(4, units.length)
           const sceneResults: Array<UnitExtractOutcome | null> = new Array(units.length).fill(null)
           let nextIdx = 0
-          const worker = async () => {
+          const worker = async (workerSignal: AbortSignal) => {
             while (true) {
+              if (workerSignal.aborted) break
               const idx = nextIdx++
               if (idx >= units.length) break
-              sceneResults[idx] = await extractUnit(units[idx], 32)
+              sceneResults[idx] = await extractUnit(units[idx], 32, 0, workerSignal)
             }
           }
-          await Promise.all(Array.from({ length: concurrency }, () => worker()))
+          await runParallelFailFast(
+            signal,
+            Array.from({ length: concurrency }, () => (workerSignal) => worker(workerSignal)),
+            '同任务归档分段失败，已中止其余分段',
+          )
           const merged = mergeUnitOutcomes(sceneResults)
           extracted = merged.extracted
           records = merged.records
@@ -1406,6 +1424,7 @@ export class Jobs {
       const runReviewSlice = async (
         role: 'editor' | 'continuity',
         chunk: (typeof chunks)[number],
+        sliceSignal: AbortSignal = signal,
       ): Promise<ReportItem[]> => {
         const taskInstruction = isChunked
           ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 中真正影响故事成立或阅读体验的明确问题，按影响从重到轻输出 JSON 数组（本段聚焦最关键问题，严禁在思考中逐段复述原文或凑条数），每项含 quote（本段 text 中的逐字原句）、severity（critical、major 或 minor）、type（类别）、issue（问题）、evidence（依据及可用来源）、suggestion（最小修改建议）、edit（allowedEdits 中的一项）。没有问题输出 []。`
@@ -1449,6 +1468,7 @@ export class Jobs {
         payload.text = chunk.text
         payload.task = taskInstruction
         const { data: result } = await call(role, payload, {
+          signal: sliceSignal,
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
           allowRetryWithTools: role === 'continuity',
           maxTokens: isChunked ? 16384 : undefined,
@@ -1479,10 +1499,14 @@ export class Jobs {
       }
 
       if (!isChunked) {
-        const [continuity, editor] = await Promise.all([
-          runReviewSlice('continuity', chunks[0]),
-          runReviewSlice('editor', chunks[0]),
-        ])
+        const [continuity, editor] = await runParallelFailFast(
+          signal,
+          [
+            (sliceSignal) => runReviewSlice('continuity', chunks[0], sliceSignal),
+            (sliceSignal) => runReviewSlice('editor', chunks[0], sliceSignal),
+          ],
+          '同任务审稿失败，已中止其余审稿',
+        )
         return { continuity, editor }
       }
 
@@ -1498,19 +1522,26 @@ export class Jobs {
       const concurrency = 2
       let nextTask = 0
       let completedTasks = 0
-      const worker = async () => {
+      const worker = async (workerSignal: AbortSignal) => {
         while (true) {
+          if (workerSignal.aborted) break
           const idx = nextTask++
           if (idx >= tasks.length) break
           const t = tasks[idx]
-          const items = await runReviewSlice(t.role, chunks[t.chunkIdx])
+          const items = await runReviewSlice(t.role, chunks[t.chunkIdx], workerSignal)
           if (t.role === 'continuity') continuitySlices[t.chunkIdx] = items
           else editorSlices[t.chunkIdx] = items
           completedTasks++
           stage(`连续性与文学审稿（分段审读 ${completedTasks}/${tasks.length}）`)
         }
       }
-      await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()))
+      await runParallelFailFast(
+        signal,
+        Array.from({ length: Math.min(concurrency, tasks.length) }, () => (workerSignal) =>
+          worker(workerSignal),
+        ),
+        '同任务审稿分片失败，已中止其余分片',
+      )
       return {
         continuity: mergeRoleReports(continuitySlices),
         editor: mergeRoleReports(editorSlices),
