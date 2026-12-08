@@ -61,9 +61,13 @@ const mutationSeq = new Map<string, number>()
 const pendingIds = ref<Record<string, boolean>>({})
 const batchPending = ref(false)
 
-// Inline append-note / dismiss-reason / delete-confirm state
+// Inline append-note / dismiss-reason / delete-confirm / author-edit state
 const editingNoteId = ref('')
 const noteDraft = ref('')
+const editingAuthorId = ref('')
+const editAuthorQuote = ref('')
+const editAuthorIssue = ref('')
+const savingAuthorEdit = ref(false)
 const dismissingId = ref('')
 const dismissReason = ref('')
 const confirmingDeleteId = ref('')
@@ -211,6 +215,7 @@ watch(
     errorMsg.value = ''
     activeCardIndex.value = 0
     mobileViewMode.value = 'card'
+    editingAuthorId.value = ''
     confirmingDeleteId.value = ''
     mutationSeq.clear()
     pendingIds.value = {}
@@ -286,6 +291,7 @@ function sourceMeta(source: AnnotationItem['source']) {
 function prevCard() {
   if (activeCardIndex.value > 0) {
     activeCardIndex.value--
+    editingAuthorId.value = ''
     confirmingDeleteId.value = ''
     const cur = visibleAnnotations.value[activeCardIndex.value]
     if (cur) emit('activeChanged', cur.id)
@@ -295,6 +301,7 @@ function prevCard() {
 function nextCard() {
   if (activeCardIndex.value < visibleAnnotations.value.length - 1) {
     activeCardIndex.value++
+    editingAuthorId.value = ''
     confirmingDeleteId.value = ''
     const cur = visibleAnnotations.value[activeCardIndex.value]
     if (cur) emit('activeChanged', cur.id)
@@ -305,6 +312,7 @@ function selectCardAt(idx: number) {
   if (idx < 0 || idx >= visibleAnnotations.value.length) return
   activeCardIndex.value = idx
   mobileViewMode.value = 'card'
+  editingAuthorId.value = ''
   confirmingDeleteId.value = ''
   const cur = visibleAnnotations.value[idx]
   if (cur) emit('activeChanged', cur.id)
@@ -479,20 +487,99 @@ async function toggleAcceptAll() {
 function openAppendNote(ann: AnnotationItem) {
   editingNoteId.value = ann.id
   noteDraft.value = ann.authorNote || ''
+  editingAuthorId.value = ''
   dismissingId.value = ''
   confirmingDeleteId.value = ''
+}
+
+function openAuthorEdit(ann: AnnotationItem) {
+  editingAuthorId.value = ann.id
+  editAuthorQuote.value = ann.quote || ''
+  editAuthorIssue.value = ann.issue || ''
+  editingNoteId.value = ''
+  dismissingId.value = ''
+  confirmingDeleteId.value = ''
+}
+
+function cancelAuthorEdit() {
+  editingAuthorId.value = ''
+  editAuthorQuote.value = ''
+  editAuthorIssue.value = ''
+}
+
+async function saveAuthorEdit(ann: AnnotationItem) {
+  const nextIssue = editAuthorIssue.value.trim()
+  if (!nextIssue || savingAuthorEdit.value) return
+  const nextQuote = editAuthorQuote.value.trim()
+  errorMsg.value = ''
+  savingAuthorEdit.value = true
+
+  const idx = annotations.value.findIndex((x) => x.id === ann.id)
+  if (idx < 0) {
+    savingAuthorEdit.value = false
+    return
+  }
+  const prev = { ...annotations.value[idx] }
+  const seq = (mutationSeq.get(ann.id) ?? 0) + 1
+  mutationSeq.set(ann.id, seq)
+
+  annotations.value[idx] = {
+    ...prev,
+    quote: nextQuote,
+    issue: nextIssue,
+    updated: Date.now(),
+  }
+  editingAuthorId.value = ''
+  planResult.value = null
+  emitAnnotationsSnapshot()
+  pendingIds.value = { ...pendingIds.value, [ann.id]: true }
+
+  try {
+    const updated = await api<AnnotationItem>(
+      `/books/${props.bookId}/chapters/${props.chapterId}/annotations/${ann.id}`,
+      'PATCH',
+      {
+        quote: nextQuote,
+        issue: nextIssue,
+      },
+    )
+    if (mutationSeq.get(ann.id) === seq) {
+      const curIdx = annotations.value.findIndex((x) => x.id === ann.id)
+      if (curIdx >= 0) {
+        const stale = Boolean(updated.quote && updated.startOffset < 0)
+        annotations.value[curIdx] = { ...updated, stale }
+        emitAnnotationsSnapshot()
+      }
+    }
+  } catch (e: any) {
+    if (mutationSeq.get(ann.id) === seq) {
+      const curIdx = annotations.value.findIndex((x) => x.id === ann.id)
+      if (curIdx >= 0) annotations.value[curIdx] = prev
+      emitAnnotationsSnapshot()
+      errorMsg.value = e?.message || '保存批注修改失败，已恢复原内容'
+    }
+  } finally {
+    savingAuthorEdit.value = false
+    if (mutationSeq.get(ann.id) === seq) {
+      const next = { ...pendingIds.value }
+      delete next[ann.id]
+      pendingIds.value = next
+    }
+  }
 }
 
 function openDismiss(ann: AnnotationItem) {
   dismissingId.value = ann.id
   dismissReason.value = ''
   editingNoteId.value = ''
+  editingAuthorId.value = ''
   confirmingDeleteId.value = ''
 }
 
 function requestDelete(ann: AnnotationItem) {
   confirmingDeleteId.value = ann.id
   editingNoteId.value = ''
+  editingAuthorId.value = ''
   dismissingId.value = ''
 }
 
@@ -873,7 +960,7 @@ function onGraphFailed(g: WorkflowGraph) {
                 </div>
 
                 <button
-                  v-if="currentCard.quote"
+                  v-if="currentCard.quote && editingAuthorId !== currentCard.id"
                   type="button"
                   class="v2-ann-quote v2-ann-quote-mobile"
                   title="点击定位到正文原句"
@@ -883,16 +970,58 @@ function onGraphFailed(g: WorkflowGraph) {
                   <span class="v2-ann-quote-jump">定位正文 ›</span>
                 </button>
 
-                <div class="v2-ann-issue">{{ currentCard.issue }}</div>
-                <div v-if="currentCard.evidence" class="v2-ann-evidence">
-                  <strong>依据：</strong>{{ currentCard.evidence }}
-                </div>
-                <div v-if="currentCard.suggestion" class="v2-ann-suggestion">
-                  <strong>建议：</strong>{{ currentCard.suggestion }}
-                </div>
-                <div v-if="currentCard.authorNote" class="v2-ann-author-note">
-                  作者追注：{{ currentCard.authorNote }}
-                </div>
+                <!-- Inline edit author annotation form (Mobile) -->
+                <form
+                  v-if="editingAuthorId === currentCard.id"
+                  class="v2-ann-inline-form"
+                  @click.stop
+                  @submit.prevent="saveAuthorEdit(currentCard)"
+                >
+                  <input
+                    v-model="editAuthorQuote"
+                    type="text"
+                    placeholder="可选：正文摘录片段（留空为整章级批注）"
+                    aria-label="编辑正文摘录"
+                  />
+                  <textarea
+                    v-model="editAuthorIssue"
+                    rows="3"
+                    required
+                    placeholder="输入你的修改意见…"
+                    aria-label="编辑批注修改意见"
+                    @keydown.ctrl.enter.prevent="saveAuthorEdit(currentCard)"
+                    @keydown.meta.enter.prevent="saveAuthorEdit(currentCard)"
+                  />
+                  <div class="v2-ann-inline-actions">
+                    <button
+                      type="submit"
+                      class="primary v2-mini-btn v2-nowrap-btn"
+                      :disabled="savingAuthorEdit || !editAuthorIssue.trim()"
+                    >
+                      保存修改
+                    </button>
+                    <button
+                      type="button"
+                      class="v2-mini-btn v2-nowrap-btn"
+                      @click.stop="cancelAuthorEdit"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </form>
+
+                <template v-else>
+                  <div class="v2-ann-issue">{{ currentCard.issue }}</div>
+                  <div v-if="currentCard.evidence" class="v2-ann-evidence">
+                    <strong>依据：</strong>{{ currentCard.evidence }}
+                  </div>
+                  <div v-if="currentCard.suggestion" class="v2-ann-suggestion">
+                    <strong>建议：</strong>{{ currentCard.suggestion }}
+                  </div>
+                  <div v-if="currentCard.authorNote" class="v2-ann-author-note">
+                    作者追注：{{ currentCard.authorNote }}
+                  </div>
+                </template>
 
                 <!-- Inline append authorNote form -->
                 <form
@@ -929,7 +1058,10 @@ function onGraphFailed(g: WorkflowGraph) {
                 </form>
 
                 <!-- Mobile spacious touch action buttons -->
-                <div v-else-if="!readonly && currentCard.status !== 'resolved'" class="v2-ann-actions v2-ann-actions-mobile">
+                <div
+                  v-else-if="!readonly && editingAuthorId !== currentCard.id && currentCard.status !== 'resolved'"
+                  class="v2-ann-actions v2-ann-actions-mobile"
+                >
                   <template v-if="currentCard.source !== 'author'">
                     <button
                       type="button"
@@ -956,7 +1088,14 @@ function onGraphFailed(g: WorkflowGraph) {
                     </button>
                   </template>
                   <template v-else>
-                    <span class="v2-muted">已自动纳入待修改队列（最高优先）</span>
+                    <button
+                      type="button"
+                      class="v2-mini-btn v2-nowrap-btn v2-ann-edit-btn"
+                      @click.stop="openAuthorEdit(currentCard)"
+                    >
+                      <UiIcon name="edit" />编辑批注
+                    </button>
+                    <span class="v2-muted">已纳入待修改队列（最高优先）</span>
                   </template>
                 </div>
               </article>
@@ -1030,7 +1169,7 @@ function onGraphFailed(g: WorkflowGraph) {
             </div>
 
             <button
-              v-if="ann.quote"
+              v-if="ann.quote && editingAuthorId !== ann.id"
               type="button"
               class="v2-ann-quote"
               title="点击定位到正文原句"
@@ -1039,10 +1178,52 @@ function onGraphFailed(g: WorkflowGraph) {
               「{{ ann.quote }}」
             </button>
 
-            <div class="v2-ann-issue">{{ ann.issue }}</div>
-            <div v-if="ann.evidence" class="v2-ann-evidence">依据：{{ ann.evidence }}</div>
-            <div v-if="ann.suggestion" class="v2-ann-suggestion">建议：{{ ann.suggestion }}</div>
-            <div v-if="ann.authorNote" class="v2-ann-author-note">作者追注：{{ ann.authorNote }}</div>
+            <!-- Inline edit author annotation form (Desktop / List) -->
+            <form
+              v-if="editingAuthorId === ann.id"
+              class="v2-ann-inline-form"
+              @click.stop
+              @submit.prevent="saveAuthorEdit(ann)"
+            >
+              <input
+                v-model="editAuthorQuote"
+                type="text"
+                placeholder="可选：正文摘录片段（留空为整章级批注）"
+                aria-label="编辑正文摘录"
+              />
+              <textarea
+                v-model="editAuthorIssue"
+                rows="3"
+                required
+                placeholder="输入你的修改意见…"
+                aria-label="编辑批注修改意见"
+                @keydown.ctrl.enter.prevent="saveAuthorEdit(ann)"
+                @keydown.meta.enter.prevent="saveAuthorEdit(ann)"
+              />
+              <div class="v2-ann-inline-actions">
+                <button
+                  type="submit"
+                  class="primary v2-mini-btn v2-nowrap-btn"
+                  :disabled="savingAuthorEdit || !editAuthorIssue.trim()"
+                >
+                  保存修改
+                </button>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-nowrap-btn"
+                  @click.stop="cancelAuthorEdit"
+                >
+                  取消
+                </button>
+              </div>
+            </form>
+
+            <template v-else>
+              <div class="v2-ann-issue">{{ ann.issue }}</div>
+              <div v-if="ann.evidence" class="v2-ann-evidence">依据：{{ ann.evidence }}</div>
+              <div v-if="ann.suggestion" class="v2-ann-suggestion">建议：{{ ann.suggestion }}</div>
+              <div v-if="ann.authorNote" class="v2-ann-author-note">作者追注：{{ ann.authorNote }}</div>
+            </template>
 
             <!-- Inline append authorNote form -->
             <form
@@ -1081,7 +1262,10 @@ function onGraphFailed(g: WorkflowGraph) {
             </form>
 
             <!-- Lightweight action buttons -->
-            <div v-else-if="!readonly && ann.status !== 'resolved'" class="v2-ann-actions">
+            <div
+              v-else-if="!readonly && editingAuthorId !== ann.id && ann.status !== 'resolved'"
+              class="v2-ann-actions"
+            >
               <template v-if="ann.source !== 'author'">
                 <button
                   type="button"
@@ -1108,7 +1292,14 @@ function onGraphFailed(g: WorkflowGraph) {
                 </button>
               </template>
               <template v-else>
-                <span class="v2-muted">已自动纳入待修改队列（最高优先）</span>
+                <button
+                  type="button"
+                  class="v2-mini-btn v2-nowrap-btn v2-ann-edit-btn"
+                  @click.stop="openAuthorEdit(ann)"
+                >
+                  <UiIcon name="edit" />编辑
+                </button>
+                <span class="v2-muted">已纳入待修改队列（最高优先）</span>
               </template>
             </div>
           </article>

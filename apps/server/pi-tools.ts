@@ -2,6 +2,11 @@ import type { AgentTool } from './runtime-pi.js'
 import type { Book } from './storage.js'
 import { stripEmpty } from './context.js'
 import {
+  findSuspectedDuplicateGroups,
+  mergeCharacters,
+  mergeLore,
+} from './asset-merger.js'
+import {
   buildAliasMap,
   characterRoles,
   characterStatuses,
@@ -48,6 +53,12 @@ export function describeToolCall(toolName: string, args: unknown): string {
       return `同步章节分镜：${String(a.chapterTitle ?? a.chapterId ?? '当前章')}`
     case 'update_chapter_outline':
       return `更新章节小纲：${String(a.chapterTitle ?? a.chapterId ?? '当前章')}`
+    case 'list_assets':
+      return `盘点全书资产（${a.kind === 'character' ? '人物卡' : a.kind === 'lore' ? '词条百科' : '人物与词条'}）`
+    case 'merge_characters':
+      return `合并人物卡：保留 ${String(a.targetId ?? '')}`
+    case 'merge_lore':
+      return `合并词条百科：保留 ${String(a.targetId ?? '')}`
     case 'dispatch_planner':
       return '派发策划编译分场'
     case 'dispatch_review':
@@ -530,11 +541,276 @@ export function buildChiefTools(
     },
   }
 
+  const listAssetsTool: AgentTool<any> = {
+    name: 'list_assets',
+    label: '盘点全书资产',
+    description:
+      '批量列出全书人物卡和/或词条百科（含 ID、主名、别名、标签、摘要、正史引用数及初步疑似重复分组提示）。如需深度比对某几张疑似重复卡片的全部字段，可传入 ids 与 includeDetails=true 一次拉取详情。',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          enum: ['all', 'character', 'lore'],
+          description: '筛选资产类型：all（默认）| character | lore',
+        },
+        includeDetails: {
+          type: 'boolean',
+          description: '是否返回全部正文设定字段（如外貌、性格、背景、词条详情）。默认 false 返回紧凑总览；配合 ids 使用可一次深度查看若干卡片。',
+        },
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：只返回指定 ID（或主名/词条名）的资产，适合深度比对疑似重复项',
+        },
+      },
+    },
+    execute: async (
+      _id,
+      params: { kind?: 'all' | 'character' | 'lore'; includeDetails?: boolean; ids?: string[] },
+    ) => {
+      const kind = params?.kind ?? 'all'
+      const includeDetails = Boolean(params?.includeDetails)
+      const idFilter = Array.isArray(params?.ids)
+        ? new Set(params.ids.map((x) => String(x ?? '').trim()).filter(Boolean))
+        : null
+
+      const out: Record<string, unknown> = {}
+
+      if (kind === 'all' || kind === 'character') {
+        const allChars = book.characters()
+        const allFacts = book.facts().filter((f) => f.status !== 'rejected')
+        const factCountByName = new Map<string, number>()
+        for (const f of allFacts) {
+          const s = f.subject.trim()
+          if (s) factCountByName.set(s, (factCountByName.get(s) ?? 0) + 1)
+        }
+        const filtered = idFilter
+          ? allChars.filter((c) => idFilter.has(c.id) || idFilter.has(c.name.trim()))
+          : allChars
+        out.characterTotal = allChars.length
+        out.characters = filtered.map((c) => {
+          const names = new Set([c.name.trim(), ...c.aliases.map((a) => a.trim())])
+          let factCount = 0
+          for (const n of names) factCount += factCountByName.get(n) ?? 0
+          if (includeDetails) {
+            const { version: _v, _meta: _m, ...rest } = c
+            return { ...stripEmpty(rest as any), id: c.id, factCount }
+          }
+          const detailChars =
+            c.identity.length +
+            c.appearance.length +
+            c.personality.length +
+            c.motivation.length +
+            c.relationships.length +
+            c.background.length +
+            c.customFields.reduce((acc, f) => acc + f.label.length + f.value.length, 0)
+          return stripEmpty({
+            id: c.id,
+            name: c.name,
+            aliases: c.aliases,
+            role: c.role,
+            status: c.status,
+            faction: c.faction,
+            tags: c.tags,
+            identity: c.identity.slice(0, 120),
+            detailChars,
+            customFieldCount: c.customFields.length,
+            factCount,
+          })
+        })
+        if (!idFilter) {
+          out.suspectedDuplicateCharacters = findSuspectedDuplicateGroups(
+            allChars.map((c) => ({ id: c.id, primaryName: c.name, aliases: c.aliases })),
+          )
+        }
+      }
+
+      if (kind === 'all' || kind === 'lore') {
+        const allLore = book.lore()
+        const filtered = idFilter
+          ? allLore.filter((l) => idFilter.has(l.id) || idFilter.has(l.title.trim()))
+          : allLore
+        out.loreTotal = allLore.length
+        out.lore = filtered.map((l) => {
+          if (includeDetails) {
+            const { version: _v, _meta: _m, ...rest } = l
+            return { ...stripEmpty(rest as any), id: l.id }
+          }
+          return stripEmpty({
+            id: l.id,
+            title: l.title,
+            category: l.category,
+            visibility: l.visibility,
+            aliases: l.aliases,
+            tags: l.tags,
+            relatedCharacters: l.relatedCharacters,
+            summary: l.summary.slice(0, 140),
+            contentChars: l.content.length,
+          })
+        })
+        if (!idFilter) {
+          out.suspectedDuplicateLore = findSuspectedDuplicateGroups(
+            allLore.map((l) => ({ id: l.id, primaryName: l.title, aliases: l.aliases })),
+          )
+        }
+      }
+
+      return textResult(out)
+    },
+  }
+
+  const mergeCharactersTool: AgentTool<any> = {
+    name: 'merge_characters',
+    label: '合并重复人物卡',
+    description:
+      '将一张或多张重复的人物卡深度合并到指定主卡，并删除被合并的冗余卡片。旧名称会自动收编到主卡别名列表，默认同步规范正史（facts）主体与其他词条的关联人物名，且写入可一键撤销的审计日志。须在深度评估并获得作者同意后调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetId: { type: 'string', description: '要保留的主人物卡 ID（或精确主名）' },
+        sourceIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '要合并进主卡并删除的重复人物卡 ID（或精确主名）列表，至少 1 项',
+        },
+        mergedProfile: {
+          type: 'object',
+          description: '可选：主编深度融合后的完整字段（仅填写需要更新/融合的字段；未填字段会自动无损合并）',
+          properties: {
+            name: { type: 'string', description: '最终保留的主名' },
+            aliases: { type: 'array', items: { type: 'string' }, description: '额外补充的别名' },
+            role: { type: 'string', enum: [...characterRoles] },
+            faction: { type: 'string' },
+            status: { type: 'string', enum: [...characterStatuses] },
+            tags: { type: 'array', items: { type: 'string' } },
+            identity: { type: 'string' },
+            appearance: { type: 'string' },
+            personality: { type: 'string' },
+            motivation: { type: 'string' },
+            relationships: { type: 'string' },
+            background: { type: 'string', description: '私密背景与幕后秘密（严守隔离）' },
+            customFields: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  value: { type: 'string' },
+                  visibility: { type: 'string', enum: ['public', 'secret'] },
+                },
+                required: ['label'],
+              },
+            },
+          },
+        },
+        syncReferences: {
+          type: 'boolean',
+          description: '是否同步把历史正史（facts）中的旧 subject 与词条中的 relatedCharacters 统一改成主名，默认 true',
+        },
+        reason: { type: 'string', description: '合并理由与融合摘要' },
+      },
+      required: ['targetId', 'sourceIds'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      try {
+        const res = mergeCharacters(book, {
+          targetId: String(params.targetId ?? ''),
+          sourceIds: Array.isArray(params.sourceIds) ? params.sourceIds.map(String) : [],
+          mergedProfile:
+            params.mergedProfile && typeof params.mergedProfile === 'object'
+              ? (params.mergedProfile as Record<string, unknown>)
+              : undefined,
+          syncReferences: params.syncReferences !== false,
+          reason: typeof params.reason === 'string' ? params.reason : undefined,
+        })
+        callbacks.onAction({
+          type: 'characters_merged',
+          targetId: res.targetId,
+          finalName: res.finalName,
+          absorbedNames: res.absorbedNames,
+          syncedFactCount: res.syncedFactCount,
+          syncedLoreCount: res.syncedLoreCount,
+          auditLogId: res.auditLogId,
+        })
+        return textResult({ ok: true, ...res })
+      } catch (err) {
+        return textResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  }
+
+  const mergeLoreTool: AgentTool<any> = {
+    name: 'merge_lore',
+    label: '合并重复词条',
+    description:
+      '将一条或多条重复的词条百科深度合并到指定主词条，并删除被合并的冗余词条。旧词条名会自动收编为别名/触发词，默认保留最高信息保护级别（secret），并写入可一键撤销的审计日志。须在深度评估并获得作者同意后调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetId: { type: 'string', description: '要保留的主词条 ID（或精确词条名）' },
+        sourceIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '要合并进主词条并删除的重复词条 ID（或精确词条名）列表，至少 1 项',
+        },
+        mergedEntry: {
+          type: 'object',
+          description: '可选：主编深度融合后的完整词条字段（未填字段会自动无损合并）',
+          properties: {
+            title: { type: 'string', description: '最终保留的主词条名' },
+            category: { type: 'string', enum: [...loreCategories] },
+            aliases: { type: 'array', items: { type: 'string' } },
+            tags: { type: 'array', items: { type: 'string' } },
+            summary: { type: 'string' },
+            content: { type: 'string' },
+            relatedCharacters: { type: 'array', items: { type: 'string' } },
+            visibility: { type: 'string', enum: ['public', 'secret'] },
+          },
+        },
+        reason: { type: 'string', description: '合并理由与融合摘要' },
+      },
+      required: ['targetId', 'sourceIds'],
+    },
+    execute: async (_id, params: Record<string, unknown>) => {
+      try {
+        const res = mergeLore(book, {
+          targetId: String(params.targetId ?? ''),
+          sourceIds: Array.isArray(params.sourceIds) ? params.sourceIds.map(String) : [],
+          mergedEntry:
+            params.mergedEntry && typeof params.mergedEntry === 'object'
+              ? (params.mergedEntry as Record<string, unknown>)
+              : undefined,
+          reason: typeof params.reason === 'string' ? params.reason : undefined,
+        })
+        callbacks.onAction({
+          type: 'lore_merged',
+          targetId: res.targetId,
+          finalTitle: res.finalTitle,
+          absorbedTitles: res.absorbedTitles,
+          auditLogId: res.auditLogId,
+        })
+        return textResult({ ok: true, ...res })
+      } catch (err) {
+        return textResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  }
+
   const tools: AgentTool<any>[] = [
     upsertDecisionTool,
     getStoryboardsTool,
     syncStoryboardTool,
     updateOutlineTool,
+    listAssetsTool,
+    mergeCharactersTool,
+    mergeLoreTool,
   ]
 
   if (callbacks.dispatchReview) {

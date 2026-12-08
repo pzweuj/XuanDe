@@ -2543,7 +2543,7 @@ export class Book {
     revision?: string
     assetKind: 'character' | 'lore' | 'fact'
     assetId: string
-    action: 'create' | 'update'
+    action: 'create' | 'update' | 'merge'
     before: Record<string, unknown> | null
     after: Record<string, unknown> | null
     chapterTitle?: string

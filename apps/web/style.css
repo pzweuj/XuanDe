@@ -1889,6 +1889,64 @@ small,
   grid-template-columns: clamp(148px, 13.5vw, 212px) minmax(0, 1fr);
   gap: clamp(16px, 2vw, 34px);
 }
+.notes-workspace.has-chief-panel {
+  grid-template-columns: clamp(140px, 12vw, 196px) minmax(0, 1fr) clamp(340px, 28vw, 430px);
+  gap: clamp(14px, 1.6vw, 24px);
+  align-items: start;
+}
+.asset-chief-pane {
+  position: sticky;
+  top: 12px;
+  height: calc(100dvh - 116px);
+  min-height: 460px;
+  display: flex;
+  flex-direction: column;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+.asset-chief-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-tint, var(--field));
+}
+.asset-chief-head-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.asset-chief-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.asset-chief-body .v2-chief-chat {
+  flex: 1;
+  min-height: 0;
+}
+@media (max-width: 1120px) {
+  .notes-workspace.has-chief-panel {
+    grid-template-columns: clamp(148px, 13.5vw, 212px) minmax(0, 1fr);
+  }
+  .asset-chief-pane {
+    position: fixed;
+    top: 56px;
+    right: 12px;
+    bottom: 12px;
+    width: min(420px, calc(100vw - 24px));
+    height: auto;
+    z-index: 60;
+    box-shadow: 0 18px 48px rgba(15, 23, 42, 0.24);
+  }
+}
 .notes-sections {
   display: grid;
   align-content: start;
@@ -2016,7 +2074,8 @@ small,
     padding: 12px;
     font-size: 13px;
   }
-  .notes-workspace {
+  .notes-workspace,
+  .notes-workspace.has-chief-panel {
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
@@ -3559,13 +3618,19 @@ summary {
 .v2-ann-actions .v2-ann-dismiss-btn {
   flex: 0.7 1 0;
 }
+.v2-ann-actions .v2-ann-edit-btn {
+  flex: 0 0 auto;
+  padding-left: 9px;
+  padding-right: 9px;
+}
 .v2-ann-inline-form {
   display: flex;
   flex-direction: column;
   gap: 7px;
   margin-top: 6px;
 }
-.v2-ann-inline-form input {
+.v2-ann-inline-form input,
+.v2-ann-inline-form textarea {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -3573,6 +3638,13 @@ summary {
   border: 1px solid var(--line-input);
   border-radius: 6px;
   font-size: 0.82rem;
+  font-family: inherit;
+  background: var(--sheet);
+  color: var(--ink);
+}
+.v2-ann-inline-form textarea {
+  resize: vertical;
+  line-height: 1.5;
 }
 .v2-ann-inline-actions {
   display: flex;
@@ -5173,7 +5245,8 @@ summary {
   color: #d6d3cb;
 }
 .v2-ar-modal-backdrop[data-paper-theme='night'] .v2-ar-extra-input,
-.v2-ar-modal-backdrop[data-paper-theme='night'] .v2-ann-inline-form input {
+.v2-ar-modal-backdrop[data-paper-theme='night'] .v2-ann-inline-form input,
+.v2-ar-modal-backdrop[data-paper-theme='night'] .v2-ann-inline-form textarea {
   background: #181b20;
   border-color: #3a404b;
   color: #e6e3db;
@@ -6355,7 +6428,8 @@ summary {
     gap: 8px;
     margin-top: 8px;
   }
-  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-form input {
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-form input,
+  .v2-annotation-rail.is-mobile-modal .v2-ann-inline-form textarea {
     width: 100%;
     min-height: 40px;
     padding: 8px 11px;

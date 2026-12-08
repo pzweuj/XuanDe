@@ -465,7 +465,585 @@ export function autoMergeChapterAssets(
 }
 
 /**
- * One-click rollback of a single auto-merged asset change recorded in `asset_audit_log`.
+ * Normalize an asset name/title for fuzzy duplicate detection (strips whitespace,
+ * parenthetical annotations like （少年） / (旧版) / 【隐藏】, and separator punctuation).
+ */
+export function normalizeAssetName(raw: string): string {
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  const withoutParens = s
+    .replace(/[（(【\[][^）)\]】]{1,24}[）)\]】]/g, '')
+    .trim()
+  const base = withoutParens || s
+  return base
+    .replace(/[\s·•・—–\-_：:、,，.。/\\|'"“”‘’「」『』《》〈〉]+/g, '')
+    .toLowerCase()
+}
+
+function charBigrams(s: string): Set<string> {
+  const out = new Set<string>()
+  if (s.length < 2) {
+    if (s) out.add(s)
+    return out
+  }
+  for (let i = 0; i < s.length - 1; i++) {
+    out.add(s.slice(i, i + 2))
+  }
+  return out
+}
+
+function bigramDice(a: string, b: string): number {
+  if (!a || !b) return 0
+  if (a === b) return 1
+  if (a.length < 2 || b.length < 2) return 0
+  const sa = charBigrams(a)
+  const sb = charBigrams(b)
+  let inter = 0
+  for (const g of sa) {
+    if (sb.has(g)) inter++
+  }
+  return (2 * inter) / (sa.size + sb.size)
+}
+
+export interface SuspectedDuplicateGroup {
+  ids: string[]
+  names: string[]
+  reason: string
+}
+
+/**
+ * Compute lightweight lexical/alias similarity hints across existing assets so the Chief Agent
+ * never overlooks subtle duplicates even in books with 100+ characters or lore entries.
+ */
+export function findSuspectedDuplicateGroups(
+  items: Array<{ id: string; primaryName: string; aliases: string[] }>,
+): SuspectedDuplicateGroup[] {
+  if (items.length < 2) return []
+  const normalizedSets = items.map((item) => {
+    const norms = new Set<string>()
+    for (const raw of [item.primaryName, ...(item.aliases ?? [])]) {
+      const n = normalizeAssetName(raw)
+      if (n) norms.add(n)
+    }
+    return {
+      primaryNorm: normalizeAssetName(item.primaryName),
+      norms,
+    }
+  })
+
+  const parent = items.map((_, i) => i)
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    }
+    return x
+  }
+  const union = (a: number, b: number) => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) parent[rb] = ra
+  }
+
+  const pairReasons = new Map<number, Set<string>>()
+  const addReason = (root: number, reason: string) => {
+    let set = pairReasons.get(root)
+    if (!set) {
+      set = new Set()
+      pairReasons.set(root, set)
+    }
+    set.add(reason)
+  }
+
+  const edges: Array<[number, number, string]> = []
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = normalizedSets[i]
+      const b = normalizedSets[j]
+      let reason = ''
+      for (const na of a.norms) {
+        if (b.norms.has(na)) {
+          reason = '规范化名称或别名重合'
+          break
+        }
+      }
+      if (!reason && a.primaryNorm && b.primaryNorm) {
+        const shorter = a.primaryNorm.length <= b.primaryNorm.length ? a.primaryNorm : b.primaryNorm
+        const longer = a.primaryNorm.length <= b.primaryNorm.length ? b.primaryNorm : a.primaryNorm
+        if (shorter.length >= 2 && longer.includes(shorter) && shorter.length / longer.length >= 0.5) {
+          reason = '名称存在包含/微调关系'
+        } else if (shorter.length >= 2 && bigramDice(a.primaryNorm, b.primaryNorm) >= 0.55) {
+          reason = '名称高度相似'
+        }
+      }
+      if (reason) {
+        union(i, j)
+        edges.push([i, j, reason])
+      }
+    }
+  }
+
+  for (const [i, , reason] of edges) {
+    addReason(find(i), reason)
+  }
+
+  const clusters = new Map<number, number[]>()
+  for (let i = 0; i < items.length; i++) {
+    const r = find(i)
+    const list = clusters.get(r) ?? []
+    list.push(i)
+    clusters.set(r, list)
+  }
+
+  const groups: SuspectedDuplicateGroup[] = []
+  for (const [root, idxs] of clusters) {
+    if (idxs.length < 2) continue
+    groups.push({
+      ids: idxs.map((i) => items[i].id),
+      names: idxs.map((i) => items[i].primaryName),
+      reason: [...(pairReasons.get(root) ?? [])].join(' / ') || '名称相似',
+    })
+  }
+  return groups
+}
+
+function mergeDistinctText(parts: string[], maxLen: number): string {
+  const unique: string[] = []
+  for (const raw of parts) {
+    const t = raw.trim()
+    if (!t) continue
+    if (unique.some((u) => u === t || u.includes(t))) continue
+    const replacedIdx = unique.findIndex((u) => t.includes(u))
+    if (replacedIdx >= 0) unique[replacedIdx] = t
+    else unique.push(t)
+  }
+  return unique.join('\n').slice(0, maxLen)
+}
+
+export interface MergeCharactersInput {
+  targetId: string
+  sourceIds: string[]
+  mergedProfile?: Record<string, unknown>
+  syncReferences?: boolean
+  reason?: string
+}
+
+export interface MergeCharactersResult {
+  targetId: string
+  finalName: string
+  absorbedIds: string[]
+  absorbedNames: string[]
+  aliases: string[]
+  syncedLoreCount: number
+  syncedFactCount: number
+  auditLogId: string
+}
+
+/**
+ * Deeply merge one or more duplicate character cards into a primary target character card,
+ * preserving aliases, fusing fields without loss, optionally syncing lore/facts references,
+ * and recording a full reversible audit log entry.
+ */
+export function mergeCharacters(book: Book, input: MergeCharactersInput): MergeCharactersResult {
+  const allCards = book.characters()
+  const findCard = (key: string) => {
+    const q = String(key ?? '').trim()
+    if (!q) return undefined
+    return allCards.find((c) => c.id === q) ?? allCards.find((c) => c.name.trim() === q)
+  }
+
+  const target = findCard(input.targetId)
+  if (!target) fail(404, `未找到要保留的主人物卡「${input.targetId}」`)
+
+  const sourceMap = new Map<string, (typeof allCards)[number]>()
+  for (const rawKey of input.sourceIds ?? []) {
+    const hit = findCard(rawKey)
+    if (!hit) fail(404, `未找到要合并的重复人物卡「${rawKey}」`)
+    if (hit.id === target.id) continue
+    sourceMap.set(hit.id, hit)
+  }
+  const sources = [...sourceMap.values()]
+  if (!sources.length) fail(400, '至少需要指定 1 张不同于主卡的重复人物卡进行合并')
+
+  const patch =
+    input.mergedProfile && typeof input.mergedProfile === 'object'
+      ? normalizeProposalData('character', input.mergedProfile, true)
+      : {}
+
+  const finalName =
+    typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim() : target.name.trim()
+
+  const rawAliases = [
+    ...target.aliases,
+    ...(target.name.trim() !== finalName ? [target.name.trim()] : []),
+    ...sources.flatMap((s) => [s.name.trim(), ...s.aliases]),
+    ...(Array.isArray(patch.aliases) ? patch.aliases.map(String) : []),
+  ]
+    .map((a) => a.trim())
+    .filter((a) => a && a !== finalName)
+  const finalAliases = [...new Set(rawAliases)].slice(0, 20)
+
+  const rawTags = [
+    ...target.tags,
+    ...sources.flatMap((s) => s.tags),
+    ...(Array.isArray(patch.tags) ? patch.tags.map(String) : []),
+  ]
+    .map((t) => t.trim())
+    .filter(Boolean)
+  const finalTags = [...new Set(rawTags)].slice(0, 20)
+
+  const rolePriority: Record<CharacterProfile['role'], number> = {
+    protagonist: 0,
+    antagonist: 1,
+    major: 2,
+    supporting: 3,
+    other: 4,
+  }
+  const bestRole = [target.role, ...sources.map((s) => s.role)].sort(
+    (a, b) => rolePriority[a] - rolePriority[b],
+  )[0]
+  const finalRole = (typeof patch.role === 'string' ? patch.role : bestRole) as CharacterProfile['role']
+
+  const finalStatus = (
+    typeof patch.status === 'string' ? patch.status : target.status
+  ) as CharacterProfile['status']
+
+  const finalFaction =
+    (typeof patch.faction === 'string' && patch.faction.trim()) ||
+    target.faction.trim() ||
+    sources.find((s) => s.faction.trim())?.faction.trim() ||
+    ''
+
+  const fuseField = (field: 'identity' | 'appearance' | 'personality' | 'motivation' | 'relationships' | 'background', maxLen: number) => {
+    const override = typeof patch[field] === 'string' ? (patch[field] as string).trim() : ''
+    if (override) return override.slice(0, maxLen)
+    return mergeDistinctText([target[field], ...sources.map((s) => s[field])], maxLen)
+  }
+
+  let mergedCustom = [...target.customFields]
+  for (const src of sources) {
+    mergedCustom = mergeCharacterCustomFields(mergedCustom, src.customFields, false)
+  }
+  if (Array.isArray(patch.customFields) && patch.customFields.length) {
+    mergedCustom = mergeCharacterCustomFields(
+      mergedCustom,
+      patch.customFields as CharacterCustomField[],
+      true,
+    )
+  }
+
+  const manualFields = new Set<string>([
+    ...(target._meta?.manualFields ?? []),
+    ...sources.flatMap((s) => s._meta?.manualFields ?? []),
+  ])
+
+  const now = Date.now()
+  const { id: targetId, version: targetVersion, ...beforeTarget } = target
+  const nextProfile = characterSchema.parse({
+    name: finalName,
+    aliases: finalAliases,
+    role: finalRole,
+    faction: finalFaction.slice(0, 240),
+    status: finalStatus,
+    tags: finalTags,
+    identity: fuseField('identity', 1000),
+    appearance: fuseField('appearance', 12000),
+    personality: fuseField('personality', 12000),
+    motivation: fuseField('motivation', 12000),
+    relationships: fuseField('relationships', 12000),
+    background: fuseField('background', 20000),
+    customFields: mergedCustom,
+    _meta: {
+      ...(target._meta ?? { manualFields: [] }),
+      manualFields: [...manualFields].slice(0, 40),
+      lastAutoUpdatedAt: now,
+    },
+  })
+
+  book.saveCharacter(targetId, nextProfile, targetVersion, { trackManual: false })
+
+  const removedSnapshots = sources.map((src) => {
+    const { id: srcId, version: _v, ...profile } = src
+    return { id: srcId, profile }
+  })
+  for (const src of sources) {
+    book.deleteCharacter(src.id)
+  }
+
+  // Re-point any pending proposals targeting absorbed character IDs
+  const repointStmt = book.db.prepare(
+    "UPDATE asset_proposals SET target_id=? WHERE kind='character' AND status='pending' AND target_id=?",
+  )
+  for (const src of sources) {
+    repointStmt.run(targetId, src.id)
+  }
+
+  const syncedLore: Array<{ loreId: string; prevRelated: string[] }> = []
+  const syncedFacts: Array<{ factId: string; prevSubject: string }> = []
+
+  if (input.syncReferences !== false) {
+    const oldNames = new Set<string>(
+      [
+        ...(target.name.trim() !== finalName ? [target.name.trim()] : []),
+        ...sources.map((s) => s.name.trim()),
+      ].filter((n) => n && n !== finalName),
+    )
+
+    if (oldNames.size > 0) {
+      // 1. Update lore.relatedCharacters
+      for (const entry of book.lore()) {
+        if (!entry.relatedCharacters.some((rc) => oldNames.has(rc.trim()))) continue
+        const nextRelated = [
+          ...new Set(
+            entry.relatedCharacters.map((rc) => (oldNames.has(rc.trim()) ? finalName : rc.trim())),
+          ),
+        ]
+          .filter(Boolean)
+          .slice(0, 30)
+        if (!equal(nextRelated, entry.relatedCharacters)) {
+          const { id: loreId, version: loreVer, ...loreFields } = entry
+          syncedLore.push({ loreId, prevRelated: [...entry.relatedCharacters] })
+          book.saveLore(
+            loreId,
+            loreSchema.parse({ ...loreFields, relatedCharacters: nextRelated }),
+            loreVer,
+            { trackManual: false },
+          )
+        }
+      }
+
+      // 2. Update facts.subject in SQLite
+      const factRows = book.db.prepare('SELECT id, data FROM facts').all() as Array<{
+        id: string
+        data: string
+      }>
+      const updateFactStmt = book.db.prepare('UPDATE facts SET data=? WHERE id=?')
+      transaction(book.db, () => {
+        for (const row of factRows) {
+          try {
+            const parsed = JSON.parse(String(row.data)) as Record<string, unknown>
+            const subj = typeof parsed.subject === 'string' ? parsed.subject.trim() : ''
+            if (subj && oldNames.has(subj)) {
+              syncedFacts.push({ factId: String(row.id), prevSubject: subj })
+              parsed.subject = finalName
+              updateFactStmt.run(JSON.stringify(parsed), String(row.id))
+            }
+          } catch {
+            // ignore malformed historical row
+          }
+        }
+      })
+    }
+  }
+
+  const absorbedNames = sources.map((s) => s.name)
+  const auditLog = book.addAuditLog({
+    chapter: '',
+    revision: 'chief_merge',
+    assetKind: 'character',
+    assetId: targetId,
+    action: 'merge',
+    before: {
+      target: beforeTarget as unknown as Record<string, unknown>,
+      removed: removedSnapshots,
+      syncedLore,
+      syncedFacts,
+    },
+    after: {
+      ...(nextProfile as unknown as Record<string, unknown>),
+      mergedFrom: absorbedNames,
+      ...(input.reason?.trim() ? { mergeReason: input.reason.trim() } : {}),
+    },
+    chapterTitle: '主编资产合并',
+  })
+
+  return {
+    targetId,
+    finalName,
+    absorbedIds: sources.map((s) => s.id),
+    absorbedNames,
+    aliases: finalAliases,
+    syncedLoreCount: syncedLore.length,
+    syncedFactCount: syncedFacts.length,
+    auditLogId: auditLog.id,
+  }
+}
+
+export interface MergeLoreInput {
+  targetId: string
+  sourceIds: string[]
+  mergedEntry?: Record<string, unknown>
+  reason?: string
+}
+
+export interface MergeLoreResult {
+  targetId: string
+  finalTitle: string
+  absorbedIds: string[]
+  absorbedTitles: string[]
+  aliases: string[]
+  auditLogId: string
+}
+
+/**
+ * Deeply merge one or more duplicate lore entries into a primary target lore entry,
+ * preserving secret visibility boundaries, absorbing old titles as aliases,
+ * and recording a full reversible audit log entry.
+ */
+export function mergeLore(book: Book, input: MergeLoreInput): MergeLoreResult {
+  const allEntries = book.lore()
+  const findEntry = (key: string) => {
+    const q = String(key ?? '').trim()
+    if (!q) return undefined
+    return allEntries.find((l) => l.id === q) ?? allEntries.find((l) => l.title.trim() === q)
+  }
+
+  const target = findEntry(input.targetId)
+  if (!target) fail(404, `未找到要保留的主词条「${input.targetId}」`)
+
+  const sourceMap = new Map<string, (typeof allEntries)[number]>()
+  for (const rawKey of input.sourceIds ?? []) {
+    const hit = findEntry(rawKey)
+    if (!hit) fail(404, `未找到要合并的重复词条「${rawKey}」`)
+    if (hit.id === target.id) continue
+    sourceMap.set(hit.id, hit)
+  }
+  const sources = [...sourceMap.values()]
+  if (!sources.length) fail(400, '至少需要指定 1 条不同于主词条的重复词条进行合并')
+
+  const patch =
+    input.mergedEntry && typeof input.mergedEntry === 'object'
+      ? normalizeProposalData('lore', input.mergedEntry, true)
+      : {}
+
+  const finalTitle =
+    typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : target.title.trim()
+
+  const rawAliases = [
+    ...target.aliases,
+    ...(target.title.trim() !== finalTitle ? [target.title.trim()] : []),
+    ...sources.flatMap((s) => [s.title.trim(), ...s.aliases]),
+    ...(Array.isArray(patch.aliases) ? patch.aliases.map(String) : []),
+  ]
+    .map((a) => a.trim())
+    .filter((a) => a && a !== finalTitle)
+  const finalAliases = [...new Set(rawAliases)].slice(0, 20)
+
+  const rawTags = [
+    ...target.tags,
+    ...sources.flatMap((s) => s.tags),
+    ...(Array.isArray(patch.tags) ? patch.tags.map(String) : []),
+  ]
+    .map((t) => t.trim())
+    .filter(Boolean)
+  const finalTags = [...new Set(rawTags)].slice(0, 20)
+
+  const rawRelated = [
+    ...target.relatedCharacters,
+    ...sources.flatMap((s) => s.relatedCharacters),
+    ...(Array.isArray(patch.relatedCharacters) ? patch.relatedCharacters.map(String) : []),
+  ]
+    .map((r) => r.trim())
+    .filter(Boolean)
+  const finalRelated = [...new Set(rawRelated)].slice(0, 30)
+
+  const defaultCategory =
+    target.category !== 'other'
+      ? target.category
+      : (sources.find((s) => s.category !== 'other')?.category ?? 'other')
+  const finalCategory = (
+    typeof patch.category === 'string' ? patch.category : defaultCategory
+  ) as LoreProfile['category']
+
+  // Security-preserving default: if any merged entry is secret and caller did not explicitly override, keep secret
+  const anySecret = target.visibility === 'secret' || sources.some((s) => s.visibility === 'secret')
+  const finalVisibility = (
+    typeof patch.visibility === 'string'
+      ? patch.visibility
+      : anySecret
+        ? 'secret'
+        : target.visibility
+  ) as LoreProfile['visibility']
+
+  const finalSummary =
+    (typeof patch.summary === 'string' && patch.summary.trim().slice(0, 1000)) ||
+    mergeDistinctText([target.summary, ...sources.map((s) => s.summary)], 1000)
+
+  const finalContent =
+    (typeof patch.content === 'string' && patch.content.trim().slice(0, 30000)) ||
+    mergeDistinctText([target.content, ...sources.map((s) => s.content)], 30000)
+
+  const manualFields = new Set<string>([
+    ...(target._meta?.manualFields ?? []),
+    ...sources.flatMap((s) => s._meta?.manualFields ?? []),
+  ])
+
+  const now = Date.now()
+  const { id: targetId, version: targetVersion, ...beforeTarget } = target
+  const nextEntry = loreSchema.parse({
+    title: finalTitle,
+    category: finalCategory,
+    aliases: finalAliases,
+    tags: finalTags,
+    summary: finalSummary,
+    content: finalContent,
+    relatedCharacters: finalRelated,
+    visibility: finalVisibility,
+    _meta: {
+      ...(target._meta ?? { manualFields: [] }),
+      manualFields: [...manualFields].slice(0, 40),
+      lastAutoUpdatedAt: now,
+    },
+  })
+
+  book.saveLore(targetId, nextEntry, targetVersion, { trackManual: false })
+
+  const removedSnapshots = sources.map((src) => {
+    const { id: srcId, version: _v, ...profile } = src
+    return { id: srcId, profile }
+  })
+  for (const src of sources) {
+    book.deleteLore(src.id)
+  }
+
+  const repointStmt = book.db.prepare(
+    "UPDATE asset_proposals SET target_id=? WHERE kind='lore' AND status='pending' AND target_id=?",
+  )
+  for (const src of sources) {
+    repointStmt.run(targetId, src.id)
+  }
+
+  const absorbedTitles = sources.map((s) => s.title)
+  const auditLog = book.addAuditLog({
+    chapter: '',
+    revision: 'chief_merge',
+    assetKind: 'lore',
+    assetId: targetId,
+    action: 'merge',
+    before: {
+      target: beforeTarget as unknown as Record<string, unknown>,
+      removed: removedSnapshots,
+    },
+    after: {
+      ...(nextEntry as unknown as Record<string, unknown>),
+      mergedFrom: absorbedTitles,
+      ...(input.reason?.trim() ? { mergeReason: input.reason.trim() } : {}),
+    },
+    chapterTitle: '主编资产合并',
+  })
+
+  return {
+    targetId,
+    finalTitle,
+    absorbedIds: sources.map((s) => s.id),
+    absorbedTitles,
+    aliases: finalAliases,
+    auditLogId: auditLog.id,
+  }
+}
+
+/**
+ * One-click rollback of a single auto-merged or chief-merged asset change recorded in `asset_audit_log`.
  */
 export function revertAuditLog(book: Book, logId: string): AssetAuditLogRecord {
   uid.parse(logId)
@@ -486,6 +1064,105 @@ export function revertAuditLog(book: Book, logId: string): AssetAuditLogRecord {
       book.updateFact(log.assetId, { status: 'rejected' })
       restored.push('status')
     } else preserved.push('正史记录')
+  } else if (log.action === 'merge') {
+    const character = log.assetKind === 'character'
+    const beforeObj = (log.before ?? {}) as {
+      target?: Record<string, unknown>
+      removed?: Array<{ id: string; profile: Record<string, unknown> }>
+      syncedLore?: Array<{ loreId: string; prevRelated: string[] }>
+      syncedFacts?: Array<{ factId: string; prevSubject: string }>
+    }
+
+    // 1. Restore primary target card
+    const current = character
+      ? book.characters().find((c) => c.id === log.assetId)
+      : book.lore().find((l) => l.id === log.assetId)
+    if (current && beforeObj.target) {
+      const { id: assetId, version, ...profile } = current
+      const fields: Record<string, unknown> = { ...profile }
+      let targetChanged = false
+      for (const key of Object.keys(beforeObj.target)) {
+        if (key === '_meta' || equal(beforeObj.target[key], after[key])) continue
+        if (!equal(fields[key], after[key])) {
+          preserved.push(key)
+          continue
+        }
+        fields[key] = beforeObj.target[key]
+        restored.push(key)
+        targetChanged = true
+      }
+      if (targetChanged) {
+        if (character) book.saveCharacter(assetId, characterSchema.parse(fields), version, { trackManual: false })
+        else book.saveLore(assetId, loreSchema.parse(fields), version, { trackManual: false })
+      }
+    } else if (!current) {
+      preserved.push('主资产已删除')
+    }
+
+    // 2. Recreate removed duplicate cards
+    const existingIds = new Set(
+      character ? book.characters().map((c) => c.id) : book.lore().map((l) => l.id),
+    )
+    let recreatedCount = 0
+    for (const item of beforeObj.removed ?? []) {
+      if (!item?.id || !item?.profile || existingIds.has(item.id)) continue
+      try {
+        if (character) {
+          book.saveCharacter(item.id, characterSchema.parse(item.profile), '', { trackManual: false })
+        } else {
+          book.saveLore(item.id, loreSchema.parse(item.profile), '', { trackManual: false })
+        }
+        recreatedCount++
+      } catch {
+        preserved.push(String(item.profile.name ?? item.profile.title ?? item.id))
+      }
+    }
+    if (recreatedCount > 0) {
+      restored.push(`已还原 ${recreatedCount} 张被合并卡片`)
+    }
+
+    // 3. Restore synced lore.relatedCharacters
+    if (Array.isArray(beforeObj.syncedLore) && beforeObj.syncedLore.length) {
+      const loreMap = new Map(book.lore().map((l) => [l.id, l]))
+      let restoredLoreRefs = 0
+      for (const item of beforeObj.syncedLore) {
+        const entry = loreMap.get(item.loreId)
+        if (!entry) continue
+        const { id: loreId, version: loreVer, ...loreFields } = entry
+        book.saveLore(
+          loreId,
+          loreSchema.parse({ ...loreFields, relatedCharacters: item.prevRelated }),
+          loreVer,
+          { trackManual: false },
+        )
+        restoredLoreRefs++
+      }
+      if (restoredLoreRefs > 0) restored.push('词条关联人物')
+    }
+
+    // 4. Restore synced facts.subject
+    if (Array.isArray(beforeObj.syncedFacts) && beforeObj.syncedFacts.length) {
+      const selStmt = book.db.prepare('SELECT data FROM facts WHERE id=?')
+      const updStmt = book.db.prepare('UPDATE facts SET data=? WHERE id=?')
+      let restoredFacts = 0
+      transaction(book.db, () => {
+        for (const item of beforeObj.syncedFacts!) {
+          const row = selStmt.get(item.factId) as { data?: string } | undefined
+          if (!row?.data) continue
+          try {
+            const parsed = JSON.parse(String(row.data)) as Record<string, unknown>
+            if (parsed.subject === after.name) {
+              parsed.subject = item.prevSubject
+              updStmt.run(JSON.stringify(parsed), item.factId)
+              restoredFacts++
+            }
+          } catch {
+            // ignore
+          }
+        }
+      })
+      if (restoredFacts > 0) restored.push('正史人物主体')
+    }
   } else {
     const character = log.assetKind === 'character'
     const current = character ? book.characters().find(c => c.id === log.assetId)

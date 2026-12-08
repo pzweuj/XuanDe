@@ -35,6 +35,7 @@ import {
 } from './client'
 import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
+import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import ReviewSelectPane from './ReviewSelectPane.vue'
 import AgentNotificationToast from './AgentNotificationToast.vue'
@@ -95,6 +96,8 @@ const editor = ref<HTMLTextAreaElement>()
 const backdrop = ref<HTMLDivElement>()
 const reviewPaneRef = ref<InstanceType<typeof ReviewSelectPane> | null>(null)
 const panel = ref<InstanceType<typeof Assistant>>()
+const assetChiefOpen = ref(false)
+const assetChiefRef = ref<InstanceType<typeof ChiefChat>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const reviewSelectMode = ref(false)
@@ -2109,6 +2112,43 @@ async function openSearch() {
   changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'search' }))
   showPage('全书检索')
 }
+function closeAssetChief() {
+  assetChiefOpen.value = false
+  panel.value?.refresh()
+}
+
+async function openAssetDedupeChief(focusKind: 'all' | 'character' | 'lore' = 'all') {
+  if (!book.value) return
+  if (bookLocked.value) {
+    notice('当前作品已锁定（只读模式），解锁后可由主编评估合并资产')
+    return
+  }
+  const targetDesc =
+    focusKind === 'character'
+      ? '全书人物卡'
+      : focusKind === 'lore'
+        ? '全书词条百科'
+        : '全书的人物卡与词条百科'
+  const prompt = `请先盘点${targetDesc}，深度评估是否存在因名称微调、别名变化或分批整理导致的重复资产。请按「高置信度重复」和「疑似待确认」分组列出评估报告（写明拟保留主名、将收编的旧名、以及各字段融合要点），等我确认后再调用合并工具落库。`
+  assetChiefOpen.value = true
+  await nextTick()
+  void assetChiefRef.value?.sendPrompt(prompt, 'book')
+}
+
+async function onAssetChiefBookChanged() {
+  await refreshBookOnly()
+  panel.value?.refresh()
+}
+
+watch(
+  () => workPage.value,
+  (nextPage) => {
+    if (nextPage !== '作品设定' && assetChiefOpen.value) {
+      closeAssetChief()
+    }
+  },
+)
+
 async function openOrganizer() {
   if (!book.value) return
   if (bookLocked.value) {
@@ -3509,6 +3549,21 @@ function archiveRange() {
         <header class="work-page-head">
           <h1 ref="pageHeading" tabindex="-1">{{ workPage === '作品设定' && isAssetHubTab ? '文学资产' : workPage }}</h1>
           <div class="actions">
+            <button
+              v-if="workPage === '作品设定' && book && !bookLocked"
+              type="button"
+              :class="{ primary: assetChiefOpen }"
+              title="唤起主编全书对话，深度评估并合并重复的人物卡与词条"
+              @click="
+                assetChiefOpen
+                  ? closeAssetChief()
+                  : openAssetDedupeChief(
+                      noteTab === 'characters' ? 'character' : noteTab === 'lore' ? 'lore' : 'all',
+                    )
+              "
+            >
+              <UiIcon name="layers" />{{ assetChiefOpen ? '收起主编去重' : '主编去重合并' }}
+            </button>
             <button v-if="workPage === '作品设定' && book && !bookLocked" @click="openOrganizer">
               <UiIcon name="spark" />主编收件箱
             </button>
@@ -3597,7 +3652,11 @@ function archiveRange() {
           @open-section="notes"
         />
 
-        <div v-if="workPage === '作品设定' && book" class="notes-workspace">
+        <div
+          v-if="workPage === '作品设定' && book"
+          class="notes-workspace"
+          :class="{ 'has-chief-panel': assetChiefOpen }"
+        >
           <nav aria-label="设定分类" class="notes-sections">
             <span class="nav-subhead">文学资产库</span>
             <button
@@ -3630,6 +3689,7 @@ function archiveRange() {
                 @saved="updateCharacter"
                 @deleted="deleteCharacter"
                 @jump="jumpToChapter"
+                @request-dedupe="openAssetDedupeChief('character')"
               />
               <details v-if="book.notes.characters" class="legacy-notes">
                 <summary>原有人物设定</summary>
@@ -3648,6 +3708,7 @@ function archiveRange() {
               :readonly="bookLocked"
               @saved="updateLore"
               @deleted="deleteLore"
+              @request-dedupe="openAssetDedupeChief('lore')"
             />
 
             <ProposalInbox
@@ -3708,6 +3769,44 @@ function archiveRange() {
               </small>
             </div>
           </div>
+
+          <aside v-if="assetChiefOpen" class="asset-chief-pane" aria-label="主编资产评估与合并">
+            <header class="asset-chief-head">
+              <div class="v2-chief-brand">
+                <span class="v2-chief-dot" aria-hidden="true"></span>
+                <strong>主编 · 资产治理</strong>
+              </div>
+              <div class="asset-chief-head-ops">
+                <button
+                  v-if="!bookLocked"
+                  type="button"
+                  class="v2-mini-btn"
+                  title="重新请主编全库扫描重复人物与词条"
+                  @click="openAssetDedupeChief('all')"
+                >
+                  <UiIcon name="layers" />全库评估
+                </button>
+                <button
+                  type="button"
+                  class="v2-icon-btn"
+                  title="收起主编侧栏"
+                  aria-label="收起主编侧栏"
+                  @click="closeAssetChief"
+                >
+                  <UiIcon name="x" />
+                </button>
+              </div>
+            </header>
+            <div class="asset-chief-body">
+              <ChiefChat
+                ref="assetChiefRef"
+                :key="'asset-chief-' + book.id"
+                :book-id="book.id"
+                :readonly="bookLocked"
+                @book-changed="onAssetChiefBookChanged"
+              />
+            </div>
+          </aside>
         </div>
 
         <template v-if="workPage === '稿件变更' && remote">

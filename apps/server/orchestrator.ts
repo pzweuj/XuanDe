@@ -2399,7 +2399,7 @@ export class Orchestrator {
         content: m.content.slice(0, 1200),
       })),
       authorMessage: input.message.trim(),
-      task: '作为本书全书级主编，请自然、准确地回应作者需求；如需查证前文、写入长期决议、调整小纲或分镜、或按作者明确指示派发复审/重排/起草工作流，请直接调用对应工具，并用简洁清晰的中文向作者汇报结果。',
+      task: '作为本书全书级主编，请自然、准确地回应作者需求；如需查证前文、盘点并评估/合并重复人物或词条资产、写入长期决议、调整小纲或分镜、或按作者明确指示派发复审/重排/起草工作流，请直接调用对应工具，并用简洁清晰的中文向作者汇报结果。',
     }
     if (cid) {
       const ch = book.chapter(cid)
@@ -2454,7 +2454,7 @@ export class Orchestrator {
         callRunId: 'chief_chat:' + authorMessage.id,
         stepLabel: scope === 'chapter' ? '主编本章对话' : '主编全书对话',
         tools: chiefTools,
-        maxTurns: 8,
+        maxTurns: 16,
         allowEmptyWithTools: true,
         delta: callbacks.onDelta,
         onToolDesc: callbacks.onTool,

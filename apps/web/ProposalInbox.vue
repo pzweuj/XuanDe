@@ -313,7 +313,7 @@ async function runCurate() {
         <div class="v2-audit-top">
           <span class="v2-auto-badge">
             {{ log.assetKind === 'character' ? '人物卡' : log.assetKind === 'lore' ? '词条百科' : '正史记录' }} ·
-            {{ log.action === 'create' ? '自动新建' : '自动更新' }}
+            {{ log.action === 'merge' ? '主编合并' : log.action === 'create' ? '自动新建' : '自动更新' }}
           </span>
           <strong>
             {{
@@ -322,7 +322,9 @@ async function runCurate() {
               (log.after?.subject ? `${log.after.subject} · ${log.after.key}` : log.assetId.slice(0, 8))
             }}
           </strong>
-          <span class="v2-muted">{{ log.chapterTitle || '章节归档' }}</span>
+          <span class="v2-muted">
+            {{ log.chapterTitle || (log.revision === 'chief_merge' ? '主编资产合并' : '章节归档') }}
+          </span>
           <button
             v-if="!log.reverted && !readonly"
             type="button"
@@ -333,6 +335,10 @@ async function runCurate() {
             <UiIcon name="reset" />{{ revertingId === log.id ? '撤销中…' : '一键撤销' }}
           </button>
           <span v-else-if="log.reverted" class="v2-muted">{{ revertLabel(log) }}</span>
+        </div>
+        <div v-if="log.action === 'merge' && Array.isArray(log.after?.mergedFrom) && log.after.mergedFrom.length" class="v2-audit-desc">
+          已合并并移除：{{ log.after.mergedFrom.join('、') }}
+          <template v-if="log.after?.mergeReason"> · {{ log.after.mergeReason }}</template>
         </div>
         <div v-if="auditChangedSummary(log)" class="v2-audit-desc">
           {{ auditChangedSummary(log) }}

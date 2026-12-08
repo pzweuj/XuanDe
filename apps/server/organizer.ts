@@ -23,6 +23,7 @@ import {
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { wordCount, type Book } from './storage.js'
 import { characterSchema, loreSchema, mergeCharacterCustomFields, normalizeProposalData } from './story.js'
+import { normalizeAssetName } from './asset-merger.js'
 import { atomic, fail, hash, id, jsonResult, label, uid } from './util.js'
 
 const reservedVolume = /^(con|aux|nul|prn|com[1-9]|lpt[1-9])$/i
@@ -487,17 +488,45 @@ export function applyOrganizePlan(
   }
 
   let charactersSaved = 0
-  const existingChars = new Map(book.characters().map((c) => [c.name.trim(), c]))
+  const existingCharList = book.characters()
+  const findExistingChar = (incomingName: string, incomingAliases: string[]) => {
+    const clean = incomingName.trim()
+    const exact = existingCharList.find(
+      (x) =>
+        x.name.trim() === clean ||
+        x.aliases.some((a) => a.trim() === clean) ||
+        incomingAliases.some((a) => {
+          const s = a.trim()
+          return s && (x.name.trim() === s || x.aliases.some((xa) => xa.trim() === s))
+        }),
+    )
+    if (exact) return exact
+    const norm = normalizeAssetName(clean)
+    if (norm.length >= 2) {
+      const hits = existingCharList.filter(
+        (x) =>
+          normalizeAssetName(x.name) === norm ||
+          x.aliases.some((a) => normalizeAssetName(a) === norm),
+      )
+      if (hits.length === 1) return hits[0]
+    }
+    return undefined
+  }
   for (const c of plan.characters ?? []) {
-    const prev = existingChars.get(c.name.trim())
+    const incomingName = c.name.trim()
+    const prev = findExistingChar(incomingName, c.aliases)
+    const canonicalName = prev ? prev.name.trim() : incomingName
+    const extraAlias = prev && incomingName && incomingName !== canonicalName ? [incomingName] : []
     const merged = prev
       ? {
-          name: c.name.trim(),
-          aliases: [...new Set([...prev.aliases, ...c.aliases])],
+          name: canonicalName,
+          aliases: [...new Set([...prev.aliases, ...c.aliases, ...extraAlias])]
+            .filter((a) => a && a !== canonicalName)
+            .slice(0, 20),
           role: c.role || prev.role,
           faction: c.faction.trim() || prev.faction,
           status: c.status || prev.status,
-          tags: [...new Set([...prev.tags, ...c.tags])],
+          tags: [...new Set([...prev.tags, ...c.tags])].slice(0, 20),
           identity: c.identity.trim() || prev.identity,
           appearance: c.appearance.trim() || prev.appearance,
           personality: c.personality.trim() || prev.personality,
@@ -508,28 +537,60 @@ export function applyOrganizePlan(
         }
       : c
     const saved = book.saveCharacter(prev?.id ?? id(), merged, prev?.version ?? '')
-    existingChars.set(saved.name.trim(), saved)
+    const prevIdx = prev ? existingCharList.findIndex((x) => x.id === prev.id) : -1
+    if (prevIdx >= 0) existingCharList[prevIdx] = saved
+    else existingCharList.push(saved)
     charactersSaved++
   }
 
   let loreSaved = 0
-  const existingLore = new Map(book.lore().map((l) => [l.title.trim(), l]))
+  const existingLoreList = book.lore()
+  const findExistingLore = (incomingTitle: string, incomingAliases: string[]) => {
+    const clean = incomingTitle.trim()
+    const exact = existingLoreList.find(
+      (x) =>
+        x.title.trim() === clean ||
+        x.aliases.some((a) => a.trim() === clean) ||
+        incomingAliases.some((a) => {
+          const s = a.trim()
+          return s && (x.title.trim() === s || x.aliases.some((xa) => xa.trim() === s))
+        }),
+    )
+    if (exact) return exact
+    const norm = normalizeAssetName(clean)
+    if (norm.length >= 2) {
+      const hits = existingLoreList.filter(
+        (x) =>
+          normalizeAssetName(x.title) === norm ||
+          x.aliases.some((a) => normalizeAssetName(a) === norm),
+      )
+      if (hits.length === 1) return hits[0]
+    }
+    return undefined
+  }
   for (const l of plan.lore ?? []) {
-    const prev = existingLore.get(l.title.trim())
+    const incomingTitle = l.title.trim()
+    const prev = findExistingLore(incomingTitle, l.aliases)
+    const canonicalTitle = prev ? prev.title.trim() : incomingTitle
+    const extraAlias = prev && incomingTitle && incomingTitle !== canonicalTitle ? [incomingTitle] : []
     const merged = prev
       ? {
-          title: l.title.trim(),
+          title: canonicalTitle,
           category: l.category || prev.category,
-          aliases: [...new Set([...prev.aliases, ...l.aliases])],
-          tags: [...new Set([...prev.tags, ...l.tags])],
+          aliases: [...new Set([...prev.aliases, ...l.aliases, ...extraAlias])]
+            .filter((a) => a && a !== canonicalTitle)
+            .slice(0, 20),
+          tags: [...new Set([...prev.tags, ...l.tags])].slice(0, 20),
           summary: l.summary.trim() || prev.summary,
           content: l.content.trim() || prev.content,
-          relatedCharacters: [...new Set([...prev.relatedCharacters, ...l.relatedCharacters])],
-          visibility: l.visibility || prev.visibility,
+          relatedCharacters: [...new Set([...prev.relatedCharacters, ...l.relatedCharacters])].slice(0, 30),
+          visibility: prev.visibility === 'secret' ? 'secret' : l.visibility || prev.visibility,
         }
       : l
     const saved = book.saveLore(prev?.id ?? id(), merged, prev?.version ?? '')
-    existingLore.set(saved.title.trim(), saved)
+    const prevIdx = prev ? existingLoreList.findIndex((x) => x.id === prev.id) : -1
+    if (prevIdx >= 0) existingLoreList[prevIdx] = saved
+    else existingLoreList.push(saved)
     loreSaved++
   }
 

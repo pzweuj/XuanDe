@@ -720,7 +720,7 @@ export interface AssetAuditLog {
   revision: string
   assetKind: 'character' | 'lore' | 'fact'
   assetId: string
-  action: 'create' | 'update'
+  action: 'create' | 'update' | 'merge'
   before: Record<string, any> | null
   after: Record<string, any> | null
   reverted: boolean

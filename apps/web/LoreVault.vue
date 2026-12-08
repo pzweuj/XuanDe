@@ -19,6 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   saved: [entry: LoreEntry]
   deleted: [id: string]
+  requestDedupe: []
 }>()
 
 const query = ref('')
@@ -204,6 +205,14 @@ async function remove(entry: LoreEntry) {
         </div>
         <div class="asset-toolbar-right">
           <input v-model="query" class="search-input" type="search" placeholder="检索词条名、别名或内容…" aria-label="检索词条" />
+          <button
+            v-if="!readonly && entries.length >= 2"
+            type="button"
+            title="请主编深度评估重复词条并给出合并建议"
+            @click="emit('requestDedupe')"
+          >
+            <UiIcon name="layers" />主编去重
+          </button>
           <button
             v-if="!readonly"
             type="button"

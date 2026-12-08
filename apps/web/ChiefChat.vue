@@ -46,6 +46,10 @@ const listEl = ref<HTMLDivElement>()
 
 const quickPrompts = [
   { label: '查前文伏笔', text: '帮我查一下前几章留下的关键伏笔和道具流转，有没有遗漏未回收的线索？' },
+  {
+    label: '资产去重合并',
+    text: '请先盘点全书的人物卡与词条百科，深度评估是否存在因名称微调形成的重复资产，按「高置信度重复」和「疑似待确认」列出合并建议方案，等我确认后再执行合并。',
+  },
   { label: '记长期规则', text: '记住一条全书长期规范：对话尽量克制留白，减少心理独白与 AI 腔。' },
   { label: '优化本章分镜', text: '结合前文正史与本章小纲，帮我检查并补充本章的细节分镜卡片。' },
   { label: '派发 AI 复审', text: '请立即对当前章节正文派发一次连续性与文学 AI 复审，把问题挂载到批注轨道。' },
@@ -315,6 +319,20 @@ function prefillPrompt(text: string, targetScope?: 'chapter' | 'book') {
   })
 }
 
+async function sendPrompt(text: string, targetScope?: 'chapter' | 'book') {
+  const clean = text.trim()
+  if (!clean) return
+  if (targetScope === 'chapter' && props.chapterId) scope.value = 'chapter'
+  else if (targetScope === 'book') scope.value = 'book'
+  if (sending.value || props.readonly) {
+    prefillPrompt(clean, targetScope)
+    return
+  }
+  await nextTick()
+  input.value = clean
+  await sendMessage()
+}
+
 function refresh() {
   wfRefreshTick.value++
   void loadMessages()
@@ -322,7 +340,7 @@ function refresh() {
   void loadRecentGraphs(true)
 }
 
-defineExpose({ prefillPrompt, refresh })
+defineExpose({ prefillPrompt, sendPrompt, refresh })
 </script>
 
 <template>
@@ -446,7 +464,11 @@ defineExpose({ prefillPrompt, refresh })
                     ? `✓ 已同步分镜（${act.chapterTitle}）`
                     : act.type === 'outline_updated'
                       ? `✓ 已更新小纲（${act.chapterTitle}）`
-                      : `✓ 已派发协作任务`
+                      : act.type === 'characters_merged'
+                        ? `✓ 已合并人物：${act.finalName} ← ${(act.absorbedNames || []).join('、')}`
+                        : act.type === 'lore_merged'
+                          ? `✓ 已合并词条：${act.finalTitle} ← ${(act.absorbedTitles || []).join('、')}`
+                          : `✓ 已派发协作任务`
               }}
             </span>
           </div>

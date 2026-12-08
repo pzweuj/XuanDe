@@ -20,6 +20,7 @@ const emit = defineEmits<{
   saved: [card: CharacterCard]
   deleted: [id: string]
   jump: [chapterId: string, quote?: string]
+  requestDedupe: []
 }>()
 
 const draft = ref<CharacterCard>()
@@ -636,6 +637,14 @@ async function remove(card: CharacterCard) {
             placeholder="搜索姓名、别名、阵营或设定…"
             aria-label="搜索人物"
           />
+          <button
+            v-if="!readonly && cards.length >= 2"
+            type="button"
+            title="请主编深度评估重复人物卡并给出合并建议"
+            @click="emit('requestDedupe')"
+          >
+            <UiIcon name="layers" />主编去重
+          </button>
           <button
             v-if="!readonly"
             type="button"

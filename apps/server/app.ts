@@ -926,20 +926,46 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.patch(cp + '/annotations/:aid', async (r) => {
     const b = book(r)
+    const chId = cid(r)
+    const existing = b.getAnnotation(params(r).aid)
+    if (existing.chapter !== chId) fail(404, '批注不存在')
     const body = z
       .object({
         status: z.enum(annotationStatuses).optional(),
         authorNote: z.string().max(4000).optional(),
         issue: z.string().trim().min(1).max(4000).optional(),
         suggestion: z.string().max(4000).optional(),
+        quote: z.string().max(1000).optional(),
       })
       .parse(r.body)
-    const updated = b.updateAnnotation(params(r).aid, body)
+    const patch: Parameters<typeof b.updateAnnotation>[1] = { ...body }
+    if (body.quote !== undefined) {
+      const ch = b.chapter(chId)
+      const text = b.draft(ch).text
+      const cleanQuote = body.quote.trim()
+      patch.quote = cleanQuote
+      patch.draftHash = hash(text)
+      if (!cleanQuote) {
+        patch.startOffset = -1
+        patch.endOffset = -1
+      } else {
+        const loc = locateQuoteOffset(text, cleanQuote, existing.startOffset)
+        if (loc) {
+          patch.quote = loc.matchedQuote
+          patch.startOffset = loc.startOffset
+          patch.endOffset = loc.endOffset
+        } else {
+          patch.startOffset = -1
+          patch.endOffset = -1
+        }
+      }
+    }
+    const updated = b.updateAnnotation(params(r).aid, patch)
     // Optional: when dismissing an AI annotation with a reason, record chapter-level editorial decision
     if (body.status === 'dismissed' && body.authorNote?.trim() && updated.source !== 'author') {
       b.upsertDecision({
         scope: 'chapter',
-        scopeId: cid(r),
+        scopeId: chId,
         category: 'constraint',
         content: `作者驳回审稿批注「${updated.quote.slice(0, 30)}」：${body.authorNote.trim()}`,
       })
