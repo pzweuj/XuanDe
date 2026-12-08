@@ -334,7 +334,13 @@ async function removeManual(f: CanonFact) {
         </label>
         <label class="wide">
           状态描述
-          <input v-model.trim="editing.value" required placeholder="例如：右手背擦伤，碰水刺痛 / 持有一张泛黄的旧船票" />
+          <textarea
+            v-model.trim="editing.value"
+            rows="2"
+            class="compact-textarea"
+            required
+            placeholder="例如：右手背擦伤，碰水刺痛 / 持有一张泛黄的旧船票"
+          ></textarea>
         </label>
         <label>
           可见边界

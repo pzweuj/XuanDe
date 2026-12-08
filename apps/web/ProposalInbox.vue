@@ -683,6 +683,35 @@ async function runCurate() {
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
+@media (max-width: 850px) {
+  .prop-edit {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 10px;
+    gap: 12px;
+  }
+  .prop-edit label {
+    font-size: 14px;
+    font-weight: 600;
+    gap: 6px;
+  }
+  .prop-edit input,
+  .prop-edit select,
+  .prop-edit textarea {
+    width: 100%;
+    font-size: 16px;
+    font-weight: 400;
+    padding: 10px 12px;
+    border-radius: 8px;
+  }
+  .prop-edit input,
+  .prop-edit select {
+    min-height: 44px;
+  }
+  .prop-edit textarea {
+    min-height: 112px;
+    line-height: 1.65;
+  }
+}
 @media (max-width: 700px) {
   .proposal-inbox {
     gap: 12px;

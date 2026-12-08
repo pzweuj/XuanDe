@@ -381,7 +381,8 @@ async function remove(card: CharacterCard) {
           </small>
           <textarea
             v-model="draft[key]"
-            rows="3"
+            :rows="key === 'background' ? 5 : 4"
+            :class="{ 'tall-textarea': key === 'background' }"
             :maxlength="key === 'background' ? 20000 : 12000"
           ></textarea>
         </label>
@@ -461,7 +462,8 @@ async function remove(card: CharacterCard) {
               </div>
               <textarea
                 v-model="cf.value"
-                rows="2"
+                rows="3"
+                class="compact-textarea"
                 maxlength="12000"
                 placeholder="填写该条目的具体设定内容…"
                 aria-label="自定义条目内容"
@@ -1034,6 +1036,81 @@ async function remove(card: CharacterCard) {
   background: var(--info-bg);
   color: var(--info-ink);
   margin-right: 6px;
+}
+@media (max-width: 850px) {
+  .custom-fields-editor {
+    padding: 10px;
+    gap: 10px;
+  }
+  .custom-fields-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .custom-fields-head > button {
+    width: 100%;
+    min-height: 40px;
+    justify-content: center;
+  }
+  .preset-chip {
+    padding: 6px 11px;
+    font-size: 13px;
+  }
+  .custom-field-row {
+    padding: 10px;
+    gap: 10px;
+  }
+  .custom-field-row-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+  }
+  .custom-field-row-head input {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .custom-field-row-head select {
+    width: 100%;
+    min-height: 42px;
+    font-size: 15px;
+  }
+  .custom-field-row-ops {
+    gap: 6px;
+  }
+  .custom-field-row-ops button {
+    min-width: 38px;
+    min-height: 40px;
+    justify-content: center;
+  }
+  .quick-custom-form {
+    padding: 12px 10px;
+    gap: 10px;
+  }
+  .quick-custom-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .quick-custom-row input,
+  .quick-custom-row select {
+    width: 100%;
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .quick-custom-form textarea {
+    min-height: 112px;
+    font-size: 16px;
+    padding: 10px 12px;
+  }
+  .quick-custom-actions {
+    gap: 8px;
+  }
+  .quick-custom-actions button {
+    flex: 1 1 0;
+    min-height: 42px;
+    justify-content: center;
+  }
 }
 @media (max-width: 700px) {
   .character-studio {

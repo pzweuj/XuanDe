@@ -153,11 +153,23 @@ async function remove(entry: LoreEntry) {
         </label>
         <label class="wide">
           一句话摘要
-          <input v-model="draft.summary" maxlength="1000" placeholder="简洁概括核心特征，用于卡片与场景情报卡展示" />
+          <textarea
+            v-model="draft.summary"
+            rows="2"
+            class="compact-textarea"
+            maxlength="1000"
+            placeholder="简洁概括核心特征，用于卡片与场景情报卡展示"
+          ></textarea>
         </label>
         <label class="wide">
           详细设定
-          <textarea v-model="draft.content" rows="7" maxlength="30000" placeholder="记录细节、历史沿革、运作机制、禁忌或写作注意事项…"></textarea>
+          <textarea
+            v-model="draft.content"
+            rows="8"
+            class="tall-textarea"
+            maxlength="30000"
+            placeholder="记录细节、历史沿革、运作机制、禁忌或写作注意事项…"
+          ></textarea>
         </label>
         <label class="wide">
           标签（逗号分隔）
@@ -395,6 +407,19 @@ async function remove(entry: LoreEntry) {
   background: var(--primary-bg);
   border-color: var(--primary-border);
   color: var(--primary-ink);
+}
+@media (max-width: 850px) {
+  .field-caption {
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .chip-picker {
+    gap: 8px;
+  }
+  .chip {
+    font-size: 13.5px;
+    padding: 7px 13px;
+  }
 }
 @media (max-width: 700px) {
   .lore-vault {

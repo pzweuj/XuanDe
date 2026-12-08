@@ -745,6 +745,37 @@ async function executeBatchDelete() {
   border-top: 1px solid var(--line);
   background: var(--paper);
 }
+@media (max-width: 850px) {
+  .vol-edit-form {
+    padding: 12px 10px;
+    gap: 12px;
+  }
+  .vol-edit-form label {
+    font-size: 14px;
+    font-weight: 600;
+    gap: 6px;
+  }
+  .vol-edit-form input,
+  .vol-edit-form textarea {
+    width: 100%;
+    font-size: 16px;
+    font-weight: 400;
+    padding: 11px 12px;
+    border-radius: 8px;
+  }
+  .vol-edit-form input {
+    min-height: 44px;
+  }
+  .vol-edit-form textarea {
+    min-height: 150px;
+    line-height: 1.65;
+  }
+  .vol-edit-form .actions button {
+    flex: 1 1 0;
+    min-height: 42px;
+    justify-content: center;
+  }
+}
 @media (max-width: 700px) {
   .outline-board {
     gap: 12px;
