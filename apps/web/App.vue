@@ -997,6 +997,7 @@ async function loadChapterPendingRevision(bookId: string, chapterId: string) {
 function setDetail(d: Detail) {
   const switchedChapter = detail.value?.id !== d.id
   if (switchedChapter) {
+    cancelPendingProseScrollRestore()
     editorSelection.value = { start: 0, text: '' }
     reviewSelectionRange.value = { start: 0, end: 0 }
     selectionPos.value = null
@@ -1623,6 +1624,7 @@ function locateAnnotationQuote(
   endOffset: number,
   annotationId = '',
 ) {
+  cancelPendingProseScrollRestore()
   if (annotationId) activeAnnotationId.value = annotationId
   chapterMode.value = 'prose'
   mobilePane.value = '正文'
@@ -2219,15 +2221,73 @@ function clearEditorSelection() {
   selectionPos.value = null
 }
 
+let reviewScrollSyncSeq = 0
+let pendingProseScrollRestore: { chapterId: string; scrollTop: number } | null = null
+
+function cancelPendingProseScrollRestore() {
+  reviewScrollSyncSeq++
+  pendingProseScrollRestore = null
+}
+
+function restoreProseScrollTop(
+  targetMode: boolean,
+  savedScrollTop: number,
+  chapterId: string,
+  seq: number,
+) {
+  const apply = (): boolean => {
+    if (reviewScrollSyncSeq !== seq) return false
+    if (detail.value?.id !== chapterId) return false
+    if (reviewSelectMode.value !== targetMode) return false
+    if (targetMode) {
+      if (!reviewPaneRef.value) return false
+      reviewPaneRef.value.setScrollTop(savedScrollTop)
+      return true
+    }
+    const el = editor.value
+    if (!el) return false
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = Math.max(0, Math.min(maxScroll, savedScrollTop))
+    syncBackdropScroll()
+    return true
+  }
+
+  void nextTick(() => {
+    const applied = apply()
+    if (reviewScrollSyncSeq === seq) {
+      pendingProseScrollRestore = null
+    }
+    if (!applied) return
+    requestAnimationFrame(() => {
+      apply()
+    })
+  })
+}
+
 function toggleReviewSelectMode(next?: boolean) {
   const target = next ?? !reviewSelectMode.value
+  if (target === reviewSelectMode.value) return
   if (target && !text.value.trim()) return
+  const chapterId = detail.value?.id ?? ''
+  const savedScrollTop =
+    pendingProseScrollRestore && pendingProseScrollRestore.chapterId === chapterId
+      ? pendingProseScrollRestore.scrollTop
+      : reviewSelectMode.value
+        ? (reviewPaneRef.value?.getScrollTop() ?? 0)
+        : (editor.value?.scrollTop ?? 0)
   if (target) {
     void flushIfNeeded().catch(() => {})
     editor.value?.blur()
   }
   clearEditorSelection()
   reviewSelectMode.value = target
+  const seq = ++reviewScrollSyncSeq
+  if (chapterId && savedScrollTop > 0) {
+    pendingProseScrollRestore = { chapterId, scrollTop: savedScrollTop }
+    restoreProseScrollTop(target, savedScrollTop, chapterId, seq)
+  } else {
+    pendingProseScrollRestore = null
+  }
 }
 
 function onReviewSelect(payload: {
@@ -2277,6 +2337,7 @@ async function locate(quote: string) {
     notice('该段已在工作稿中改动')
     return
   }
+  cancelPendingProseScrollRestore()
   chapterMode.value = 'prose'
   mobilePane.value = '正文'
   viewFinalizedDiff.value = false

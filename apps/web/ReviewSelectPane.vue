@@ -810,6 +810,17 @@ function scrollToOffset(offset: number, endOffset?: number) {
   })
 }
 
+function getScrollTop(): number {
+  return paneEl.value?.scrollTop ?? 0
+}
+
+function setScrollTop(top: number) {
+  const pane = paneEl.value
+  if (!pane) return
+  const maxScroll = Math.max(0, pane.scrollHeight - pane.clientHeight)
+  pane.scrollTop = Math.max(0, Math.min(maxScroll, top))
+}
+
 function onResize() {
   if (hasSelection.value) void syncGeometry(false)
 }
@@ -830,7 +841,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
 })
 
-defineExpose({ scrollToOffset, syncGeometry })
+defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
 </script>
 
 <template>
