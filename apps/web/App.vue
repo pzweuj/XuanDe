@@ -271,10 +271,11 @@ const isAssetHubTab = computed(() =>
 
 const settingsPage = ref(location.pathname === '/settings')
 const agentsPage = ref(location.pathname === '/agents')
-type SettingsTab = 'agents' | 'models'
+type SettingsTab = 'agents' | 'models' | 'migration'
 const settingsLinks = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
   { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
+  { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },
 ] as const
 
 const agentSummary = ref<AgentRuntimeSummary | null>(null)
@@ -2278,6 +2279,20 @@ async function selectBook(id: string) {
   await openBook(id, undefined, false)
   if (workPage.value !== '稿件变更') await overview()
 }
+async function handleMigrationImported(res: { importedBooks: Array<{ id: string }> }) {
+  books.value = await api('/books')
+  const firstImportedId = res.importedBooks[0]?.id
+  if (book.value) {
+    const stillExists = books.value.some((b) => b.id === book.value!.id)
+    if (stillExists) {
+      await openBook(book.value.id, undefined, false)
+    } else if (firstImportedId) {
+      await openBook(firstImportedId, undefined, false)
+    }
+  } else if (firstImportedId) {
+    await openBook(firstImportedId, undefined, false)
+  }
+}
 async function handleBookDeleted() {
   books.value = await api('/books')
   book.value = undefined
@@ -2873,6 +2888,7 @@ function archiveRange() {
         :initial-role="settingsRole"
         @notice="notice"
         @changed="modelReady = $event"
+        @imported="handleMigrationImported"
         @switch-tab="navigateSettings(true, $event)"
         @back="navigateSettings(false)"
       />
@@ -3626,6 +3642,7 @@ function archiveRange() {
           :locking-id="lockingBookId"
           @select="selectBook"
           @create="nameItem('新建作品')"
+          @open-migration="navigateSettings(true, 'migration')"
           @review-pending="openBookPendingCanon"
           @toggle-lock="toggleBookLock"
         />

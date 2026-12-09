@@ -2715,15 +2715,21 @@ export class Library {
     uid.parse(bid)
     const dir = join(this.path, bid)
     if (!existsSync(dir)) fail(404, '作品不存在')
+    this.evictBook(bid)
+    rmSync(dir, { recursive: true, force: true })
+  }
+  evictBook(bid: string) {
+    uid.parse(bid)
     const cached = this.cache.get(bid)
     if (cached) {
       closeDb(cached.db)
       this.cache.delete(bid)
     }
-    rmSync(dir, { recursive: true, force: true })
+    this.shelfCache.delete(bid)
   }
   close() {
     for (const b of this.cache.values()) closeDb(b.db)
     this.cache.clear()
+    this.shelfCache.clear()
   }
 }

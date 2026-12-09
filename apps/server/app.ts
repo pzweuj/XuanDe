@@ -18,6 +18,13 @@ import {
   organizeApplySchema,
   organizeInputSchema,
 } from './organizer.js'
+import {
+  conflictModes,
+  exportMigrationSchema,
+  exportMigrationZip,
+  importMigrationZip,
+  inspectMigrationZip,
+} from './migration.js'
 import { generate, systemText } from './runtime-pi.js'
 import { instructions } from './role-prompts.js'
 import { material, sourceStamp } from './context.js'
@@ -46,6 +53,12 @@ const cookie = (r: FastifyRequest) =>
 const revision = z.union([uid, z.literal('')])
 export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
   const app = Fastify({ bodyLimit: 12 * 1024 * 1024 })
+  const MIGRATION_UPLOAD_LIMIT = 200 * 1024 * 1024
+  app.addContentTypeParser(
+    ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
+    { parseAs: 'buffer', bodyLimit: MIGRATION_UPLOAD_LIMIT },
+    (_req, body, done) => done(null, body),
+  )
   const settings = new Settings(root, password),
     library = new Library(join(root, 'books')),
     scheduler = new WorkflowScheduler(),
@@ -207,6 +220,53 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       fail(422, '模型测试失败：' + (error instanceof Error ? error.message : '网关未返回文本'))
     }
   })
+  app.post('/api/migration/export', async (r, p) => {
+    const input = exportMigrationSchema.parse(r.body ?? {})
+    const { buffer, filename } = exportMigrationZip(root, library, settings, input)
+    const safeName = encodeURIComponent(filename)
+    p.header('Content-Disposition', `attachment; filename*=UTF-8''${safeName}`)
+    p.type('application/zip')
+    return buffer
+  })
+  app.post(
+    '/api/migration/inspect',
+    { bodyLimit: MIGRATION_UPLOAD_LIMIT },
+    async (r) => {
+      if (!Buffer.isBuffer(r.body) || r.body.byteLength === 0) {
+        fail(400, '请上传有效的 .zip 迁移包')
+      }
+      return inspectMigrationZip(library, r.body)
+    },
+  )
+  app.post(
+    '/api/migration/import',
+    { bodyLimit: MIGRATION_UPLOAD_LIMIT },
+    async (r) => {
+      if (!Buffer.isBuffer(r.body) || r.body.byteLength === 0) {
+        fail(400, '请上传有效的 .zip 迁移包')
+      }
+      const q = (r.query as Record<string, string | undefined>) ?? {}
+      const conflict = z.enum(conflictModes).default('skip').parse(q.conflict || 'skip')
+      const importAgentSettings = q.importAgentSettings === '1' || q.importAgentSettings === 'true'
+      const importGateways = q.importGateways === '1' || q.importGateways === 'true'
+      let bookIds: string[] | undefined
+      if (q.bookIds !== undefined) {
+        const rawList = q.bookIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        bookIds = rawList.map((bid) => uid.parse(bid))
+      }
+      const result = importMigrationZip(root, library, settings, r.body, {
+        conflict,
+        bookIds,
+        importAgentSettings,
+        importGateways,
+      })
+      agentRegistry.hydrateFromLibrary(library)
+      return result
+    },
+  )
   app.get('/api/books', async () => library.list())
   app.post('/api/books', async (r) =>
     library.create(z.object({ title: label }).parse(r.body).title),

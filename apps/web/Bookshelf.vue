@@ -12,6 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   select: [id: string]
   create: []
+  openMigration: []
   reviewPending: [id: string]
   toggleLock: [id: string, locked: boolean]
 }>()
@@ -52,6 +53,16 @@ function progressPct(b: BookSummary) {
           aria-label="筛选作品"
           placeholder="搜索书名、题材或简介…"
         />
+        <button
+          type="button"
+          class="ghost-btn"
+          aria-label="数据迁移"
+          title="导出或导入完整迁移包 (.zip)"
+          @click="emit('openMigration')"
+        >
+          <UiIcon name="archive" />
+          <span>迁移</span>
+        </button>
         <button
           type="button"
           class="primary shelf-create-btn"

@@ -325,4 +325,24 @@ export class Settings {
       ),
     }
   }
+  exportGateways(includeSecrets = false) {
+    const rows = this.db
+      .prepare('SELECT id,name,url,protocol,secret,maxConcurrency FROM gateways')
+      .all() as Array<{
+      id: string
+      name: string
+      url: string
+      protocol: 'chat' | 'responses'
+      secret: string
+      maxConcurrency: number
+    }>
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      url: String(row.url),
+      protocol: row.protocol,
+      maxConcurrency: Number(row.maxConcurrency ?? DEFAULT_GATEWAY_CONCURRENCY),
+      ...(includeSecrets ? { key: this.decrypt(String(row.secret)) } : {}),
+    }))
+  }
 }

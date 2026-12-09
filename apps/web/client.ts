@@ -1032,3 +1032,154 @@ export function clientId() {
   const s = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   return [s.slice(0, 8), s.slice(8, 12), s.slice(12, 16), s.slice(16, 20), s.slice(20)].join('-')
 }
+
+export type MigrationConflictMode = 'skip' | 'overwrite' | 'copy'
+
+export interface MigrationInspectBook {
+  id: string
+  title: string
+  synopsis: string
+  genre: string
+  locked: boolean
+  chapterCount: number
+  finalizedCount: number
+  readyCount: number
+  staleCount: number
+  pendingCount: number
+  emptyCount: number
+  totalWords: number
+  characterCount: number
+  loreCount: number
+  existsOnTarget: boolean
+  existingTitle?: string
+}
+
+export interface MigrationInspectResult {
+  formatVersion: number
+  appVersion: string
+  exportedAt: number
+  books: MigrationInspectBook[]
+  hasAgentSettings: boolean
+  agentRoleCount: number
+  hasGateways: boolean
+  gatewayCount: number
+  modelCount: number
+  hasSecrets: boolean
+}
+
+export interface ImportedBookSummary {
+  sourceId: string
+  id: string
+  title: string
+  action: 'imported' | 'overwritten' | 'copied'
+  chapterCount: number
+  finalizedCount: number
+  readyCount: number
+  staleCount: number
+  pendingCount: number
+  totalWords: number
+  locked: boolean
+}
+
+export interface ImportMigrationResult {
+  importedBooks: ImportedBookSummary[]
+  skippedBooks: Array<{ sourceId: string; title: string; reason: string }>
+  agentSettingsImported: boolean
+  gatewaysImported: number
+  modelsImported: number
+  bindingsImported: number
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback
+  const star = header.match(/filename\*=UTF-8''([^;]+)/i)
+  if (star?.[1]) {
+    try {
+      return decodeURIComponent(star[1].trim())
+    } catch {
+      // ignore malformed URI sequence
+    }
+  }
+  const plain = header.match(/filename="?([^";]+)"?/i)
+  return plain?.[1]?.trim() || fallback
+}
+
+export async function exportMigrationZip(options: {
+  bookIds?: string[]
+  includeAgentSettings?: boolean
+  includeGateways?: boolean
+  includeSecrets?: boolean
+}): Promise<{ filename: string; size: number }> {
+  const r = await fetch('/api/migration/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+  })
+  if (!r.ok) {
+    if (r.status === 401) window.dispatchEvent(new Event('signed-out'))
+    let msg = '导出迁移包失败'
+    try {
+      const data = await r.json()
+      if (data?.error) msg = data.error
+    } catch {}
+    throw new ApiError(r.status, msg)
+  }
+  const blob = await r.blob()
+  const filename = filenameFromDisposition(
+    r.headers.get('Content-Disposition'),
+    `xuande-migration-${new Date().toISOString().slice(0, 10)}.zip`,
+  )
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return { filename, size: blob.size }
+}
+
+export async function inspectMigrationZip(file: File): Promise<MigrationInspectResult> {
+  const r = await fetch('/api/migration/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip' },
+    body: file,
+  })
+  const data = await r.json()
+  if (!r.ok) {
+    if (r.status === 401) window.dispatchEvent(new Event('signed-out'))
+    throw new ApiError(r.status, data.error || '解析迁移包失败')
+  }
+  return data
+}
+
+export async function importMigrationZip(
+  file: File,
+  options: {
+    conflict: MigrationConflictMode
+    bookIds?: string[]
+    importAgentSettings?: boolean
+    importGateways?: boolean
+  },
+): Promise<ImportMigrationResult> {
+  const qs = new URLSearchParams({
+    conflict: options.conflict,
+    importAgentSettings: options.importAgentSettings ? '1' : '0',
+    importGateways: options.importGateways ? '1' : '0',
+  })
+  if (options.bookIds !== undefined) {
+    qs.set('bookIds', options.bookIds.join(','))
+  }
+  const r = await fetch('/api/migration/import?' + qs.toString(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip' },
+    body: file,
+  })
+  const data = await r.json()
+  if (!r.ok) {
+    if (r.status === 401) window.dispatchEvent(new Event('signed-out'))
+    throw new ApiError(r.status, data.error || '导入迁移包失败')
+  }
+  return data
+}

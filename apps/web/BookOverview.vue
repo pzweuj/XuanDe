@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, computeWordBudget, states, type Book, type Chapter } from './client'
+import { api, computeWordBudget, exportMigrationZip, states, type Book, type Chapter } from './client'
 import UiIcon, { type IconName } from './UiIcon.vue'
 
 const props = withDefaults(
@@ -31,6 +31,25 @@ watch(isLocked, (locked) => {
 })
 const exportMenuOpen = ref(false)
 const exportMenuRef = ref<HTMLElement>()
+const exportingZip = ref(false)
+
+async function exportBookMigration() {
+  if (exportingZip.value) return
+  exportMenuOpen.value = false
+  exportingZip.value = true
+  try {
+    const res = await exportMigrationZip({
+      bookIds: [props.book.id],
+      includeAgentSettings: false,
+      includeGateways: false,
+    })
+    emit('notice', `已导出作品迁移包 ${res.filename}`)
+  } catch (e) {
+    emit('notice', e instanceof Error ? e.message : '导出迁移包失败')
+  } finally {
+    exportingZip.value = false
+  }
+}
 
 function onDocumentClick(e: MouseEvent) {
   if (!exportMenuOpen.value) return
@@ -343,6 +362,16 @@ async function removeBook() {
                 <UiIcon name="book" />
                 <span>TXT (.txt)</span>
               </a>
+              <button
+                type="button"
+                class="export-menu-item"
+                role="menuitem"
+                :disabled="exportingZip"
+                @click="exportBookMigration"
+              >
+                <UiIcon name="archive" />
+                <span>{{ exportingZip ? '正在打包迁移包…' : '完整迁移包 (.zip)' }}</span>
+              </button>
             </div>
           </div>
         </div>
@@ -712,11 +741,15 @@ async function removeBook() {
   gap: 7px;
   width: 100%;
   padding: 6px 10px;
+  border: 0;
+  background: transparent;
   border-radius: 7px;
   color: var(--ink);
   font-size: 12.5px;
   text-decoration: none;
+  text-align: left;
   white-space: nowrap;
+  cursor: pointer;
 }
 .export-menu-item:hover {
   background: var(--field);

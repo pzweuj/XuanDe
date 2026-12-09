@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, reactive, watch } from 'vue'
-import { api, roleNames, thinkingLevelNames, type GatewayEntry, type ModelEntry, type ThinkingLevel } from './client'
+import { api, roleNames, thinkingLevelNames, type GatewayEntry, type ImportMigrationResult, type ModelEntry, type ThinkingLevel } from './client'
 import GatewayCard from './GatewayCard.vue'
+import MigrationPanel from './MigrationPanel.vue'
 import ModelCard from './ModelCard.vue'
 import UiIcon from './UiIcon.vue'
 import {
@@ -14,7 +15,8 @@ import {
 const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
-  switchTab: [tab: 'agents' | 'models']
+  imported: [result: ImportMigrationResult]
+  switchTab: [tab: 'agents' | 'models' | 'migration']
   back: []
 }>()
 const data = ref<{
@@ -23,7 +25,7 @@ const data = ref<{
   bindings: Partial<Record<keyof typeof roleNames, string>>
   agents?: Record<keyof typeof roleNames, { prompt: string; defaultPrompt: string; thinkingLevel: ThinkingLevel }>
 }>({ gateways: [], models: [], bindings: {} })
-const props = defineProps<{ tab: 'agents' | 'models'; initialRole?: keyof typeof roleNames }>()
+const props = defineProps<{ tab: 'agents' | 'models' | 'migration'; initialRole?: keyof typeof roleNames }>()
 const roleInfo = {
   chief: { icon: 'agents', description: '理解本章意图，协调策划、执笔与审稿。' },
   planner: { icon: 'plan', description: '拆分场景，安排视角、时间与本场可以揭示的信息。' },
@@ -33,7 +35,7 @@ const roleInfo = {
   archivist: { icon: 'archive', description: '从定稿中提取有正文证据的变化，更新作品记录。' },
   organizer: { icon: 'spark', description: '阅读上传的零碎大纲、设定、笔记与章节草稿，分门别类整理并匹配到当前作品。' },
 } as const
-const pageTitles = { agents: 'Agent 设置', models: '模型设置' }
+const pageTitles = { agents: 'Agent 设置', models: '模型设置', migration: '数据迁移' }
 
 const selected = ref<keyof typeof roleNames>(props.initialRole ?? 'chief')
 watch(
@@ -144,13 +146,21 @@ async function openNewGateway() {
   gatewaysSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   await newGatewayCard.value?.edit()
 }
+async function onMigrationImported(result: ImportMigrationResult) {
+  await refresh()
+  for (const role of Object.keys(roleNames) as (keyof typeof roleNames)[]) {
+    if (data.value.agents?.[role]) prompts[role] = data.value.agents[role].prompt
+  }
+  emit('imported', result)
+}
 </script>
 <template>
   <section class="settings-page">
     <header class="page-head">
       <div class="heading-group">
         <h1>{{ pageTitles[tab] }}</h1>
-        <span class="count" v-if="data.agents">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
+        <span class="count" v-if="data.agents && tab !== 'migration'">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
+        <span class="count" v-else-if="tab === 'migration'">完整书库 · 章节归档状态 · 可选配置</span>
       </div>
       <div class="actions">
         <span class="change-state" v-if="tab === 'agents' && data.agents && prompts[selected] !== data.agents[selected].prompt">有未保存修改</span>
@@ -288,6 +298,11 @@ async function openNewGateway() {
         <button @click="$el.querySelector('#role-prompt').focus()">系统提示词</button>
       </nav>
     </div>
+    <MigrationPanel
+      v-if="tab === 'migration'"
+      @notice="emit('notice', $event)"
+      @imported="onMigrationImported"
+    />
   </section>
 </template>
 <style scoped>
