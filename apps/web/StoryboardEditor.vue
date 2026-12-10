@@ -1,18 +1,27 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
+  apiGetDedup,
   clientId,
+  states,
+  subscribeWorkflowGraph,
   type ChapterStoryboard,
   type Scene,
   type StoryboardBeat,
+  type WorkflowGraph,
 } from './client'
 import UiIcon from './UiIcon.vue'
+
+type ReverseSyncTarget = 'outline' | 'storyboard'
 
 const props = defineProps<{
   bookId: string
   chapterId: string
   chapterTitle: string
+  chapterArchive?: string
+  chapterRevision?: string
+  archiving?: boolean
   outline: string
   storyboard?: ChapterStoryboard
   scenes: Scene[]
@@ -24,6 +33,8 @@ const emit = defineEmits<{
   saved: [sb: ChapterStoryboard]
   outlineSaved: [text: string]
   generateDraft: [instruction: string]
+  reverseSyncStarted: [graphId: string, target: ReverseSyncTarget]
+  reverseSyncDone: [graph: WorkflowGraph]
 }>()
 
 const outlineText = ref(props.outline || '')
@@ -39,8 +50,94 @@ const statusMsg = ref('')
 const errorMsg = ref('')
 const showMachineScenes = ref(false)
 const dragIndex = ref<number | null>(null)
+
+const outlineSyncStarting = ref(false)
+const storyboardSyncStarting = ref(false)
+const confirmSyncTarget = ref<ReverseSyncTarget | null>(null)
+const activeSyncGraphs = ref<Record<string, WorkflowGraph>>({})
+const cancellingGraphId = ref('')
+const syncSubscriptions = new Map<string, () => void>()
+const settledSyncGraphIds = new Set<string>()
+
 let outlineTimer: number | undefined
 let sbTimer: number | undefined
+let loadSeq = 0
+
+const archiveState = computed(() => props.chapterArchive || 'empty')
+const isArchived = computed(
+  () => archiveState.value === 'ready' && Boolean(props.chapterRevision) && !props.archiving,
+)
+const archiveDisabledReason = computed(() => {
+  if (props.archiving) return '本章正在后台归档中，归档完成后即可点击'
+  if (archiveState.value === 'pending') return '本章已定稿但尚未完成归档，归档完成后即可点击'
+  if (archiveState.value === 'stale') return '本章归档记录待重建，请先重新归档后再执行'
+  if (archiveState.value !== 'ready' || !props.chapterRevision) {
+    return '仅已归档章节可用：请先在正文页确认本章完成并等待归档就绪'
+  }
+  return ''
+})
+
+const outlineSyncGraph = computed<WorkflowGraph | null>(() => {
+  for (const g of Object.values(activeSyncGraphs.value)) {
+    if (
+      ['queued', 'running'].includes(g.status) &&
+      (g.kind === 'archive_outline' || g.kind === 'archive_reverse_sync')
+    ) {
+      return g
+    }
+  }
+  return null
+})
+
+const storyboardSyncGraph = computed<WorkflowGraph | null>(() => {
+  for (const g of Object.values(activeSyncGraphs.value)) {
+    if (
+      ['queued', 'running'].includes(g.status) &&
+      (g.kind === 'archive_storyboard' || g.kind === 'archive_reverse_sync')
+    ) {
+      return g
+    }
+  }
+  return null
+})
+
+const outlineSyncRunning = computed(() => Boolean(outlineSyncGraph.value))
+const storyboardSyncRunning = computed(() => Boolean(storyboardSyncGraph.value))
+
+function describeSyncGraph(graph: WorkflowGraph | null, nodeKey: string, fallback: string): string {
+  if (!graph) return fallback
+  const node = graph.nodes.find((n) => n.nodeKey === nodeKey) ?? graph.nodes[0]
+  if (!node) return fallback
+  const ls = node.liveState
+  const parts: string[] = []
+  if (ls?.toolDesc) {
+    parts.push(ls.toolDesc)
+  } else if (node.liveActivity) {
+    parts.push(node.liveActivity)
+  } else if (ls?.phase === 'queued') {
+    parts.push('排队等待模型槽位…')
+  } else if (ls?.phase === 'thinking') {
+    parts.push('策划深度梳理中…')
+  } else if (ls?.phase === 'streaming') {
+    parts.push('正在生成结构化结果…')
+  } else {
+    parts.push(fallback)
+  }
+  if (ls?.thinkingChars) parts.push(`思考 ${ls.thinkingChars} 字`)
+  if (ls?.outputChars) parts.push(`已输出 ${ls.outputChars} 字`)
+  return parts.join(' · ')
+}
+
+const outlineLiveText = computed(() =>
+  describeSyncGraph(outlineSyncGraph.value, 'planner_reverse_outline', '策划正在根据归档结果概括小纲…'),
+)
+const storyboardLiveText = computed(() =>
+  describeSyncGraph(
+    storyboardSyncGraph.value,
+    'planner_reverse_storyboard',
+    '策划正在根据归档结果拆分导演分镜…',
+  ),
+)
 
 function clearTimers() {
   if (outlineTimer !== undefined) {
@@ -53,7 +150,27 @@ function clearTimers() {
   }
 }
 
-onBeforeUnmount(clearTimers)
+function clearSyncSubscriptions() {
+  for (const stop of syncSubscriptions.values()) stop()
+  syncSubscriptions.clear()
+  activeSyncGraphs.value = {}
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && confirmSyncTarget.value) {
+    confirmSyncTarget.value = null
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  clearTimers()
+  clearSyncSubscriptions()
+})
 
 function scheduleOutlineSave() {
   outlineDirty.value = true
@@ -73,32 +190,179 @@ function scheduleStoryboardSave() {
   }, 700)
 }
 
-async function loadChapterData() {
-  clearTimers()
+async function refreshOutlineFromServer() {
   if (!props.bookId || !props.chapterId) return
+  const ol = await api<{ text: string; version: string }>(
+    `/books/${props.bookId}/chapters/${props.chapterId}/outline`,
+  )
+  outlineText.value = ol.text || ''
+  outlineVersion.value = ol.version || ''
+  outlineDirty.value = false
+  emit('outlineSaved', outlineText.value)
+}
+
+async function refreshStoryboardFromServer() {
+  if (!props.bookId || !props.chapterId) return
+  const sb = await api<ChapterStoryboard>(
+    `/books/${props.bookId}/chapters/${props.chapterId}/storyboard`,
+  )
+  chapterIntent.value = sb.chapterIntent || ''
+  beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
+  dirty.value = false
+  emit('saved', sb)
+}
+
+function trackReverseSyncGraph(
+  bookId: string,
+  chapterId: string,
+  graphId: string,
+  initial?: WorkflowGraph,
+) {
+  if (!bookId || !chapterId || !graphId || syncSubscriptions.has(graphId)) return
+  if (initial) {
+    activeSyncGraphs.value = { ...activeSyncGraphs.value, [graphId]: initial }
+  }
+  const stop = subscribeWorkflowGraph(bookId, graphId, (graph) => {
+    if (props.bookId !== bookId || props.chapterId !== chapterId) {
+      stop()
+      syncSubscriptions.delete(graphId)
+      return
+    }
+    if (['queued', 'running'].includes(graph.status)) {
+      activeSyncGraphs.value = { ...activeSyncGraphs.value, [graphId]: graph }
+      return
+    }
+    const next = { ...activeSyncGraphs.value }
+    delete next[graphId]
+    activeSyncGraphs.value = next
+    syncSubscriptions.delete(graphId)
+    queueMicrotask(() => stop())
+
+    if (settledSyncGraphIds.has(graphId)) return
+    settledSyncGraphIds.add(graphId)
+    if (settledSyncGraphIds.size > 100) {
+      const oldest = settledSyncGraphIds.values().next().value
+      if (oldest) settledSyncGraphIds.delete(oldest)
+    }
+
+    if (graph.status === 'done') {
+      errorMsg.value = ''
+      if (graph.summary?.skipped) {
+        statusMsg.value = String(graph.summary.reason || '章节状态已变化，已跳过写入')
+        emit('reverseSyncDone', graph)
+        return
+      }
+      const reloadJobs: Promise<void>[] = []
+      if (graph.kind === 'archive_outline' || graph.kind === 'archive_reverse_sync') {
+        reloadJobs.push(refreshOutlineFromServer())
+      }
+      if (graph.kind === 'archive_storyboard' || graph.kind === 'archive_reverse_sync') {
+        reloadJobs.push(refreshStoryboardFromServer())
+      }
+      void Promise.all(reloadJobs)
+        .then(() => {
+          if (graph.kind === 'archive_outline') {
+            statusMsg.value = '策划已根据归档结果重新概括本章小纲'
+          } else if (graph.kind === 'archive_storyboard') {
+            const count = Number(graph.summary?.beatCount ?? beats.value.length)
+            statusMsg.value = `策划已根据归档结果自动拆分 ${count} 条分镜卡片`
+          } else {
+            statusMsg.value = '策划已根据归档结果同步更新本章小纲与分镜'
+          }
+          emit('reverseSyncDone', graph)
+        })
+        .catch((e: any) => {
+          errorMsg.value = e?.message || '读取更新后的小纲/分镜失败'
+        })
+    } else if (graph.status === 'cancelled') {
+      statusMsg.value = '已取消本次归档反推任务'
+    } else {
+      const reason = String(
+        graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '策划反推失败',
+      )
+      errorMsg.value = `从归档同步失败：${reason}`
+    }
+  })
+  syncSubscriptions.set(graphId, stop)
+}
+
+async function loadChapterData(softReload = false) {
+  if (!softReload) {
+    clearTimers()
+    clearSyncSubscriptions()
+    confirmSyncTarget.value = null
+    outlineSyncStarting.value = false
+    storyboardSyncStarting.value = false
+  }
+  if (!props.bookId || !props.chapterId) return
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
+  const seq = ++loadSeq
   try {
-    const [sb, ol] = await Promise.all([
-      api<ChapterStoryboard>(`/books/${props.bookId}/chapters/${props.chapterId}/storyboard`),
-      api<{ text: string; version: string }>(`/books/${props.bookId}/chapters/${props.chapterId}/outline`),
+    const [sb, ol, graphs] = await Promise.all([
+      api<ChapterStoryboard>(`/books/${targetBook}/chapters/${targetChapter}/storyboard`),
+      api<{ text: string; version: string }>(`/books/${targetBook}/chapters/${targetChapter}/outline`),
+      apiGetDedup<WorkflowGraph[]>(
+        `/books/${targetBook}/workflows?chapter=${encodeURIComponent(targetChapter)}&compact=1`,
+      ).catch(() => [] as WorkflowGraph[]),
     ])
-    chapterIntent.value = sb.chapterIntent || ''
-    beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
-    outlineText.value = ol.text || ''
-    outlineVersion.value = ol.version || ''
-    dirty.value = false
-    outlineDirty.value = false
-    statusMsg.value = ''
-    errorMsg.value = ''
+    if (seq !== loadSeq || props.bookId !== targetBook || props.chapterId !== targetChapter) return
+    if (!softReload || (!dirty.value && !storyboardSyncRunning.value)) {
+      chapterIntent.value = sb.chapterIntent || ''
+      beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
+      dirty.value = false
+    }
+    if (!softReload || (!outlineDirty.value && !outlineSyncRunning.value)) {
+      outlineText.value = ol.text || ''
+      outlineVersion.value = ol.version || ''
+      outlineDirty.value = false
+    }
+    if (!softReload) {
+      statusMsg.value = ''
+      errorMsg.value = ''
+    }
+
+    for (const g of graphs) {
+      if (
+        ['queued', 'running'].includes(g.status) &&
+        ['archive_outline', 'archive_storyboard', 'archive_reverse_sync'].includes(g.kind)
+      ) {
+        trackReverseSyncGraph(targetBook, targetChapter, g.id, g)
+      }
+    }
   } catch (e: any) {
+    if (seq !== loadSeq) return
     errorMsg.value = e?.message || '读取分镜失败'
   }
 }
 
 watch(
   () => [props.bookId, props.chapterId],
-  () => void loadChapterData(),
+  () => void loadChapterData(false),
   { immediate: true },
 )
+
+watch(
+  () => props.outline,
+  (next) => {
+    if (!outlineDirty.value && !outlineSaving.value && !outlineSyncRunning.value && next !== outlineText.value) {
+      void refreshOutlineFromServer().catch(() => {})
+    }
+  },
+)
+
+watch(
+  () => props.storyboard?.updatedAt,
+  (next, prev) => {
+    if (next && next !== prev && !dirty.value && !saving.value && !storyboardSyncRunning.value) {
+      void refreshStoryboardFromServer().catch(() => {})
+    }
+  },
+)
+
+defineExpose({
+  reload: () => loadChapterData(true),
+})
 
 const mustHitCount = computed(() => beats.value.filter((b) => b.priority === 'must_hit').length)
 
@@ -142,7 +406,7 @@ function onDrop(targetIdx: number) {
 }
 
 async function saveOutline(silent = false) {
-  if (!outlineDirty.value || outlineSaving.value) return
+  if (!outlineDirty.value || outlineSaving.value || outlineSyncRunning.value) return
   if (outlineTimer !== undefined) {
     window.clearTimeout(outlineTimer)
     outlineTimer = undefined
@@ -167,7 +431,7 @@ async function saveOutline(silent = false) {
 }
 
 async function saveStoryboard(silent = false) {
-  if (saving.value) return
+  if (saving.value || storyboardSyncRunning.value) return
   if (sbTimer !== undefined) {
     window.clearTimeout(sbTimer)
     sbTimer = undefined
@@ -203,6 +467,85 @@ async function saveStoryboard(silent = false) {
   }
 }
 
+function requestReverseSync(target: ReverseSyncTarget) {
+  if (props.readonly || !isArchived.value) return
+  if (target === 'outline') {
+    if (outlineSyncRunning.value || outlineSyncStarting.value) return
+    if (outlineText.value.trim()) {
+      confirmSyncTarget.value = 'outline'
+      return
+    }
+    void executeReverseSync('outline')
+    return
+  }
+  if (storyboardSyncRunning.value || storyboardSyncStarting.value) return
+  const hasExistingStoryboard =
+    Boolean(chapterIntent.value.trim()) ||
+    beats.value.some((b) => b.title.trim() || b.detail.trim())
+  if (hasExistingStoryboard) {
+    confirmSyncTarget.value = 'storyboard'
+    return
+  }
+  void executeReverseSync('storyboard')
+}
+
+function confirmReverseSync() {
+  const target = confirmSyncTarget.value
+  confirmSyncTarget.value = null
+  if (target) void executeReverseSync(target)
+}
+
+async function executeReverseSync(target: ReverseSyncTarget) {
+  if (props.readonly || !isArchived.value) return
+  if (target === 'outline') {
+    if (outlineSyncStarting.value || outlineSyncRunning.value) return
+    if (outlineTimer !== undefined) {
+      window.clearTimeout(outlineTimer)
+      outlineTimer = undefined
+    }
+    outlineSyncStarting.value = true
+  } else {
+    if (storyboardSyncStarting.value || storyboardSyncRunning.value) return
+    if (sbTimer !== undefined) {
+      window.clearTimeout(sbTimer)
+      sbTimer = undefined
+    }
+    storyboardSyncStarting.value = true
+  }
+  errorMsg.value = ''
+  statusMsg.value = ''
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
+  try {
+    const res = await api<{ graphId: string; target: ReverseSyncTarget }>(
+      `/books/${targetBook}/chapters/${targetChapter}/archive/reverse-sync`,
+      'POST',
+      { target },
+    )
+    emit('reverseSyncStarted', res.graphId, target)
+    if (props.bookId === targetBook && props.chapterId === targetChapter) {
+      trackReverseSyncGraph(targetBook, targetChapter, res.graphId)
+    }
+  } catch (e: any) {
+    errorMsg.value = e?.message || (target === 'outline' ? '启动小纲概括失败' : '启动分镜拆分失败')
+  } finally {
+    if (target === 'outline') outlineSyncStarting.value = false
+    else storyboardSyncStarting.value = false
+  }
+}
+
+async function cancelSyncGraph(graph: WorkflowGraph | null) {
+  if (!graph || cancellingGraphId.value) return
+  cancellingGraphId.value = graph.id
+  try {
+    await api(`/books/${props.bookId}/workflows/${graph.id}/cancel`, 'POST')
+  } catch (e: any) {
+    errorMsg.value = e?.message || '取消任务失败'
+  } finally {
+    cancellingGraphId.value = ''
+  }
+}
+
 async function saveAllAndGenerate() {
   clearTimers()
   if (outlineDirty.value) await saveOutline(true)
@@ -221,27 +564,62 @@ async function saveAllAndGenerate() {
       <div class="v2-sb-outline-col">
         <div class="v2-sb-col-head">
           <div class="v2-sb-col-title">
-            <h4>本章小纲 · {{ chapterTitle }}</h4>
+            <div class="v2-sb-title-line">
+              <h4>本章小纲 · {{ chapterTitle }}</h4>
+              <span class="state-chip" :data-state="archiveState">{{ states[archiveState] ?? archiveState }}</span>
+            </div>
           </div>
+          <div v-if="!readonly" class="v2-sb-head-btns">
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn v2-sb-sync-btn"
+              :disabled="!isArchived || outlineSyncRunning || outlineSyncStarting"
+              :title="
+                outlineSyncRunning || outlineSyncStarting
+                  ? '策划正在根据已归档结果重新概括本章小纲…'
+                  : isArchived
+                    ? '由策划基于本章已归档定稿正文、场景切片与正史变化重新概括本章小纲'
+                    : archiveDisabledReason
+              "
+              @click="requestReverseSync('outline')"
+            >
+              <UiIcon name="spark" />{{
+                outlineSyncRunning || outlineSyncStarting ? '概括中…' : '从归档概括小纲'
+              }}
+            </button>
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn"
+              :disabled="!outlineDirty || outlineSaving || outlineSyncRunning"
+              @click="saveOutline(false)"
+            >
+              <UiIcon name="save" />{{ outlineSaving ? '保存中…' : outlineDirty ? '保存小纲' : '已保存' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="outlineSyncRunning" class="v2-sb-sync-progress" role="status">
+          <span class="v2-sb-sync-dot" aria-hidden="true" />
+          <span class="v2-sb-sync-text">{{ outlineLiveText }}</span>
           <button
-            v-if="!readonly"
             type="button"
             class="v2-mini-btn v2-nowrap-btn"
-            :disabled="!outlineDirty || outlineSaving"
-            @click="saveOutline(false)"
+            :disabled="cancellingGraphId === outlineSyncGraph?.id"
+            @click="cancelSyncGraph(outlineSyncGraph)"
           >
-            <UiIcon name="save" />{{ outlineSaving ? '保存中…' : outlineDirty ? '保存小纲' : '已保存' }}
+            中止
           </button>
         </div>
+
         <textarea
           v-model="outlineText"
           class="v2-sb-outline-input"
           rows="12"
-          :readonly="readonly"
+          :readonly="readonly || outlineSyncRunning"
           placeholder="记录本章在全书中的核心事件、冲突推进与章末落点…"
           aria-label="分镜视图本章小纲"
-          @input="!readonly && scheduleOutlineSave()"
-          @blur="!readonly && outlineDirty && saveOutline(true)"
+          @input="!readonly && !outlineSyncRunning && scheduleOutlineSave()"
+          @blur="!readonly && !outlineSyncRunning && outlineDirty && saveOutline(true)"
         />
 
         <div class="v2-machine-scenes">
@@ -274,10 +652,45 @@ async function saveAllAndGenerate() {
             <span class="v2-muted">专注想法、具体动作、台词与反转点（自动脱敏交接）</span>
           </div>
           <div v-if="!readonly" class="v2-sb-head-btns">
-            <button type="button" class="v2-mini-btn v2-nowrap-btn" :disabled="saving" @click="saveStoryboard(false)">
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn v2-sb-sync-btn"
+              :disabled="!isArchived || storyboardSyncRunning || storyboardSyncStarting"
+              :title="
+                storyboardSyncRunning || storyboardSyncStarting
+                  ? '策划正在根据已归档结果自动拆分导演分镜…'
+                  : isArchived
+                    ? '由策划基于本章已归档定稿正文、场景切片与正史变化自动拆分本章核心想法与细节分镜卡片'
+                    : archiveDisabledReason
+              "
+              @click="requestReverseSync('storyboard')"
+            >
+              <UiIcon name="plan" />{{
+                storyboardSyncRunning || storyboardSyncStarting ? '拆分中…' : '从归档拆分分镜'
+              }}
+            </button>
+            <button
+              type="button"
+              class="v2-mini-btn v2-nowrap-btn"
+              :disabled="saving || storyboardSyncRunning"
+              @click="saveStoryboard(false)"
+            >
               <UiIcon name="save" />{{ saving ? '保存中…' : dirty ? '保存分镜' : '已保存' }}
             </button>
           </div>
+        </div>
+
+        <div v-if="storyboardSyncRunning" class="v2-sb-sync-progress" role="status">
+          <span class="v2-sb-sync-dot" aria-hidden="true" />
+          <span class="v2-sb-sync-text">{{ storyboardLiveText }}</span>
+          <button
+            type="button"
+            class="v2-mini-btn v2-nowrap-btn"
+            :disabled="cancellingGraphId === storyboardSyncGraph?.id"
+            @click="cancelSyncGraph(storyboardSyncGraph)"
+          >
+            中止
+          </button>
         </div>
 
         <label class="v2-field">
@@ -285,23 +698,29 @@ async function saveAllAndGenerate() {
           <textarea
             v-model="chapterIntent"
             rows="3"
-            :readonly="readonly"
+            :readonly="readonly || storyboardSyncRunning"
             placeholder="例：压抑的雨夜试探氛围，重点写出主角不动声色套话的张力；本章绝不提前揭晓幕后真凶。"
             aria-label="本章核心想法"
-            @input="!readonly && scheduleStoryboardSave()"
-            @blur="!readonly && dirty && saveStoryboard(true)"
+            @input="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
+            @blur="!readonly && !storyboardSyncRunning && dirty && saveStoryboard(true)"
           />
         </label>
 
         <div class="v2-beats-header">
           <strong class="v2-beats-title">细节分镜卡片（{{ beats.length }} 条 · 必达 {{ mustHitCount }} 条）</strong>
-          <button v-if="!readonly" type="button" class="v2-mini-btn v2-nowrap-btn" @click="addBeat">
+          <button
+            v-if="!readonly"
+            type="button"
+            class="v2-mini-btn v2-nowrap-btn"
+            :disabled="storyboardSyncRunning"
+            @click="addBeat"
+          >
             <UiIcon name="plus" />新增分镜卡片
           </button>
         </div>
 
         <p v-if="!beats.length" class="v2-empty">
-          还没有细节分镜卡片。你可以点击「新增分镜卡片」写下必达的动作、台词、物件或反转点，系统会在初稿内审时逐条核对是否落地。
+          还没有细节分镜卡片。你可以点击「新增分镜卡片」写下必达的动作、台词、物件或反转点，系统会在初稿内审时逐条核对是否落地；已归档章节也可点击上方「从归档拆分分镜」自动反推。
         </p>
 
         <div class="v2-beats-list">
@@ -309,10 +728,10 @@ async function saveAllAndGenerate() {
             v-for="(beat, idx) in beats"
             :key="beat.id"
             class="v2-beat-card"
-            :draggable="!readonly"
-            @dragstart="!readonly && onDragStart(idx)"
+            :draggable="!readonly && !storyboardSyncRunning"
+            @dragstart="!readonly && !storyboardSyncRunning && onDragStart(idx)"
             @dragover.prevent
-            @drop="!readonly && onDrop(idx)"
+            @drop="!readonly && !storyboardSyncRunning && onDrop(idx)"
           >
             <div class="v2-beat-top">
               <div class="v2-beat-title-row">
@@ -321,37 +740,49 @@ async function saveAllAndGenerate() {
                   v-model="beat.title"
                   type="text"
                   class="v2-beat-title"
-                  :readonly="readonly"
+                  :readonly="readonly || storyboardSyncRunning"
                   placeholder="分镜标题（如：茶馆试探 / 摸刀停顿）"
                   :aria-label="`分镜 ${idx + 1} 标题`"
-                  @input="!readonly && scheduleStoryboardSave()"
+                  @input="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
                 />
               </div>
               <div class="v2-beat-ctrl-row">
                 <select
                   v-model="beat.priority"
                   class="v2-beat-priority"
-                  :disabled="readonly"
+                  :disabled="readonly || storyboardSyncRunning"
                   :aria-label="`分镜 ${idx + 1} 优先级`"
-                  @change="!readonly && scheduleStoryboardSave()"
+                  @change="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
                 >
                   <option value="must_hit">必达（内审核对）</option>
                   <option value="optional">可选润色</option>
                 </select>
                 <div v-if="!readonly" class="v2-beat-icon-ops">
-                  <button type="button" class="v2-icon-btn" title="上移" :disabled="idx === 0" @click="moveBeat(idx, -1)">
+                  <button
+                    type="button"
+                    class="v2-icon-btn"
+                    title="上移"
+                    :disabled="idx === 0 || storyboardSyncRunning"
+                    @click="moveBeat(idx, -1)"
+                  >
                     <UiIcon name="chevron-up" />
                   </button>
                   <button
                     type="button"
                     class="v2-icon-btn"
                     title="下移"
-                    :disabled="idx === beats.length - 1"
+                    :disabled="idx === beats.length - 1 || storyboardSyncRunning"
                     @click="moveBeat(idx, 1)"
                   >
                     <UiIcon name="chevron-down" />
                   </button>
-                  <button type="button" class="v2-icon-btn v2-danger" title="删除分镜" @click="removeBeat(idx)">
+                  <button
+                    type="button"
+                    class="v2-icon-btn v2-danger"
+                    title="删除分镜"
+                    :disabled="storyboardSyncRunning"
+                    @click="removeBeat(idx)"
+                  >
                     <UiIcon name="trash" />
                   </button>
                 </div>
@@ -362,28 +793,28 @@ async function saveAllAndGenerate() {
               v-model="beat.detail"
               rows="2"
               class="v2-beat-detail"
-              :readonly="readonly"
+              :readonly="readonly || storyboardSyncRunning"
               placeholder="想实现的动作、关键台词、物件细节或反转瞬间…"
               :aria-label="`分镜 ${idx + 1} 详情`"
-              @input="!readonly && scheduleStoryboardSave()"
+              @input="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
             />
 
             <div class="v2-beat-extras">
               <input
                 v-model="beat.povHint"
                 type="text"
-                :readonly="readonly"
+                :readonly="readonly || storyboardSyncRunning"
                 placeholder="可选视角提示（如：沈砚）"
-                @input="!readonly && scheduleStoryboardSave()"
+                @input="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
               />
               <input
                 v-model="beat.secretNote"
                 type="text"
                 class="v2-secret-input"
-                :readonly="readonly"
+                :readonly="readonly || storyboardSyncRunning"
                 placeholder="可选幕后保密备注（仅主编/策划可见，物理屏蔽于执笔）"
                 :aria-label="`分镜 ${idx + 1} 幕后备注`"
-                @input="!readonly && scheduleStoryboardSave()"
+                @input="!readonly && !storyboardSyncRunning && scheduleStoryboardSave()"
               />
             </div>
           </article>
@@ -396,10 +827,59 @@ async function saveAllAndGenerate() {
           <button
             type="button"
             class="primary v2-cta-generate"
-            :disabled="generating"
+            :disabled="generating || outlineSyncRunning || storyboardSyncRunning"
             @click="saveAllAndGenerate"
           >
             <UiIcon name="spark" />{{ generating ? '编辑部正在执行初稿闭环…' : '开始生成本章初稿' }}
+          </button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Custom overwrite confirmation modal (never native browser dialog) -->
+    <div
+      v-if="confirmSyncTarget"
+      class="v2-confirm-modal-backdrop"
+      role="presentation"
+      @click.self="confirmSyncTarget = null"
+    >
+      <div
+        class="v2-confirm-modal"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="sb-sync-confirm-title"
+        aria-describedby="sb-sync-confirm-desc"
+      >
+        <header class="v2-confirm-modal-head">
+          <h3 id="sb-sync-confirm-title">
+            {{
+              confirmSyncTarget === 'outline'
+                ? '确认从归档结果覆盖当前小纲？'
+                : '确认从归档结果重新拆分分镜？'
+            }}
+          </h3>
+          <button
+            type="button"
+            class="v2-icon-btn"
+            aria-label="关闭确认弹窗"
+            @click="confirmSyncTarget = null"
+          >
+            <UiIcon name="x" />
+          </button>
+        </header>
+        <div id="sb-sync-confirm-desc" class="v2-confirm-modal-body">
+          <p v-if="confirmSyncTarget === 'outline'">
+            当前章节已有小纲内容。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新概括本章小纲，完成后替换当前小纲。
+          </p>
+          <p v-else>
+            当前章节已有核心想法或分镜卡片。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新生成核心想法并拆分细节分镜卡片，完成后替换当前分镜。
+          </p>
+          <p class="v2-muted">已归档正文与正史台账不会被修改；生成完成后可随时手动微调。</p>
+        </div>
+        <footer class="v2-confirm-modal-foot">
+          <button type="button" @click="confirmSyncTarget = null">取消</button>
+          <button type="button" class="primary" @click="confirmReverseSync">
+            {{ confirmSyncTarget === 'outline' ? '确认重新概括' : '确认重新拆分' }}
           </button>
         </footer>
       </div>

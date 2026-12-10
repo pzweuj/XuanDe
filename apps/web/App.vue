@@ -99,6 +99,7 @@ const panel = ref<InstanceType<typeof Assistant>>()
 const assetChiefOpen = ref(false)
 const assetChiefRef = ref<InstanceType<typeof ChiefChat>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
+const storyboardEditorRef = ref<{ reload: () => Promise<void> } | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const reviewSelectMode = ref(false)
 const reviewSelectionRange = ref<{ start: number; end: number }>({ start: 0, end: 0 })
@@ -137,6 +138,7 @@ const revisionModalGraph = ref<WorkflowGraph | null>(null)
 const applyingRevision = ref(false)
 const discardingRevision = ref(false)
 const seenAutoOpenRevisionIds = new Set<string>()
+const handledReverseSyncGraphIds = new Set<string>()
 const draftGenerating = ref(false)
 const bgArchivingChapters = ref<string[]>([])
 const completingChapter = ref(false)
@@ -616,7 +618,14 @@ async function jumpFromAgent(
     if (detail.value?.id !== item.chapterId) {
       await openChapter(item.chapterId)
     }
-    if (item.source === 'chief_chat') {
+    if (
+      item.workflowKind === 'archive_outline' ||
+      item.workflowKind === 'archive_storyboard' ||
+      item.workflowKind === 'archive_reverse_sync'
+    ) {
+      chapterMode.value = 'storyboard'
+      mobilePane.value = '正文'
+    } else if (item.source === 'chief_chat') {
       assistantVisible.value = true
       mobilePane.value = '主编'
     } else {
@@ -2020,6 +2029,33 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     await settleBgArchiveGraph(book.value?.id ?? '', graph)
     return
   }
+  if (
+    graph.kind === 'archive_outline' ||
+    graph.kind === 'archive_storyboard' ||
+    graph.kind === 'archive_reverse_sync'
+  ) {
+    if (handledReverseSyncGraphIds.has(graph.id)) return
+    handledReverseSyncGraphIds.add(graph.id)
+    if (handledReverseSyncGraphIds.size > 200) {
+      const oldest = handledReverseSyncGraphIds.values().next().value
+      if (oldest) handledReverseSyncGraphIds.delete(oldest)
+    }
+    await refresh()
+    if (detail.value?.id === graph.chapter && chapterMode.value === 'storyboard') {
+      void storyboardEditorRef.value?.reload?.()
+    }
+    if (graph.summary?.skipped) {
+      notice(String(graph.summary.reason || '章节状态已变化，已跳过写入'))
+    } else if (graph.kind === 'archive_outline') {
+      notice('策划已根据归档结果重新概括本章小纲')
+    } else if (graph.kind === 'archive_storyboard') {
+      const count = Number(graph.summary?.beatCount ?? 0)
+      notice(count ? `策划已根据归档结果自动拆分 ${count} 条分镜卡片` : '策划已根据归档结果重新拆分分镜')
+    } else {
+      notice('策划已根据归档结果同步更新本章小纲与分镜')
+    }
+    return
+  }
   await refresh()
   if (graph.kind === 'draft_generate') {
     if (graph.summary?.appliedToDraft === false) {
@@ -2057,6 +2093,33 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
 async function onV2WorkflowFailed(graph: WorkflowGraph) {
   if (graph.kind === 'complete_archive') {
     await settleBgArchiveGraph(book.value?.id ?? '', graph)
+    return
+  }
+  if (
+    graph.kind === 'archive_outline' ||
+    graph.kind === 'archive_storyboard' ||
+    graph.kind === 'archive_reverse_sync'
+  ) {
+    if (handledReverseSyncGraphIds.has(graph.id)) return
+    handledReverseSyncGraphIds.add(graph.id)
+    if (handledReverseSyncGraphIds.size > 200) {
+      const oldest = handledReverseSyncGraphIds.values().next().value
+      if (oldest) handledReverseSyncGraphIds.delete(oldest)
+    }
+    await refresh()
+    if (detail.value?.id === graph.chapter && chapterMode.value === 'storyboard') {
+      void storyboardEditorRef.value?.reload?.()
+    }
+    if (graph.summary?.skipped) {
+      notice(String(graph.summary.reason || '章节状态已变化，已跳过写入'))
+    } else if (graph.kind === 'archive_outline') {
+      notice('策划已根据归档结果重新概括本章小纲')
+    } else if (graph.kind === 'archive_storyboard') {
+      const count = Number(graph.summary?.beatCount ?? 0)
+      notice(count ? `策划已根据归档结果自动拆分 ${count} 条分镜卡片` : '策划已根据归档结果重新拆分分镜')
+    } else {
+      notice('策划已根据归档结果同步更新本章小纲与分镜')
+    }
     return
   }
   await refresh().catch(() => {})
@@ -3183,9 +3246,13 @@ function archiveRange() {
 
           <StoryboardEditor
             v-if="chapterMode === 'storyboard' && book"
+            ref="storyboardEditorRef"
             :book-id="book.id"
             :chapter-id="detail.id"
             :chapter-title="detail.title"
+            :chapter-archive="detail.archive"
+            :chapter-revision="detail.revision"
+            :archiving="currentChapterArchiving"
             :outline="detail.outline"
             :storyboard="detail.storyboard"
             :scenes="detail.scenes"
@@ -3194,6 +3261,8 @@ function archiveRange() {
             @saved="(sb) => { if (detail) detail.storyboard = sb }"
             @outline-saved="(val) => { if (detail) detail.outline = val }"
             @generate-draft="startV2DraftGenerate"
+            @reverse-sync-started="(gid) => { if (detail) setActiveChapterGraph(detail.id, gid) }"
+            @reverse-sync-done="onV2WorkflowDone"
           />
 
           <div

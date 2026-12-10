@@ -67,6 +67,8 @@ export function describeToolCall(toolName: string, args: unknown): string {
       return '派发策划批量生成/重排小纲'
     case 'dispatch_draft':
       return '派发单章初稿全闭环工作流'
+    case 'dispatch_archive_sync':
+      return `派发策划从归档结果反推${a.target === 'outline' ? '小纲' : a.target === 'storyboard' ? '分镜' : '小纲与分镜'}`
     case 'submit_scene_segments':
       return '提交章节场景切片'
     case 'submit_archive_bundle':
@@ -348,6 +350,10 @@ export function buildProposalTools(
 export interface ChiefDispatchCallbacks {
   onAction: (action: Record<string, unknown>) => void
   dispatchDraft?: (cid: string) => Promise<{ graphId: string }>
+  dispatchArchiveSync?: (
+    cid: string,
+    target: 'outline' | 'storyboard' | 'both',
+  ) => Promise<{ graphId: string }>
   dispatchReview?: (cid: string) => Promise<{ graphId: string; annotationCount?: number }>
   dispatchBlueprintOutlines?: (opts: {
     volumeName?: string
@@ -892,6 +898,55 @@ export function buildChiefTools(
           graphId: res.graphId,
         })
         return textResult({ ok: true, chapter: ch.title, ...res })
+      },
+    })
+  }
+
+  if (callbacks.dispatchArchiveSync) {
+    tools.push({
+      name: 'dispatch_archive_sync',
+      label: '从归档反推小纲/分镜',
+      description:
+        '仅对已归档章节（archive="ready"）有效：派发策划（planner）依据该章已归档定稿正文、场景切片与正史变化，重新概括章节小纲和/或自动拆分导演分镜。',
+      parameters: {
+        type: 'object',
+        properties: {
+          chapterId: { type: 'string', description: '可选：章节 UUID' },
+          chapterTitle: { type: 'string', description: '可选：章节标题' },
+          target: {
+            type: 'string',
+            enum: ['outline', 'storyboard', 'both'],
+            description: '同步范围：outline（仅重括小纲）| storyboard（仅拆分分镜）| both（同时更新小纲与分镜）',
+          },
+        },
+        required: ['target'],
+      },
+      execute: async (
+        _id,
+        params: { chapterId?: string; chapterTitle?: string; target?: 'outline' | 'storyboard' | 'both' },
+      ) => {
+        const ch = resolveChapter(params.chapterId, params.chapterTitle)
+        if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+        const target =
+          params.target === 'outline' || params.target === 'storyboard' || params.target === 'both'
+            ? params.target
+            : 'both'
+        try {
+          const res = await callbacks.dispatchArchiveSync!(ch.id, target)
+          callbacks.onAction({
+            type: 'dispatch_archive_sync',
+            chapterId: ch.id,
+            chapterTitle: ch.title,
+            target,
+            graphId: res.graphId,
+          })
+          return textResult({ ok: true, chapter: ch.title, target, ...res })
+        } catch (err) {
+          return textResult({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
       },
     })
   }

@@ -1092,6 +1092,43 @@ export class Book {
       manual: String(r.revision) === 'manual',
     }))
   }
+  chapterArchivedSpans(
+    cid: string,
+    revision: string,
+  ): Array<{ id: string; start: number; end: number; pov: string; time: string; day: number | null }> {
+    const rows = this.db
+      .prepare(
+        'SELECT id,start,end,pov,time,day FROM scene_spans WHERE chapter=? AND revision=? ORDER BY start ASC',
+      )
+      .all(uid.parse(cid), revision)
+    return rows.map((r) => ({
+      id: String(r.id),
+      start: Number(r.start),
+      end: Number(r.end),
+      pov: String(r.pov),
+      time: String(r.time),
+      day: r.day === null ? null : Number(r.day),
+    }))
+  }
+  chapterArchivedFacts(cid: string, revision: string): RecordFact[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id,chapter,revision,day,status,data
+         FROM facts
+         WHERE chapter=? AND (revision=? OR revision='manual') AND status!='rejected'
+         ORDER BY rowid ASC`,
+      )
+      .all(uid.parse(cid), revision)
+    return rows.map((r) => ({
+      ...JSON.parse(String(r.data)),
+      id: String(r.id),
+      chapter: String(r.chapter),
+      revision: String(r.revision),
+      day: r.day === null ? null : Number(r.day),
+      status: String(r.status),
+      manual: String(r.revision) === 'manual',
+    }))
+  }
   addManualFact(input: {
     chapter: string
     kind: RecordFact['kind']

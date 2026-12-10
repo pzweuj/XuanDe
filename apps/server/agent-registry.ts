@@ -170,6 +170,9 @@ export const WORKFLOW_LABELS: Record<string, string> = {
   revise_local: '局部精修',
   revise_chapter: '整章修订',
   complete_archive: '后台归档入库',
+  archive_outline: '从归档概括小纲',
+  archive_storyboard: '从归档拆分分镜',
+  archive_reverse_sync: '从归档同步小纲与分镜',
   blueprint: '立项蓝图',
   blueprint_outlines: '批量分章小纲',
   blueprint_generate: '立项蓝图',
@@ -190,6 +193,9 @@ export const WORKFLOW_LABELS: Record<string, string> = {
 
 export const RETRYABLE_WORKFLOW_KINDS = new Set([
   'complete_archive',
+  'archive_outline',
+  'archive_storyboard',
+  'archive_reverse_sync',
   'annotations_review',
   'draft_generate',
   'revise_local',

@@ -39,6 +39,9 @@ const retryingId = ref('')
 
 const retryableKinds = new Set([
   'complete_archive',
+  'archive_outline',
+  'archive_storyboard',
+  'archive_reverse_sync',
   'annotations_review',
   'draft_generate',
   'revise_local',

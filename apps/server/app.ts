@@ -9,7 +9,7 @@ import { Jobs, taskSchema } from './workflows.js'
 import { WorkflowScheduler } from './scheduler.js'
 import { AgentRegistry, type AgentTaskNotification } from './agent-registry.js'
 import { BlueprintService, batchOutlinesSchema, blueprintGenerateSchema } from './blueprint.js'
-import { Orchestrator } from './orchestrator.js'
+import { Orchestrator, archiveReverseSyncTargetSchema } from './orchestrator.js'
 import { listReconciledAnnotations, locateQuoteOffset } from './annotations.js'
 import { revertAuditLog } from './asset-merger.js'
 import {
@@ -919,6 +919,16 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.put(cp + '/storyboard', async (r) => {
     const input = chapterStoryboardSchema.partial().parse(r.body)
     return book(r).saveStoryboard(cid(r), input)
+  })
+  // 2b. Closed-loop Reverse Feedback: Archived Result -> Re-summarize Outline / Split Storyboards (Planner)
+  app.post(cp + '/archive/reverse-sync', async (r) => {
+    const body = z
+      .object({
+        target: archiveReverseSyncTargetSchema.default('outline'),
+      })
+      .parse(r.body ?? {})
+    const { graphId } = orchestrator.startArchiveReverseSync(book(r), cid(r), body.target)
+    return { graphId, target: body.target }
   })
 
   // 3. Single-Chapter Draft Generation (Stage 3: Author-triggered Mode B Full Closed Loop)

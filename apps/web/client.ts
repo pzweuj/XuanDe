@@ -570,6 +570,7 @@ export const toolNames: Record<string, string> = {
   dispatch_review: '派发 AI 复审',
   dispatch_blueprint: '派发批量小纲重排',
   dispatch_draft: '派发初稿生成工作流',
+  dispatch_archive_sync: '从归档反推小纲/分镜',
 }
 export type AnnotationSource = 'author' | 'continuity' | 'editor' | 'storyboard'
 export type AnnotationStatus = 'open' | 'accepted' | 'dismissed' | 'resolved'
@@ -763,6 +764,9 @@ export const workflowKindNames: Record<string, string> = {
   revise_local: '局部并行修订',
   revise_chapter: '整章统筹修订',
   complete_archive: '完章静默归档入库',
+  archive_outline: '从归档概括小纲',
+  archive_storyboard: '从归档拆分分镜',
+  archive_reverse_sync: '从归档同步小纲与分镜',
 }
 export const factKindNames: Record<FactKind, string> = {
   temporary: '短期状态',

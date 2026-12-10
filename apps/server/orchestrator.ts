@@ -69,6 +69,7 @@ import {
   parseCombinedArchiveAnswer,
   proposalItemSchema,
   scenesSchema,
+  storyboardBeatSchema,
   type AnnotationRecord,
   type ChapterStoryboard,
   type ChiefMessageRecord,
@@ -139,6 +140,61 @@ const repairPlanSchema = z.object({
   directives: z.array(z.string().min(1).max(600)).min(1).max(30),
   preserveBeats: z.array(z.string().max(240)).max(30).optional().default([]),
 })
+
+export const archiveReverseSyncTargetSchema = z.enum(['outline', 'storyboard', 'both'])
+export type ArchiveReverseSyncTarget = z.infer<typeof archiveReverseSyncTargetSchema>
+
+const archiveOutlineSchema = z.preprocess((raw) => {
+  if (typeof raw === 'string') return { outline: raw.trim() }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    const text = obj.outline ?? obj.chapterOutline ?? obj.summary ?? ''
+    return { outline: typeof text === 'string' ? text.trim() : String(text ?? '').trim() }
+  }
+  return raw
+}, z.object({
+  outline: z.string().trim().min(10, '概括后的章节小纲内容过短').max(16000),
+}))
+
+const archiveStoryboardSchema = z.preprocess((raw) => {
+  if (Array.isArray(raw)) {
+    return { chapterIntent: '', storyboards: raw }
+  }
+  if (!raw || typeof raw !== 'object') return raw
+  const obj = raw as Record<string, unknown>
+  const rawBeats = Array.isArray(obj.storyboards)
+    ? obj.storyboards
+    : Array.isArray(obj.beats)
+      ? obj.beats
+      : []
+  const normalizedBeats = rawBeats
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .slice(0, 60)
+    .map((b, idx) => {
+      const rawPri = String(b.priority ?? 'must_hit').trim().toLowerCase()
+      const priority =
+        rawPri === 'optional' || /可选|润色|次要/.test(rawPri) ? 'optional' : 'must_hit'
+      const title = String(b.title ?? b.name ?? '').trim().slice(0, 240) || `分镜 ${idx + 1}`
+      const detail = String(b.detail ?? b.description ?? b.content ?? '').trim().slice(0, 8000)
+      const povHint = String(b.povHint ?? b.pov ?? '').trim().slice(0, 120)
+      const secretNote = String(b.secretNote ?? b.secret ?? '').trim().slice(0, 4000)
+      return {
+        id: 'beat_' + id().slice(0, 8),
+        title,
+        detail,
+        priority,
+        povHint,
+        secretNote,
+      }
+    })
+  return {
+    chapterIntent: String(obj.chapterIntent ?? obj.intent ?? '').trim().slice(0, 12000),
+    storyboards: normalizedBeats,
+  }
+}, z.object({
+  chapterIntent: z.string().max(12000).default(''),
+  storyboards: z.array(storyboardBeatSchema).min(1, '至少需拆分出 1 条分镜卡片').max(60),
+}))
 
 export interface RevisionPlanResult {
   recommendedMode: 'local' | 'chapter'
@@ -2328,6 +2384,259 @@ export class Orchestrator {
   }
 
   /**
+   * Closed-loop reverse feedback:
+   * Given an already-archived chapter (archive === 'ready'), dispatch Planner to
+   * re-summarize the chapter outline and/or reverse-split director storyboards
+   * strictly grounded in the archived prose, scene spans, and canon facts.
+   */
+  startArchiveReverseSync(
+    book: Book,
+    cid: string,
+    target: ArchiveReverseSyncTarget = 'outline',
+  ): { graphId: string; done: Promise<void> } {
+    book.sync(cid)
+    const ch = book.chapter(cid)
+    if (!ch.revision || ch.archive !== 'ready') {
+      fail(409, '仅已归档章节支持从归档结果概括小纲或拆分分镜，请先完成定稿并等待归档就绪')
+    }
+    if (this.scheduler.isArchiveRunning(book.bookId, cid)) {
+      fail(409, '本章正在后台归档中，请等待归档完成后再执行')
+    }
+    const revision = ch.revision
+    const archivedText = book.revision(revision)
+    if (!archivedText.trim()) {
+      fail(409, '本章已归档正文为空，无法概括小纲或拆分分镜')
+    }
+    if (!this.settings.list().bindings.planner) {
+      fail(400, '尚未为「策划」角色绑定模型，请先在设置中配置')
+    }
+
+    const activeGraphs = this.scheduler
+      .listGraphs(book, cid, 20, true)
+      .filter((g) => g.status === 'queued' || g.status === 'running')
+    const overlaps = activeGraphs.some((g) => {
+      if (g.kind === 'archive_reverse_sync') return true
+      if (target === 'both') return g.kind === 'archive_outline' || g.kind === 'archive_storyboard'
+      if (target === 'outline') return g.kind === 'archive_outline'
+      return g.kind === 'archive_storyboard'
+    })
+    if (overlaps) {
+      fail(409, '本章正在从归档结果同步小纲或分镜，请等待当前任务完成')
+    }
+
+    const isObsolete = () => {
+      book.sync(cid)
+      const cur = book.chapter(cid)
+      return cur.revision !== revision || cur.archive !== 'ready'
+    }
+
+    const spans = book.chapterArchivedSpans(cid, revision)
+    const archivedScenes = spans.map((s, i) => ({
+      index: i + 1,
+      id: s.id,
+      pov: s.pov,
+      time: s.time,
+      day: s.day,
+      chars: Math.max(0, s.end - s.start),
+      opening: archivedText
+        .slice(s.start, Math.min(s.end, s.start + 60))
+        .replace(/\s+/g, ' ')
+        .trim(),
+    }))
+    const archivedFacts = book
+      .chapterArchivedFacts(cid, revision)
+      .slice(0, 80)
+      .map((f) =>
+        stripEmpty({
+          scene: f.scene,
+          kind: f.kind,
+          subject: f.subject,
+          key: f.key,
+          value: f.value,
+          action: f.action,
+          audience: f.audience === 'private' ? 'private' : undefined,
+          day: f.day,
+          evidence: f.evidence.length > 100 ? f.evidence.slice(0, 100) + '…' : f.evidence,
+        }),
+      )
+    const archivedDependencies = book.deps(cid).slice(0, 30)
+    const volumeSummary = book.volumes().find((v) => v.name === ch.volume)?.summary ?? ''
+    const bookOutline = book.notes().outline.slice(0, 3000)
+    const activeDecisions = book.activeDecisionsForChapter(cid).map((d) => ({
+      scope: d.scope,
+      category: d.category,
+      content: d.content,
+    }))
+    const { characterCards, lore } = buildContinuityAssets(book, cid, archivedText, [], 10_000)
+    const previousOutline = book.chapterOutline(cid)
+    const existingStoryboard = book.storyboard(cid)
+
+    // Static book & archived-chapter fields come FIRST to maximize prompt-prefix cache hit rate
+    // when outline & storyboard reverse-sync nodes run in parallel or back-to-back.
+    const sharedPayloadBase: Record<string, unknown> = stripEmpty({
+      bookTitle: book.title,
+      volume: ch.volume,
+      volumeSummary,
+      bookOutline,
+      chapterTitle: ch.title,
+      chapterWords: wordCount(archivedText),
+      activeDecisions,
+      characterCards,
+      lore,
+      archivedScenes,
+      archivedFacts,
+      archivedDependencies,
+      archivedText: archivedText.slice(0, 40_000),
+    })
+
+    const nodes: WorkflowNodeSpec[] = []
+
+    if (target === 'outline' || target === 'both') {
+      nodes.push({
+        nodeKey: 'planner_reverse_outline',
+        role: 'planner',
+        label: '策划 · 根据归档结果重新概括本章小纲',
+        inputSummary: `${ch.title} · ${wordCount(archivedText)} 字 · ${archivedScenes.length} 场 · ${archivedFacts.length} 条正史`,
+        run: async (ctx) => {
+          if (isObsolete()) {
+            return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入小纲' }
+          }
+          ctx.setActivity('策划正在通读已归档定稿与正史变化，重新概括本章小纲…')
+          const payload: Record<string, unknown> = {
+            ...sharedPayloadBase,
+            ...(previousOutline.trim() ? { previousOutline } : {}),
+            task:
+              '请严格依据本章已归档定稿正文（archivedText）、归档场景切片（archivedScenes）与本章归档正史变化（archivedFacts），重新概括一份准确、凝练、可供后续章节接力与全书对照的本章小纲。' +
+              '若 previousOutline 中存在正文未写或已改道的情节，必须以已归档定稿实况为准，严禁捏造未发生情节。' +
+              '请涵盖：开篇承接、核心事件与冲突推进、关键人物决策与状态/物品/关系变化、以及章末落点或悬念（约 200~500 字，分段清晰自然）。' +
+              '严格只返回 JSON 对象：{"outline":"概括后的完整章节小纲"}。',
+          }
+          const { data } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
+            ctx,
+            stepLabel: '策划：从归档结果概括小纲',
+            tools: buildResearchTools(book, cid, 'earlier'),
+            allowRetryWithTools: true,
+            maxTokens: 4096,
+            validate: (t) => archiveOutlineSchema.parse(jsonResult(t)),
+          })
+          if (isObsolete()) {
+            return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入小纲' }
+          }
+          book.saveOutlineUnchecked(cid, data.outline)
+          return {
+            revision,
+            outline: data.outline,
+            charCount: data.outline.length,
+          }
+        },
+      })
+    }
+
+    if (target === 'storyboard' || target === 'both') {
+      nodes.push({
+        nodeKey: 'planner_reverse_storyboard',
+        role: 'planner',
+        label: '策划 · 根据归档结果自动拆分导演分镜',
+        inputSummary: `${ch.title} · ${wordCount(archivedText)} 字 · ${archivedScenes.length} 场 · ${archivedFacts.length} 条正史`,
+        run: async (ctx) => {
+          if (isObsolete()) {
+            return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入分镜' }
+          }
+          ctx.setActivity('策划正在依据已归档定稿与场景切片，自动拆分导演分镜卡片…')
+          const hasExistingSb =
+            Boolean(existingStoryboard.chapterIntent.trim()) ||
+            existingStoryboard.storyboards.length > 0
+          const payload: Record<string, unknown> = {
+            ...sharedPayloadBase,
+            ...(previousOutline.trim() ? { previousOutline } : {}),
+            ...(hasExistingSb
+              ? {
+                  existingStoryboard: {
+                    chapterIntent: existingStoryboard.chapterIntent,
+                    storyboards: existingStoryboard.storyboards.map((b) =>
+                      stripEmpty({
+                        title: b.title,
+                        detail: b.detail,
+                        priority: b.priority,
+                        povHint: b.povHint,
+                        secretNote: b.secretNote,
+                      }),
+                    ),
+                  },
+                }
+              : {}),
+            task:
+              '请严格依据本章已归档定稿正文（archivedText）、归档场景切片（archivedScenes）与本章归档正史变化（archivedFacts），反向拆解出结构清晰的「导演分镜」方案，覆盖定稿中实际落地的核心节拍。' +
+              '1. chapterIntent：概括定稿实际呈现的核心创作意图、整体氛围、节奏特征与本章信息披露边界（约 80~260 字）。' +
+              '2. storyboards：按定稿叙事顺序拆分为 3~12 条细节分镜卡片（每条对应一个清晰的剧情节拍或场景转折；须覆盖全部归档场次与关键正史变化，严禁编造正文未写的内容）。' +
+              '   - title：简明节拍标题（6~20 字）；' +
+              '   - detail：具体可观察动作、关键台词要点、物件流转、情绪转折或信息披露点（50~220 字）；' +
+              '   - priority："must_hit"（主线推进、关键决策、正史状态变化、核心伏笔或反转）或 "optional"（氛围铺垫、细节呼应、过渡润色）；' +
+              '   - povHint：该节拍对应视角人物主名；' +
+              '   - secretNote：仅当该节拍确有受人物私密背景/隐藏词条/原有分镜 secretNote 支撑的幕后伏笔含义时填写，否则填 ""。' +
+              '严格只返回 JSON 对象：{"chapterIntent":"...","storyboards":[{"title":"...","detail":"...","priority":"must_hit|optional","povHint":"...","secretNote":""}]}。',
+          }
+          const { data } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
+            ctx,
+            stepLabel: '策划：从归档结果拆分分镜',
+            tools: buildResearchTools(book, cid, 'earlier'),
+            allowRetryWithTools: true,
+            maxTokens: 6144,
+            validate: (t) => archiveStoryboardSchema.parse(jsonResult(t)),
+          })
+          if (isObsolete()) {
+            return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入分镜' }
+          }
+          const saved = book.saveStoryboard(cid, {
+            chapterIntent: data.chapterIntent,
+            storyboards: data.storyboards,
+          })
+          const mustHitCount = saved.storyboards.filter((b) => b.priority === 'must_hit').length
+          return {
+            revision,
+            chapterIntent: saved.chapterIntent,
+            beatCount: saved.storyboards.length,
+            mustHitCount,
+            storyboard: saved,
+          }
+        },
+      })
+    }
+
+    const graphKind =
+      target === 'outline'
+        ? 'archive_outline'
+        : target === 'storyboard'
+          ? 'archive_storyboard'
+          : 'archive_reverse_sync'
+
+    return this.scheduler.startGraph(book, {
+      kind: graphKind,
+      chapter: cid,
+      input: { target, revision },
+      nodes,
+      onComplete: (results) => {
+        const outlineRes = results.get('planner_reverse_outline')
+        const sbRes = results.get('planner_reverse_storyboard')
+        const skipped = Boolean(
+          (outlineRes?.skipped && (!sbRes || sbRes.skipped)) ||
+            (sbRes?.skipped && !outlineRes),
+        )
+        return stripEmpty({
+          target,
+          revision,
+          skipped: skipped ? true : undefined,
+          reason: skipped ? String(outlineRes?.reason ?? sbRes?.reason ?? '') : undefined,
+          outlineCharCount:
+            typeof outlineRes?.charCount === 'number' ? outlineRes.charCount : undefined,
+          beatCount: typeof sbRes?.beatCount === 'number' ? sbRes.beatCount : undefined,
+          mustHitCount: typeof sbRes?.mustHitCount === 'number' ? sbRes.mustHitCount : undefined,
+        })
+      },
+    })
+  }
+
+  /**
    * Full-book / chapter-level Chief Multi-Turn Copilot Chat.
    * Persists conversation history in `chief_messages`, reads `editorial_decisions`,
    * and gives Chief full research + editorial dispatch tools.
@@ -2444,6 +2753,10 @@ export class Orchestrator {
           const { graphId } = this.startDraftPipeline(book, targetCid)
           return { graphId }
         },
+        dispatchArchiveSync: async (targetCid, syncTarget) => {
+          const { graphId } = this.startArchiveReverseSync(book, targetCid, syncTarget)
+          return { graphId }
+        },
       }),
     ]
 
@@ -2530,6 +2843,19 @@ export class Orchestrator {
         annotationIds,
         instruction: String(g.input?.instruction ?? ''),
       })
+    }
+    if (
+      g.kind === 'archive_outline' ||
+      g.kind === 'archive_storyboard' ||
+      g.kind === 'archive_reverse_sync'
+    ) {
+      const target: ArchiveReverseSyncTarget =
+        g.kind === 'archive_outline'
+          ? 'outline'
+          : g.kind === 'archive_storyboard'
+            ? 'storyboard'
+            : 'both'
+      return this.startArchiveReverseSync(book, ch.id, target)
     }
     fail(400, `暂不支持直接重试 ${g.kind} 类型工作流，请重新发起`)
   }
