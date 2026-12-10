@@ -34,21 +34,55 @@ interface HandleRect {
   left: number
   top: number
   height: number
+  compactPin?: boolean
 }
 
 const startHandle = ref<HandleRect | null>(null)
 const endHandle = ref<HandleRect | null>(null)
 const isDragging = ref(false)
+const activeHandleVisual = ref<'start' | 'end' | null>(null)
+const dragRange = ref<{ start: number; end: number } | null>(null)
 
-type ReviewSegment = {
-  key: string
+const effectiveSelectionStart = computed(() =>
+  dragRange.value ? dragRange.value.start : props.selectionStart,
+)
+const effectiveSelectionEnd = computed(() =>
+  dragRange.value ? dragRange.value.end : props.selectionEnd,
+)
+
+const hasSelection = computed(
+  () => effectiveSelectionEnd.value > effectiveSelectionStart.value && effectiveSelectionStart.value >= 0,
+)
+
+interface BaseSegment {
   start: number
   end: number
   text: string
   annKind: '' | 'continuity' | 'editor' | 'author'
   annId: string
   annActive: boolean
+}
+
+interface RenderSegment extends BaseSegment {
   selected: boolean
+}
+
+interface BaseParagraph {
+  index: number
+  start: number
+  end: number
+  segments: BaseSegment[]
+  unselectedSegments: RenderSegment[]
+  allSelectedSegments: RenderSegment[]
+}
+
+interface RenderParagraph {
+  index: number
+  start: number
+  end: number
+  base: BaseParagraph
+  selKey: string
+  segments: RenderSegment[]
 }
 
 function sourcePriority(src: ReviewAnnotationRange['source']): number {
@@ -57,59 +91,36 @@ function sourcePriority(src: ReviewAnnotationRange['source']): number {
   return 1
 }
 
-const hasSelection = computed(
-  () => props.selectionEnd > props.selectionStart && props.selectionStart >= 0,
-)
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
 
-const segments = computed<ReviewSegment[]>(() => {
+function clampOffset(offset: number): number {
+  return clamp(offset, 0, props.text.length)
+}
+
+// Precompute paragraph chunks + annotation highlights only when text or annotations change.
+// Never recomputes while dragging selection handles.
+const baseParagraphs = computed<BaseParagraph[]>(() => {
   const body = props.text
   if (!body) return []
 
-  type EventItem =
-    | { pos: number; kind: 'ann'; delta: 1 | -1; range: ReviewAnnotationRange }
-    | { pos: number; kind: 'sel'; delta: 1 | -1 }
-
-  const events: EventItem[] = []
+  type AnnEvent = { pos: number; delta: 1 | -1; range: ReviewAnnotationRange }
+  const events: AnnEvent[] = []
   for (const r of props.annotationRanges) {
-    const start = Math.max(0, Math.min(body.length, r.start))
-    const end = Math.max(0, Math.min(body.length, r.end))
+    const start = clamp(r.start, 0, body.length)
+    const end = clamp(r.end, 0, body.length)
     if (end <= start) continue
-    events.push({ pos: start, kind: 'ann', delta: 1, range: r })
-    events.push({ pos: end, kind: 'ann', delta: -1, range: r })
+    events.push({ pos: start, delta: 1, range: r })
+    events.push({ pos: end, delta: -1, range: r })
   }
-
-  const selStart = Math.max(0, Math.min(body.length, props.selectionStart))
-  const selEnd = Math.max(0, Math.min(body.length, props.selectionEnd))
-  if (selEnd > selStart) {
-    events.push({ pos: selStart, kind: 'sel', delta: 1 })
-    events.push({ pos: selEnd, kind: 'sel', delta: -1 })
-  }
-
-  if (!events.length) {
-    return [
-      {
-        key: `0-${body.length}`,
-        start: 0,
-        end: body.length,
-        text: body,
-        annKind: '',
-        annId: '',
-        annActive: false,
-        selected: false,
-      },
-    ]
-  }
-
   events.sort((a, b) => a.pos - b.pos)
 
   const activeId = props.activeAnnotationId
   const covering = new Set<ReviewAnnotationRange>()
-  let selDepth = 0
-  const out: ReviewSegment[] = []
-  let cursor = 0
-  let ei = 0
+  const baseSegs: BaseSegment[] = []
 
-  const emitSlice = (start: number, end: number) => {
+  const pushBaseSlice = (start: number, end: number) => {
     if (end <= start) return
     let top: ReviewAnnotationRange | null = null
     let hasActive = false
@@ -131,41 +142,165 @@ const segments = computed<ReviewSegment[]>(() => {
         : top.source === 'continuity'
           ? 'continuity'
           : 'editor'
-    out.push({
-      key: `${start}-${end}-${top?.id ?? ''}-${selDepth > 0 ? 1 : 0}`,
+    baseSegs.push({
       start,
       end,
       text: body.slice(start, end),
       annKind,
       annId: top?.id ?? '',
       annActive: hasActive,
-      selected: selDepth > 0,
     })
   }
 
+  let cursor = 0
+  let ei = 0
   while (ei < events.length) {
     const pos = events[ei].pos
     if (pos > cursor) {
-      emitSlice(cursor, pos)
+      pushBaseSlice(cursor, pos)
       cursor = pos
     }
     while (ei < events.length && events[ei].pos === pos) {
       const ev = events[ei++]
-      if (ev.kind === 'ann') {
-        if (ev.delta === 1) covering.add(ev.range)
-        else covering.delete(ev.range)
-      } else {
-        selDepth += ev.delta
-      }
+      if (ev.delta === 1) covering.add(ev.range)
+      else covering.delete(ev.range)
     }
   }
-  if (cursor < body.length) emitSlice(cursor, body.length)
-  return out
+  if (cursor < body.length) pushBaseSlice(cursor, body.length)
+
+  // Partition into paragraph chunks (split after each '\n', and subdivide very long walls of text)
+  const MAX_CHUNK_LEN = 800
+  const paragraphs: BaseParagraph[] = []
+  let pStart = 0
+  let segIdx = 0
+  let pIndex = 0
+
+  while (pStart < body.length) {
+    const nl = body.indexOf('\n', pStart)
+    let pEnd = nl === -1 ? body.length : nl + 1
+    if (pEnd - pStart > MAX_CHUNK_LEN) {
+      pEnd = pStart + MAX_CHUNK_LEN
+    }
+
+    const pSegs: BaseSegment[] = []
+    while (segIdx < baseSegs.length && baseSegs[segIdx].end <= pStart) {
+      segIdx++
+    }
+    let scan = segIdx
+    while (scan < baseSegs.length && baseSegs[scan].start < pEnd) {
+      const seg = baseSegs[scan]
+      const s = Math.max(pStart, seg.start)
+      const e = Math.min(pEnd, seg.end)
+      if (e > s) {
+        pSegs.push({
+          ...seg,
+          start: s,
+          end: e,
+          text:
+            s === seg.start && e === seg.end
+              ? seg.text
+              : seg.text.slice(s - seg.start, e - seg.start),
+        })
+      }
+      if (seg.end <= pEnd) {
+        scan++
+        segIdx = scan
+      } else {
+        break
+      }
+    }
+
+    const unselectedSegments: RenderSegment[] = pSegs.map((s) => ({ ...s, selected: false }))
+    const allSelectedSegments: RenderSegment[] = pSegs.map((s) => ({ ...s, selected: true }))
+    paragraphs.push({
+      index: pIndex++,
+      start: pStart,
+      end: pEnd,
+      segments: pSegs,
+      unselectedSegments,
+      allSelectedSegments,
+    })
+    pStart = pEnd
+  }
+
+  return paragraphs
 })
 
-function clampOffset(offset: number): number {
-  return Math.max(0, Math.min(props.text.length, offset))
-}
+// Apply active selection only to paragraphs that overlap [selStart, selEnd).
+// Combined with v-memo="[para.base, para.selKey]", dragging touches only 1-2 paragraphs per frame.
+const renderedParagraphs = computed<RenderParagraph[]>(() => {
+  const paras = baseParagraphs.value
+  const selStart = clampOffset(effectiveSelectionStart.value)
+  const selEnd = clampOffset(effectiveSelectionEnd.value)
+  const hasSel = selEnd > selStart
+
+  return paras.map((p) => {
+    if (!hasSel || p.end <= selStart || p.start >= selEnd) {
+      return {
+        index: p.index,
+        start: p.start,
+        end: p.end,
+        base: p,
+        selKey: '',
+        segments: p.unselectedSegments,
+      }
+    }
+    const ls = Math.max(p.start, selStart)
+    const le = Math.min(p.end, selEnd)
+    if (ls === p.start && le === p.end) {
+      return {
+        index: p.index,
+        start: p.start,
+        end: p.end,
+        base: p,
+        selKey: 'all',
+        segments: p.allSelectedSegments,
+      }
+    }
+    const out: RenderSegment[] = []
+    for (const seg of p.segments) {
+      if (seg.end <= ls || seg.start >= le) {
+        out.push({ ...seg, selected: false })
+        continue
+      }
+      if (seg.start < ls) {
+        out.push({
+          ...seg,
+          end: ls,
+          text: seg.text.slice(0, ls - seg.start),
+          selected: false,
+        })
+      }
+      const midStart = Math.max(seg.start, ls)
+      const midEnd = Math.min(seg.end, le)
+      if (midEnd > midStart) {
+        out.push({
+          ...seg,
+          start: midStart,
+          end: midEnd,
+          text: seg.text.slice(midStart - seg.start, midEnd - seg.start),
+          selected: true,
+        })
+      }
+      if (seg.end > le) {
+        out.push({
+          ...seg,
+          start: le,
+          text: seg.text.slice(le - seg.start),
+          selected: false,
+        })
+      }
+    }
+    return {
+      index: p.index,
+      start: p.start,
+      end: p.end,
+      base: p,
+      selKey: `${ls}:${le}`,
+      segments: out,
+    }
+  })
+})
 
 function getOffsetFromNode(node: Node | null, localOffset: number): number | null {
   const root = contentEl.value
@@ -176,7 +311,7 @@ function getOffsetFromNode(node: Node | null, localOffset: number): number | nul
     const segStart = Number(span.dataset.segStart)
     const segEnd = Number(span.dataset.segEnd)
     if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) return null
-    return Math.max(segStart, Math.min(segEnd, segStart + localOffset))
+    return clamp(segStart + localOffset, segStart, segEnd)
   }
   if (node.nodeType === Node.ELEMENT_NODE) {
     const el = node as HTMLElement
@@ -184,95 +319,14 @@ function getOffsetFromNode(node: Node | null, localOffset: number): number | nul
     if (span && root.contains(span)) {
       const segStart = Number(span.dataset.segStart)
       const segEnd = Number(span.dataset.segEnd)
+      if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) return null
       return localOffset <= 0 ? segStart : segEnd
     }
   }
   return null
 }
 
-function getOffsetByRectFallback(clientX: number, clientY: number): number | null {
-  const root = contentEl.value
-  if (!root) return null
-  const rootRect = root.getBoundingClientRect()
-  if (clientY < rootRect.top) return 0
-  if (clientY > rootRect.bottom) return props.text.length
-
-  const spans = root.querySelectorAll<HTMLElement>('[data-seg-start]')
-  let bestSpan: HTMLElement | null = null
-  let bestDist = Number.POSITIVE_INFINITY
-
-  for (let i = 0; i < spans.length; i++) {
-    const span = spans[i]
-    const rects = span.getClientRects()
-    for (let j = 0; j < rects.length; j++) {
-      const r = rects[j]
-      if (r.width === 0 && r.height === 0) continue
-      const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0
-      const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
-      const dist = dy * 4 + dx
-      if (dist < bestDist) {
-        bestDist = dist
-        bestSpan = span
-        if (dist === 0) break
-      }
-    }
-    if (bestDist === 0) break
-  }
-
-  if (!bestSpan) return null
-  const segStart = Number(bestSpan.dataset.segStart)
-  const segEnd = Number(bestSpan.dataset.segEnd)
-  const textNode = bestSpan.firstChild
-  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return segStart
-
-  const len = textNode.textContent?.length ?? 0
-  if (len <= 1) return segStart
-
-  const range = document.createRange()
-  let bestIdx = 0
-  let bestCharDist = Number.POSITIVE_INFINITY
-  // Coarse step then fine search for long spans
-  const step = len > 120 ? Math.max(1, Math.floor(len / 40)) : 1
-  let coarseIdx = 0
-  for (let idx = 0; idx < len; idx += step) {
-    range.setStart(textNode, idx)
-    range.setEnd(textNode, Math.min(len, idx + 1))
-    const r = range.getBoundingClientRect()
-    if (r.width === 0 && r.height === 0) continue
-    const cy = r.top + r.height / 2
-    const cx = r.left + r.width / 2
-    const dist = Math.abs(clientY - cy) * 5 + Math.abs(clientX - cx)
-    if (dist < bestCharDist) {
-      bestCharDist = dist
-      coarseIdx = idx
-      bestIdx = idx
-    }
-  }
-  if (step > 1) {
-    const lo = Math.max(0, coarseIdx - step)
-    const hi = Math.min(len - 1, coarseIdx + step)
-    for (let idx = lo; idx <= hi; idx++) {
-      range.setStart(textNode, idx)
-      range.setEnd(textNode, Math.min(len, idx + 1))
-      const r = range.getBoundingClientRect()
-      if (r.width === 0 && r.height === 0) continue
-      const cy = r.top + r.height / 2
-      const cx = r.left + r.width / 2
-      const dist = Math.abs(clientY - cy) * 5 + Math.abs(clientX - cx)
-      if (dist < bestCharDist) {
-        bestCharDist = dist
-        bestIdx = idx
-      }
-    }
-  }
-  range.setStart(textNode, bestIdx)
-  range.setEnd(textNode, Math.min(len, bestIdx + 1))
-  const finalRect = range.getBoundingClientRect()
-  const afterHalf = clientX > finalRect.left + finalRect.width * 0.65 ? 1 : 0
-  return Math.max(segStart, Math.min(segEnd, segStart + bestIdx + afterHalf))
-}
-
-function getOffsetAtPoint(clientX: number, clientY: number): number | null {
+function getCaretNativeOffset(clientX: number, clientY: number): number | null {
   const doc = document as Document & {
     caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
     caretRangeFromPoint?: (x: number, y: number) => Range | null
@@ -291,7 +345,190 @@ function getOffsetAtPoint(clientX: number, clientY: number): number | null {
       if (hit !== null) return hit
     }
   }
-  return getOffsetByRectFallback(clientX, clientY)
+  return null
+}
+
+// Fast O(log P + log L) rect fallback with visual line snapping for gaps & line margins
+function getOffsetByRectFallback(clientX: number, clientY: number): number | null {
+  const root = contentEl.value
+  if (!root) return null
+  const rootRect = root.getBoundingClientRect()
+  if (clientY < rootRect.top) return 0
+  if (clientY > rootRect.bottom) return props.text.length
+
+  const paraEls = root.children
+  const paraCount = paraEls.length
+  if (!paraCount) return null
+
+  // Binary search paragraph elements by vertical bounding rect
+  let lo = 0
+  let hi = paraCount - 1
+  let candidateIdx = 0
+  let bestParaDist = Number.POSITIVE_INFINITY
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const el = paraEls[mid] as HTMLElement
+    const r = el.getBoundingClientRect()
+    if (r.width === 0 && r.height === 0 && r.top === 0 && r.bottom === 0) {
+      // Degenerate empty rect, narrow linearly
+      lo = mid + 1
+      continue
+    }
+    const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0
+    const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
+    const dist = dy * 6 + dx
+    if (dist < bestParaDist) {
+      bestParaDist = dist
+      candidateIdx = mid
+    }
+    if (clientY < r.top) {
+      hi = mid - 1
+    } else if (clientY > r.bottom) {
+      lo = mid + 1
+    } else {
+      candidateIdx = mid
+      break
+    }
+  }
+
+  // Inspect candidate paragraph and immediate neighbors to pick the closest span & visual line rect
+  const scanStart = Math.max(0, candidateIdx - 1)
+  const scanEnd = Math.min(paraCount - 1, candidateIdx + 1)
+  let bestSpan: HTMLElement | null = null
+  let bestLineRect: DOMRect | null = null
+  let bestSpanDist = Number.POSITIVE_INFINITY
+
+  for (let p = scanStart; p <= scanEnd; p++) {
+    const paraEl = paraEls[p] as HTMLElement
+    const spans = paraEl.children
+    for (let i = 0; i < spans.length; i++) {
+      const span = spans[i] as HTMLElement
+      if (!span.dataset.segStart) continue
+      const rects = span.getClientRects()
+      for (let j = 0; j < rects.length; j++) {
+        const r = rects[j]
+        if (r.width === 0 && r.height === 0) continue
+        const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0
+        const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
+        const dist = dy * 6 + dx
+        if (dist < bestSpanDist) {
+          bestSpanDist = dist
+          bestSpan = span
+          bestLineRect = r
+          if (dist === 0) break
+        }
+      }
+      if (bestSpanDist === 0) break
+    }
+    if (bestSpanDist === 0) break
+  }
+
+  if (!bestSpan) return null
+  const segStart = Number(bestSpan.dataset.segStart)
+  const segEnd = Number(bestSpan.dataset.segEnd)
+  const textNode = bestSpan.firstChild
+  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return segStart
+
+  const rawText = textNode.textContent ?? ''
+  const rawLen = rawText.length
+  const effectiveLen = rawLen > 0 && rawText[rawLen - 1] === '\n' ? rawLen - 1 : rawLen
+  if (effectiveLen <= 0) return segStart
+
+  // Snap Y strictly inside the matched visual line so half-leading gaps never confuse binary search
+  const targetY = bestLineRect
+    ? clamp(clientY, bestLineRect.top + 1, Math.max(bestLineRect.top + 1, bestLineRect.bottom - 1))
+    : clientY
+
+  if (effectiveLen === 1) {
+    const r = document.createRange()
+    r.setStart(textNode, 0)
+    r.setEnd(textNode, 1)
+    const rect = r.getBoundingClientRect()
+    const afterHalf = clientX > rect.left + rect.width * 0.5 ? 1 : 0
+    return clamp(segStart + afterHalf, segStart, segEnd)
+  }
+
+  // 2D monotonic binary search over characters in the segment
+  const range = document.createRange()
+  let cLo = 0
+  let cHi = effectiveLen - 1
+  let bestIdx = 0
+  let bestCharDist = Number.POSITIVE_INFINITY
+
+  const measureChar = (idx: number): DOMRect => {
+    range.setStart(textNode, idx)
+    range.setEnd(textNode, idx + 1)
+    return range.getBoundingClientRect()
+  }
+
+  while (cLo <= cHi) {
+    const mid = (cLo + cHi) >> 1
+    const r = measureChar(mid)
+    if (r.width === 0 && r.height === 0) {
+      cLo = mid + 1
+      continue
+    }
+    const dy = targetY < r.top ? r.top - targetY : targetY > r.bottom ? targetY - r.bottom : 0
+    const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
+    const dist = dy * 6 + dx
+    if (dist < bestCharDist) {
+      bestCharDist = dist
+      bestIdx = mid
+    }
+    if (targetY < r.top) {
+      cHi = mid - 1
+    } else if (targetY > r.bottom) {
+      cLo = mid + 1
+    } else if (clientX < r.left) {
+      cHi = mid - 1
+    } else if (clientX > r.right) {
+      cLo = mid + 1
+    } else {
+      bestIdx = mid
+      break
+    }
+  }
+
+  // Check immediate neighbors around convergence point for sub-pixel edge accuracy
+  for (let idx = Math.max(0, bestIdx - 1); idx <= Math.min(effectiveLen - 1, bestIdx + 1); idx++) {
+    const r = measureChar(idx)
+    if (r.width === 0 && r.height === 0) continue
+    const dy = targetY < r.top ? r.top - targetY : targetY > r.bottom ? targetY - r.bottom : 0
+    const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
+    const dist = dy * 6 + dx
+    if (dist < bestCharDist) {
+      bestCharDist = dist
+      bestIdx = idx
+    }
+  }
+
+  const finalRect = measureChar(bestIdx)
+  const afterHalf = clientX > finalRect.left + finalRect.width * 0.5 ? 1 : 0
+  return clamp(segStart + bestIdx + afterHalf, segStart, segEnd)
+}
+
+function getOffsetAtPoint(clientX: number, clientY: number): number | null {
+  const pane = paneEl.value
+  const root = contentEl.value
+  if (!pane || !root) return null
+
+  const paneRect = pane.getBoundingClientRect()
+  const rootRect = root.getBoundingClientRect()
+  if (rootRect.width <= 0 || rootRect.height <= 0) return null
+
+  if (clientY < rootRect.top) return 0
+  if (clientY > rootRect.bottom) return props.text.length
+
+  const visTop = Math.max(paneRect.top, rootRect.top) + 2
+  const visBottom = Math.min(paneRect.bottom, rootRect.bottom) - 2
+  const clampedY = visBottom >= visTop ? clamp(clientY, visTop, visBottom) : clientY
+  const clampedX = clamp(clientX, rootRect.left + 2, Math.max(rootRect.left + 2, rootRect.right - 2))
+
+  const nativeHit = getCaretNativeOffset(clampedX, clampedY)
+  if (nativeHit !== null) return nativeHit
+
+  return getOffsetByRectFallback(clampedX, clampedY)
 }
 
 const SENTENCE_END_RE = /[。！？；!?;\n]/
@@ -301,7 +538,7 @@ const WS_RE = /[\s\u3000]/
 
 function findSentenceBounds(body: string, rawOffset: number): { start: number; end: number } | null {
   if (!body.length) return null
-  let idx = Math.max(0, Math.min(body.length - 1, rawOffset))
+  let idx = clamp(rawOffset, 0, body.length - 1)
   if (body[idx] === '\n' && idx > 0 && body[idx - 1] !== '\n') idx--
   if (WS_RE.test(body[idx])) {
     // Check one char either side in case finger tapped on space right next to text
@@ -355,18 +592,110 @@ function normalizeSpan(rawStart: number, rawEnd: number): { start: number; end: 
   return { start, end }
 }
 
-function computeSelectionGeometry(): SelectionPosition | null {
+function findNonEmptyRangeNear(offset: number): { start: number; end: number } | null {
+  const body = props.text
+  if (!body.length) return null
+  const idx = clamp(offset, 0, body.length - 1)
+  // Expand up to 2 non-whitespace chars around offset
+  let s = idx
+  if (WS_RE.test(body[s])) {
+    let right = s
+    while (right < body.length && WS_RE.test(body[right])) right++
+    if (right < body.length) {
+      s = right
+    } else {
+      let left = s
+      while (left > 0 && WS_RE.test(body[left])) left--
+      if (!WS_RE.test(body[left])) s = left
+      else return null
+    }
+  }
+  let e = Math.min(body.length, s + 2)
+  if (e > s + 1 && WS_RE.test(body[e - 1])) e = s + 1
+  return normalizeSpan(s, e)
+}
+
+function getFirstNonEmptyRect(el: HTMLElement): DOMRect | null {
+  const list = el.getClientRects()
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i]
+    if (r.width > 0.5 && r.height > 0.5) return r
+  }
+  return null
+}
+
+function getLastNonEmptyRect(el: HTMLElement): DOMRect | null {
+  const list = el.getClientRects()
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i]
+    if (r.width > 0.5 && r.height > 0.5) return r
+  }
+  return null
+}
+
+function updateHandleGeometryFast(): boolean {
   const pane = paneEl.value
   const root = contentEl.value
   if (!pane || !root || !hasSelection.value) {
     startHandle.value = null
     endHandle.value = null
-    return null
+    return false
   }
   const marks = root.querySelectorAll<HTMLElement>('.review-sel-mark')
   if (!marks.length) {
     startHandle.value = null
     endHandle.value = null
+    return false
+  }
+
+  let first: DOMRect | null = null
+  for (let i = 0; i < marks.length; i++) {
+    first = getFirstNonEmptyRect(marks[i])
+    if (first) break
+  }
+  let last: DOMRect | null = null
+  for (let i = marks.length - 1; i >= 0; i--) {
+    last = getLastNonEmptyRect(marks[i])
+    if (last) break
+  }
+  if (!first || !last) {
+    startHandle.value = null
+    endHandle.value = null
+    return false
+  }
+
+  const paneRect = pane.getBoundingClientRect()
+  const startTop = first.top - paneRect.top + pane.scrollTop
+  startHandle.value = {
+    left: first.left - paneRect.left + pane.scrollLeft,
+    top: startTop,
+    height: first.height,
+    compactPin: startTop < 18,
+  }
+  endHandle.value = {
+    left: last.right - paneRect.left + pane.scrollLeft,
+    top: last.top - paneRect.top + pane.scrollTop,
+    height: last.height,
+  }
+  return true
+}
+
+function computeSelectionGeometry(updateHandles = true): SelectionPosition | null {
+  const pane = paneEl.value
+  const root = contentEl.value
+  if (!pane || !root || !hasSelection.value) {
+    if (updateHandles) {
+      startHandle.value = null
+      endHandle.value = null
+    }
+    return null
+  }
+  const marks = root.querySelectorAll<HTMLElement>('.review-sel-mark')
+  if (!marks.length) {
+    if (updateHandles) {
+      startHandle.value = null
+      endHandle.value = null
+    }
     return null
   }
 
@@ -379,8 +708,10 @@ function computeSelectionGeometry(): SelectionPosition | null {
     }
   })
   if (!rects.length) {
-    startHandle.value = null
-    endHandle.value = null
+    if (updateHandles) {
+      startHandle.value = null
+      endHandle.value = null
+    }
     return null
   }
 
@@ -388,15 +719,19 @@ function computeSelectionGeometry(): SelectionPosition | null {
   const first = rects[0]
   const last = rects[rects.length - 1]
 
-  startHandle.value = {
-    left: first.left - paneRect.left + pane.scrollLeft,
-    top: first.top - paneRect.top + pane.scrollTop,
-    height: first.height,
-  }
-  endHandle.value = {
-    left: last.right - paneRect.left + pane.scrollLeft,
-    top: last.top - paneRect.top + pane.scrollTop,
-    height: last.height,
+  if (updateHandles) {
+    const startTop = first.top - paneRect.top + pane.scrollTop
+    startHandle.value = {
+      left: first.left - paneRect.left + pane.scrollLeft,
+      top: startTop,
+      height: first.height,
+      compactPin: startTop < 18,
+    }
+    endHandle.value = {
+      left: last.right - paneRect.left + pane.scrollLeft,
+      top: last.top - paneRect.top + pane.scrollTop,
+      height: last.height,
+    }
   }
 
   // Compute toolbar anchor relative to `.manuscript-stage`
@@ -415,6 +750,8 @@ function computeSelectionGeometry(): SelectionPosition | null {
     return null
   }
 
+  const paneTopInAnchor = Math.max(0, paneRect.top - anchorRect.top)
+  const paneBottomInAnchor = Math.min(anchorRect.height, paneRect.bottom - anchorRect.top)
   const visibleTop = Math.max(paneRect.top, minTop) - anchorRect.top
   const visibleBottom = Math.min(paneRect.bottom, maxBottom) - anchorRect.top
   const sameLine = Math.abs(last.top - first.top) < Math.max(first.height, 20) * 0.6
@@ -422,30 +759,66 @@ function computeSelectionGeometry(): SelectionPosition | null {
     ? (first.left + last.right) / 2 - anchorRect.left
     : Math.min(anchorRect.width * 0.5, Math.max(first.left - anchorRect.left, 120))
 
-  const spaceAbove = visibleTop
-  const spaceBelow = anchorRect.height - visibleBottom
+  const spaceAbove = Math.max(0, visibleTop - paneTopInAnchor)
+  const spaceBelow = Math.max(0, paneBottomInAnchor - visibleBottom)
+  const isCoarse =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    (window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 850)
+  const clearance = isCoarse ? 22 : 14
+  const minClearRoom = isCoarse ? 132 : 112
+
+  // If the selection fills almost the entire viewport, dock toolbar near pane bottom
+  // so the top review-select banner ("清除选区" / "返回编辑") stays unobstructed.
+  if (spaceAbove < minClearRoom && spaceBelow < minClearRoom) {
+    return {
+      left: anchorRect.width * 0.5,
+      top: Math.max(paneTopInAnchor + 4, paneBottomInAnchor - 8),
+      placement: 'above',
+    }
+  }
+
   const above = spaceAbove > spaceBelow
-  const clearance = 14
   return {
     left: rawCenterX,
-    top: above ? Math.max(4, visibleTop - clearance) : Math.min(anchorRect.height - 4, visibleBottom + clearance),
+    top: above
+      ? Math.max(paneTopInAnchor + 4, visibleTop - clearance)
+      : Math.min(paneBottomInAnchor - 4, visibleBottom + clearance),
     placement: above ? 'above' : 'below',
   }
 }
 
-function emitSelection(start: number, end: number, hideToolbar = false) {
+let lastToolbarVisible = false
+
+function emitSelectionToParent(start: number, end: number, position: SelectionPosition | null) {
   const norm = normalizeSpan(start, end)
   if (!norm) {
+    lastToolbarVisible = false
     emit('clearSelection')
     return
   }
-  const snippet = props.text.slice(norm.start, norm.end)
+  lastToolbarVisible = position !== null
   emit('select', {
     start: norm.start,
     end: norm.end,
-    text: snippet,
-    position: hideToolbar ? null : computeSelectionGeometry(),
+    text: props.text.slice(norm.start, norm.end),
+    position,
   })
+}
+
+function hideToolbarOnceForDrag() {
+  if (!lastToolbarVisible && !(props.selectionEnd > props.selectionStart)) return
+  const s = effectiveSelectionStart.value
+  const e = effectiveSelectionEnd.value
+  if (e > s) {
+    lastToolbarVisible = false
+    emit('select', {
+      start: s,
+      end: e,
+      text: props.text.slice(s, e),
+      position: null,
+    })
+  }
 }
 
 async function syncGeometry(hideToolbar = false) {
@@ -453,15 +826,19 @@ async function syncGeometry(hideToolbar = false) {
   if (!hasSelection.value) {
     startHandle.value = null
     endHandle.value = null
+    lastToolbarVisible = false
     return
   }
-  const pos = computeSelectionGeometry()
+  const pos = computeSelectionGeometry(true)
   if (!hideToolbar) {
-    const snippet = props.text.slice(props.selectionStart, props.selectionEnd)
+    const s = effectiveSelectionStart.value
+    const e = effectiveSelectionEnd.value
+    const snippet = props.text.slice(s, e)
     if (snippet.trim()) {
+      lastToolbarVisible = pos !== null
       emit('select', {
-        start: props.selectionStart,
-        end: props.selectionEnd,
+        start: s,
+        end: e,
         text: snippet,
         position: pos,
       })
@@ -469,48 +846,98 @@ async function syncGeometry(hideToolbar = false) {
   }
 }
 
+// Synchronous post-flush geometry update (zero extra nextTick lag during drag!)
 watch(
-  () => [props.selectionStart, props.selectionEnd, props.text, props.fontSize],
+  () => [effectiveSelectionStart.value, effectiveSelectionEnd.value, props.text, props.fontSize],
   () => {
-    void nextTick(() => {
-      if (!hasSelection.value) {
-        startHandle.value = null
-        endHandle.value = null
-        return
-      }
-      computeSelectionGeometry()
-    })
+    if (!hasSelection.value) {
+      startHandle.value = null
+      endHandle.value = null
+      return
+    }
+    updateHandleGeometryFast()
   },
   { flush: 'post' },
 )
 
-// Scroll sync (rAF throttled)
+// Cancel any in-flight drag cleanly if chapter text changes externally
+watch(
+  () => props.text,
+  () => {
+    if (isDragging.value || dragRange.value) {
+      cancelAllInteractions()
+    }
+  },
+)
+
+// Scroll sync (rAF throttled, avoids unnecessary App re-renders when toolbar stays hidden)
 let scrollRaf = 0
 function onPaneScroll() {
   if (!hasSelection.value || isDragging.value) return
   if (scrollRaf) return
   scrollRaf = window.requestAnimationFrame(() => {
     scrollRaf = 0
-    void syncGeometry(false)
+    if (!hasSelection.value || isDragging.value) return
+    const pos = computeSelectionGeometry(false)
+    if (pos === null && !lastToolbarVisible) return
+    const s = effectiveSelectionStart.value
+    const e = effectiveSelectionEnd.value
+    const snippet = props.text.slice(s, e)
+    if (snippet.trim()) {
+      lastToolbarVisible = pos !== null
+      emit('select', { start: s, end: e, text: snippet, position: pos })
+    }
   })
 }
 
-// --- Handle dragging (Start / End) ---
-let activeHandle: 'start' | 'end' | null = null
+// --- Unified Drag Engine (Handle drag / Horizontal swipe / Long-press / Mouse drag) ---
 let handleAnchor = 0
+let dragOffsetX = 0
+let dragOffsetY = 0
+let lastRawClientX = 0
+let lastRawClientY = 0
+let dragUpdateRaf = 0
 let autoScrollRaf = 0
-let lastDragClientY = 0
-let lastDragClientX = 0
+let autoScrollLastTs = 0
+let autoScrollRemainder = 0
+
+function stopDragUpdateRaf() {
+  if (dragUpdateRaf) {
+    window.cancelAnimationFrame(dragUpdateRaf)
+    dragUpdateRaf = 0
+  }
+}
 
 function stopAutoScroll() {
   if (autoScrollRaf) {
     window.cancelAnimationFrame(autoScrollRaf)
     autoScrollRaf = 0
   }
+  autoScrollLastTs = 0
+  autoScrollRemainder = 0
 }
 
-function updateSelectionFromDragPoint(clientX: number, clientY: number) {
-  const off = getOffsetAtPoint(clientX, clientY)
+function setLocalDragSelection(rawStart: number, rawEnd: number, movingOffset?: number) {
+  const norm = normalizeSpan(rawStart, rawEnd)
+  if (!norm) {
+    // Never clear selection mid-drag if finger passes across whitespace or a newline
+    return
+  }
+  if (
+    dragRange.value &&
+    dragRange.value.start === norm.start &&
+    dragRange.value.end === norm.end
+  ) {
+    return
+  }
+  dragRange.value = norm
+  if (typeof movingOffset === 'number') {
+    activeHandleVisual.value = movingOffset < handleAnchor ? 'start' : 'end'
+  }
+}
+
+function updateSelectionFromDragPoint(targetX: number, targetY: number) {
+  const off = getOffsetAtPoint(targetX, targetY)
   if (off === null) return
   let s = Math.min(handleAnchor, off)
   let e = Math.max(handleAnchor, off)
@@ -518,76 +945,187 @@ function updateSelectionFromDragPoint(clientX: number, clientY: number) {
     if (e < props.text.length) e++
     else if (s > 0) s--
   }
-  emitSelection(s, e, true)
+  setLocalDragSelection(s, e, off)
 }
 
-function tickAutoScroll() {
-  autoScrollRaf = 0
-  if (!isDragging.value || !paneEl.value) return
-  const rect = paneEl.value.getBoundingClientRect()
-  const edge = 44
-  let delta = 0
-  if (lastDragClientY < rect.top + edge) {
-    delta = -Math.max(4, Math.round((rect.top + edge - lastDragClientY) * 0.3))
-  } else if (lastDragClientY > rect.bottom - edge) {
-    delta = Math.max(4, Math.round((lastDragClientY - (rect.bottom - edge)) * 0.3))
+function scheduleDragUpdate() {
+  if (dragUpdateRaf) return
+  dragUpdateRaf = window.requestAnimationFrame(() => {
+    dragUpdateRaf = 0
+    if (!isDragging.value) return
+    updateSelectionFromDragPoint(lastRawClientX + dragOffsetX, lastRawClientY + dragOffsetY)
+  })
+}
+
+function computeAutoScrollVelocity(clientY: number, rect: DOMRect): number {
+  const edge = 56
+  if (clientY < rect.top + edge) {
+    const ratio = clamp((rect.top + edge - clientY) / edge, 0, 1.5)
+    return -(85 + ratio * ratio * 520)
   }
-  if (delta !== 0) {
-    const before = paneEl.value.scrollTop
-    paneEl.value.scrollTop += delta
-    if (paneEl.value.scrollTop !== before) {
-      updateSelectionFromDragPoint(lastDragClientX, lastDragClientY)
+  if (clientY > rect.bottom - edge) {
+    const ratio = clamp((clientY - (rect.bottom - edge)) / edge, 0, 1.5)
+    return 85 + ratio * ratio * 520
+  }
+  return 0
+}
+
+function tickAutoScroll(now: number) {
+  autoScrollRaf = 0
+  const pane = paneEl.value
+  if (!isDragging.value || !pane) {
+    autoScrollLastTs = 0
+    autoScrollRemainder = 0
+    return
+  }
+  const rect = pane.getBoundingClientRect()
+  const velocity = computeAutoScrollVelocity(lastRawClientY, rect)
+  if (velocity === 0) {
+    autoScrollLastTs = 0
+    autoScrollRemainder = 0
+    return
+  }
+
+  const dt = autoScrollLastTs ? Math.min(0.048, Math.max(0.004, (now - autoScrollLastTs) / 1000)) : 1 / 60
+  autoScrollLastTs = now
+
+  const exactDelta = velocity * dt + autoScrollRemainder
+  const step = exactDelta >= 0 ? Math.floor(exactDelta) : Math.ceil(exactDelta)
+  autoScrollRemainder = exactDelta - step
+
+  if (step !== 0) {
+    const before = pane.scrollTop
+    pane.scrollTop += step
+    if (pane.scrollTop !== before) {
+      touchStartScrollTop = pane.scrollTop
+      updateSelectionFromDragPoint(lastRawClientX + dragOffsetX, lastRawClientY + dragOffsetY)
     }
+  }
+  autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
+}
+
+function ensureAutoScroll() {
+  if (autoScrollRaf || !isDragging.value || !paneEl.value) return
+  const rect = paneEl.value.getBoundingClientRect()
+  if (computeAutoScrollVelocity(lastRawClientY, rect) !== 0) {
+    autoScrollLastTs = 0
     autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
   }
 }
 
-function onHandlePointerDown(which: 'start' | 'end', e: PointerEvent) {
-  e.preventDefault()
-  e.stopPropagation()
-  activeHandle = which
-  handleAnchor = which === 'start' ? props.selectionEnd : props.selectionStart
-  isDragging.value = true
-  lastDragClientX = e.clientX
-  lastDragClientY = e.clientY
-  ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
-}
-
-function onHandlePointerMove(e: PointerEvent) {
-  if (!activeHandle) return
-  e.preventDefault()
-  e.stopPropagation()
-  lastDragClientX = e.clientX
-  // Slight vertical bias toward text line center so finger doesn't hide target char
-  const yBias = activeHandle === 'start' ? 12 : -12
-  lastDragClientY = e.clientY + yBias
-  updateSelectionFromDragPoint(lastDragClientX, lastDragClientY)
-  if (!autoScrollRaf) autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
-}
-
-function onHandlePointerUp(e: PointerEvent) {
-  if (!activeHandle) return
-  e.preventDefault()
-  e.stopPropagation()
-  activeHandle = null
-  isDragging.value = false
+function commitAndEndDrag() {
+  stopDragUpdateRaf()
   stopAutoScroll()
-  ;(e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId)
-  void syncGeometry(false)
+  const finalRange = dragRange.value
+  isDragging.value = false
+  activeHandleVisual.value = null
+
+  if (finalRange && finalRange.end > finalRange.start) {
+    const pos = computeSelectionGeometry(true)
+    emitSelectionToParent(finalRange.start, finalRange.end, pos)
+    dragRange.value = null
+  } else {
+    dragRange.value = null
+    if (hasSelection.value) {
+      void syncGeometry(false)
+    }
+  }
 }
 
-// --- Mouse drag & click selection ---
-let mouseDown = false
+function hitTestHandle(clientX: number, clientY: number, targetEl?: EventTarget | null): 'start' | 'end' | null {
+  const pane = paneEl.value
+  if (!pane || !hasSelection.value) return null
+  const paneRect = pane.getBoundingClientRect()
+
+  const measureHandle = (h: HandleRect | null, which: 'start' | 'end'): number => {
+    if (!h) return Number.POSITIVE_INFINITY
+    const hx = paneRect.left + h.left - pane.scrollLeft
+    const hTop = paneRect.top + h.top - pane.scrollTop
+    const hBottom = hTop + h.height
+    if (hBottom < paneRect.top - 36 || hTop > paneRect.bottom + 36) return Number.POSITIVE_INFINITY
+
+    const pinY = which === 'start' ? hTop - (h.compactPin ? 2 : 10) : hBottom + 10
+    const dPin = Math.hypot(clientX - hx, clientY - pinY)
+    const dxBar = Math.abs(clientX - hx)
+    const dyBar = clientY < hTop ? hTop - clientY : clientY > hBottom ? clientY - hBottom : 0
+    const dBar = Math.hypot(dxBar, dyBar)
+    return Math.min(dPin, dBar)
+  }
+
+  const dStart = measureHandle(startHandle.value, 'start')
+  const dEnd = measureHandle(endHandle.value, 'end')
+  const minDist = Math.min(dStart, dEnd)
+
+  // Direct hit on handle element always qualifies, using nearest handle to resolve tight overlaps
+  const el = targetEl instanceof HTMLElement ? targetEl : null
+  const directHandle = el?.closest('.review-sel-handle')
+  if (directHandle) {
+    if (Number.isFinite(dStart) && Number.isFinite(dEnd)) {
+      return dStart <= dEnd ? 'start' : 'end'
+    }
+    return directHandle.classList.contains('review-sel-handle-start') ? 'start' : 'end'
+  }
+
+  // Generous proximity radius around pin/bar so thumb grabs never miss and scroll the page
+  if (minDist <= 34) {
+    return dStart <= dEnd ? 'start' : 'end'
+  }
+  return null
+}
+
+function beginHandleDrag(which: 'start' | 'end', clientX: number, clientY: number) {
+  const pane = paneEl.value
+  const handle = which === 'start' ? startHandle.value : endHandle.value
+  if (!pane || !hasSelection.value) return
+
+  const curStart = effectiveSelectionStart.value
+  const curEnd = effectiveSelectionEnd.value
+  handleAnchor = which === 'start' ? curEnd : curStart
+  dragRange.value = { start: curStart, end: curEnd }
+
+  if (handle) {
+    const paneRect = pane.getBoundingClientRect()
+    const hx = paneRect.left + handle.left - pane.scrollLeft
+    const hCenterY = paneRect.top + handle.top + handle.height / 2 - pane.scrollTop
+    dragOffsetX = clamp(hx - clientX, -26, 26)
+    dragOffsetY = clamp(hCenterY - clientY, -38, 38)
+  } else {
+    dragOffsetX = 0
+    dragOffsetY = which === 'start' ? 14 : -14
+  }
+
+  lastRawClientX = clientX
+  lastRawClientY = clientY
+  activeHandleVisual.value = which
+  isDragging.value = true
+  hideToolbarOnceForDrag()
+}
+
+// --- Desktop Mouse / Pen Pointer Handling ---
+let pointerMode: 'idle' | 'handle' | 'content' = 'idle'
+let activePointerId: number | null = null
 let mouseMoved = false
 let mouseDownX = 0
 let mouseDownY = 0
 let mouseStartOffset: number | null = null
 
+function onHandlePointerDown(which: 'start' | 'end', e: PointerEvent) {
+  // Touch interactions are handled exclusively by the non-passive Touch state machine
+  if (e.pointerType === 'touch' || e.button !== 0) return
+  e.preventDefault()
+  e.stopPropagation()
+  const resolved = hitTestHandle(e.clientX, e.clientY, e.target) ?? which
+  pointerMode = 'handle'
+  activePointerId = e.pointerId
+  beginHandleDrag(resolved, e.clientX, e.clientY)
+}
+
 function onContentPointerDown(e: PointerEvent) {
-  if (e.pointerType !== 'mouse' || e.button !== 0) return
+  if (e.pointerType === 'touch' || e.button !== 0) return
   if ((e.target as HTMLElement | null)?.closest('.review-sel-handle')) return
   const off = getOffsetAtPoint(e.clientX, e.clientY)
-  mouseDown = true
+  pointerMode = 'content'
+  activePointerId = e.pointerId
   mouseMoved = false
   mouseDownX = e.clientX
   mouseDownY = e.clientY
@@ -595,24 +1133,44 @@ function onContentPointerDown(e: PointerEvent) {
 }
 
 function onWindowPointerMove(e: PointerEvent) {
-  if (!mouseDown || e.pointerType !== 'mouse') return
-  const dx = e.clientX - mouseDownX
-  const dy = e.clientY - mouseDownY
-  if (!mouseMoved && Math.hypot(dx, dy) < 6) return
-  if (!mouseMoved) {
-    mouseMoved = true
-    isDragging.value = true
-    handleAnchor = mouseStartOffset ?? getOffsetAtPoint(mouseDownX, mouseDownY) ?? 0
+  if (pointerMode === 'idle' || e.pointerType === 'touch') return
+  if (activePointerId !== null && e.pointerId !== activePointerId) return
+
+  if (pointerMode === 'handle') {
+    e.preventDefault()
+    lastRawClientX = e.clientX
+    lastRawClientY = e.clientY
+    scheduleDragUpdate()
+    ensureAutoScroll()
+    return
   }
-  const cur = getOffsetAtPoint(e.clientX, e.clientY)
-  if (cur !== null && cur !== handleAnchor) {
-    emitSelection(handleAnchor, cur, true)
+
+  if (pointerMode === 'content') {
+    const dx = e.clientX - mouseDownX
+    const dy = e.clientY - mouseDownY
+    if (!mouseMoved && Math.hypot(dx, dy) < 5) return
+    if (!mouseMoved) {
+      mouseMoved = true
+      handleAnchor = mouseStartOffset ?? getOffsetAtPoint(mouseDownX, mouseDownY) ?? 0
+      dragOffsetX = 0
+      dragOffsetY = 0
+      isDragging.value = true
+      hideToolbarOnceForDrag()
+    }
+    e.preventDefault()
+    lastRawClientX = e.clientX
+    lastRawClientY = e.clientY
+    scheduleDragUpdate()
+    ensureAutoScroll()
   }
 }
 
 function handleTapAt(offset: number | null) {
   if (offset === null) {
-    if (hasSelection.value) emit('clearSelection')
+    if (hasSelection.value) {
+      lastToolbarVisible = false
+      emit('clearSelection')
+    }
     return
   }
   // Sync annotation focus if tapped inside an annotation highlight
@@ -621,13 +1179,17 @@ function handleTapAt(offset: number | null) {
     emit('activateAnnotation', hitAnn.id)
   }
   // Tapping inside already-selected range clears selection
-  if (hasSelection.value && offset >= props.selectionStart && offset <= props.selectionEnd) {
+  if (hasSelection.value && offset >= effectiveSelectionStart.value && offset <= effectiveSelectionEnd.value) {
+    lastToolbarVisible = false
     emit('clearSelection')
     return
   }
   const bounds = findSentenceBounds(props.text, offset)
   if (!bounds) {
-    if (hasSelection.value) emit('clearSelection')
+    if (hasSelection.value) {
+      lastToolbarVisible = false
+      emit('clearSelection')
+    }
     return
   }
   const snippet = props.text.slice(bounds.start, bounds.end)
@@ -636,28 +1198,65 @@ function handleTapAt(offset: number | null) {
 }
 
 function onWindowPointerUp(e: PointerEvent) {
-  if (!mouseDown || e.pointerType !== 'mouse') return
-  mouseDown = false
+  if (pointerMode === 'idle' || e.pointerType === 'touch') return
+  if (activePointerId !== null && e.pointerId !== activePointerId) return
+
+  const mode = pointerMode
   const wasDrag = mouseMoved
+  pointerMode = 'idle'
+  activePointerId = null
   mouseMoved = false
-  isDragging.value = false
-  if (wasDrag) {
-    void syncGeometry(false)
+
+  if (mode === 'handle') {
+    e.preventDefault()
+    if (dragUpdateRaf) {
+      stopDragUpdateRaf()
+      updateSelectionFromDragPoint(lastRawClientX + dragOffsetX, lastRawClientY + dragOffsetY)
+    }
+    commitAndEndDrag()
+  } else if (wasDrag) {
+    if (dragUpdateRaf) {
+      stopDragUpdateRaf()
+      updateSelectionFromDragPoint(lastRawClientX + dragOffsetX, lastRawClientY + dragOffsetY)
+    }
+    commitAndEndDrag()
   } else {
     handleTapAt(mouseStartOffset)
   }
   mouseStartOffset = null
 }
 
-// --- Touch: passive scroll + tap-to-select-sentence + long-press-drag ---
-let touchActive = false
-let touchMoved = false
-let touchLongPressActive = false
+function onWindowBlur() {
+  if (pointerMode !== 'idle') {
+    pointerMode = 'idle'
+    activePointerId = null
+    mouseMoved = false
+    mouseStartOffset = null
+    if (isDragging.value) commitAndEndDrag()
+  }
+}
+
+// --- Mobile Touch State Machine ---
+// Permanently bound non-passive touchstart/touchmove on paneEl (+ active target mirror so detached
+// nodes never drop touchmove/touchend). Supports:
+//   1. Proximity handle grab (immediate preventDefault -> zero accidental scroll, zero initial jump)
+//   2. Direct horizontal swipe-to-select (absX >= 8 && absX >= absY * 1.55)
+//   3. Long-press-to-select (240ms hold -> drag in any direction)
+//   4. Smooth native vertical scrolling (touch-action: pan-y)
+//   5. Tap-to-select-sentence / tap-selected-to-clear
+type TouchMode = 'idle' | 'pending' | 'handle' | 'select' | 'scroll'
+let touchMode: TouchMode = 'idle'
+let activeTouchId: number | null = null
 let touchStartX = 0
 let touchStartY = 0
 let touchStartTime = 0
+let touchStartScrollTop = 0
 let touchStartOffset: number | null = null
+let touchStartNearEdge = false
+let touchMoved = false
 let longPressTimer: ReturnType<typeof setTimeout> | null = null
+let activeTouchTarget: EventTarget | null = null
+let lastHandledTouchEvent: TouchEvent | null = null
 
 function clearLongPressTimer() {
   if (longPressTimer) {
@@ -666,96 +1265,261 @@ function clearLongPressTimer() {
   }
 }
 
-function onActiveTouchMove(e: TouchEvent) {
-  if (!touchLongPressActive || e.touches.length !== 1) return
-  e.preventDefault()
-  const t = e.touches[0]
-  lastDragClientX = t.clientX
-  lastDragClientY = t.clientY - 18
-  updateSelectionFromDragPoint(lastDragClientX, lastDragClientY)
-  if (!autoScrollRaf) autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
+function detachTouchTargetMirror() {
+  if (activeTouchTarget && typeof activeTouchTarget.removeEventListener === 'function') {
+    activeTouchTarget.removeEventListener('touchmove', onPaneTouchMove as EventListener)
+    activeTouchTarget.removeEventListener('touchend', onPaneTouchEnd as EventListener)
+    activeTouchTarget.removeEventListener('touchcancel', onPaneTouchCancel as EventListener)
+  }
+  activeTouchTarget = null
 }
 
-function detachActiveTouchMove() {
-  window.removeEventListener('touchmove', onActiveTouchMove)
+function attachTouchTargetMirror(target: EventTarget | null) {
+  detachTouchTargetMirror()
+  if (!target || target === paneEl.value || typeof target.addEventListener !== 'function') return
+  activeTouchTarget = target
+  target.addEventListener('touchmove', onPaneTouchMove as EventListener, { passive: false })
+  target.addEventListener('touchend', onPaneTouchEnd as EventListener)
+  target.addEventListener('touchcancel', onPaneTouchCancel as EventListener)
 }
 
-function onContentTouchStart(e: TouchEvent) {
+function findTrackedTouch(list: TouchList): Touch | null {
+  if (activeTouchId === null) return null
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].identifier === activeTouchId) return list[i]
+  }
+  return null
+}
+
+function tryVibrate(ms: number) {
+  try {
+    navigator.vibrate?.(ms)
+  } catch {
+    // ignore unsupported vibrate
+  }
+}
+
+function onPaneTouchStart(e: TouchEvent) {
   if (e.touches.length !== 1) {
     clearLongPressTimer()
-    touchActive = false
+    if (touchMode === 'pending') {
+      touchMode = 'scroll'
+    }
     return
   }
-  if ((e.target as HTMLElement | null)?.closest('.review-sel-handle')) return
+
+  const pane = paneEl.value
+  if (!pane) return
   const t = e.touches[0]
-  touchActive = true
+
+  // 1. Check handle hit or generous handle proximity FIRST
+  const pickedHandle = hitTestHandle(t.clientX, t.clientY, e.target)
+  if (pickedHandle) {
+    clearLongPressTimer()
+    if (e.cancelable) e.preventDefault()
+    touchMode = 'handle'
+    activeTouchId = t.identifier
+    touchMoved = false
+    attachTouchTargetMirror(e.target)
+    beginHandleDrag(pickedHandle, t.clientX, t.clientY)
+    tryVibrate(6)
+    return
+  }
+
+  // 2. Plain text touch: start pending state (tap vs horizontal swipe vs long-press vs vertical scroll)
+  touchMode = 'pending'
+  activeTouchId = t.identifier
   touchMoved = false
-  touchLongPressActive = false
   touchStartX = t.clientX
   touchStartY = t.clientY
-  touchStartTime = Date.now()
+  touchStartTime = performance.now()
+  touchStartScrollTop = pane.scrollTop
   touchStartOffset = getOffsetAtPoint(t.clientX, t.clientY)
+  touchStartNearEdge =
+    typeof window !== 'undefined' && (t.clientX < 18 || t.clientX > window.innerWidth - 18)
+  attachTouchTargetMirror(e.target)
 
   clearLongPressTimer()
   longPressTimer = setTimeout(() => {
     longPressTimer = null
-    if (!touchActive || touchMoved || touchStartOffset === null) return
-    touchLongPressActive = true
-    isDragging.value = true
-    handleAnchor = touchStartOffset
-    const initEnd = Math.min(props.text.length, touchStartOffset + 2)
-    emitSelection(touchStartOffset, initEnd > touchStartOffset ? initEnd : Math.max(0, touchStartOffset - 1), true)
-    try {
-      navigator.vibrate?.(12)
-    } catch {
-      // ignore unsupported vibrate
+    const p = paneEl.value
+    if (touchMode !== 'pending' || touchMoved || touchStartOffset === null || !p) return
+    if (Math.abs(p.scrollTop - touchStartScrollTop) > 2) {
+      touchMode = 'scroll'
+      return
     }
-    window.addEventListener('touchmove', onActiveTouchMove, { passive: false })
-  }, 280)
+    const initRange = findNonEmptyRangeNear(touchStartOffset)
+    if (!initRange) return
+    touchMode = 'select'
+    isDragging.value = true
+    handleAnchor = initRange.start
+    dragOffsetX = 0
+    dragOffsetY = -6
+    lastRawClientX = touchStartX
+    lastRawClientY = touchStartY
+    hideToolbarOnceForDrag()
+    setLocalDragSelection(initRange.start, initRange.end, initRange.end)
+    tryVibrate(10)
+  }, 240)
 }
 
-function onContentTouchMove(e: TouchEvent) {
-  if (!touchActive || touchLongPressActive || e.touches.length !== 1) return
-  const t = e.touches[0]
-  if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) >= 8) {
+function onPaneTouchMove(e: TouchEvent) {
+  if (e === lastHandledTouchEvent) return
+  lastHandledTouchEvent = e
+
+  if (touchMode === 'idle' || touchMode === 'scroll') return
+  const t = findTrackedTouch(e.touches)
+  if (!t) return
+
+  if (touchMode === 'handle' || touchMode === 'select') {
+    if (e.cancelable) {
+      e.preventDefault()
+    } else if (
+      touchMode === 'select' &&
+      paneEl.value &&
+      Math.abs(paneEl.value.scrollTop - touchStartScrollTop) > 6
+    ) {
+      // Browser already committed to native scroll before drag locked — yield cleanly
+      clearLongPressTimer()
+      stopDragUpdateRaf()
+      stopAutoScroll()
+      touchMode = 'scroll'
+      isDragging.value = false
+      activeHandleVisual.value = null
+      dragRange.value = null
+      return
+    }
+
+    touchMoved = true
+    lastRawClientX = t.clientX
+    lastRawClientY = t.clientY
+    scheduleDragUpdate()
+    ensureAutoScroll()
+    return
+  }
+
+  // touchMode === 'pending'
+  const pane = paneEl.value
+  const dx = t.clientX - touchStartX
+  const dy = t.clientY - touchStartY
+  const absX = Math.abs(dx)
+  const absY = Math.abs(dy)
+  const dist = Math.hypot(dx, dy)
+
+  // If native scroll already began, switch cleanly to scroll mode
+  if (!e.cancelable || (pane && Math.abs(pane.scrollTop - touchStartScrollTop) > 1.5)) {
     touchMoved = true
     clearLongPressTimer()
+    touchMode = 'scroll'
+    return
+  }
+
+  // Clear horizontal swipe -> direct swipe-to-select ("划词") without waiting for long-press!
+  if (
+    !touchStartNearEdge &&
+    touchStartOffset !== null &&
+    absX >= 8 &&
+    absX >= absY * 1.55
+  ) {
+    e.preventDefault()
+    clearLongPressTimer()
+    touchMode = 'select'
+    touchMoved = true
+    isDragging.value = true
+    handleAnchor = touchStartOffset
+    dragOffsetX = 0
+    dragOffsetY = 0
+    lastRawClientX = t.clientX
+    lastRawClientY = t.clientY
+    hideToolbarOnceForDrag()
+    updateSelectionFromDragPoint(t.clientX, t.clientY)
+    ensureAutoScroll()
+    return
+  }
+
+  // Clear vertical / diagonal-vertical gesture -> native scroll
+  if (absY >= 8 || dist >= 12) {
+    touchMoved = true
+    clearLongPressTimer()
+    touchMode = 'scroll'
   }
 }
 
-function onContentTouchEnd() {
-  clearLongPressTimer()
-  if (!touchActive) return
-  touchActive = false
-  const wasLongPress = touchLongPressActive
-  touchLongPressActive = false
-  detachActiveTouchMove()
-  stopAutoScroll()
-  isDragging.value = false
+function onPaneTouchEnd(e: TouchEvent) {
+  if (e === lastHandledTouchEvent) return
+  lastHandledTouchEvent = e
 
-  if (wasLongPress) {
-    void syncGeometry(false)
-  } else if (!touchMoved && Date.now() - touchStartTime < 450) {
-    handleTapAt(touchStartOffset)
-  }
+  const ended = findTrackedTouch(e.changedTouches)
+  if (!ended && e.touches.length > 0) return
+
+  clearLongPressTimer()
+  detachTouchTargetMirror()
+
+  const mode = touchMode
+  const wasMoved = touchMoved
+  const startOff = touchStartOffset
+  const elapsed = performance.now() - touchStartTime
+
+  touchMode = 'idle'
+  activeTouchId = null
+  touchMoved = false
   touchStartOffset = null
+
+  if (mode === 'handle' || mode === 'select') {
+    if (e.cancelable) e.preventDefault()
+    if (dragUpdateRaf) {
+      stopDragUpdateRaf()
+      updateSelectionFromDragPoint(lastRawClientX + dragOffsetX, lastRawClientY + dragOffsetY)
+    }
+    commitAndEndDrag()
+    return
+  }
+
+  if (mode === 'pending' && !wasMoved && elapsed < 450) {
+    handleTapAt(startOff)
+  }
 }
 
-function onContentTouchCancel() {
+function onPaneTouchCancel(e: TouchEvent) {
+  if (e === lastHandledTouchEvent) return
+  lastHandledTouchEvent = e
+
   clearLongPressTimer()
-  touchActive = false
-  touchLongPressActive = false
-  isDragging.value = false
-  detachActiveTouchMove()
-  stopAutoScroll()
+  detachTouchTargetMirror()
+  const wasDragging = touchMode === 'handle' || touchMode === 'select'
+  touchMode = 'idle'
+  activeTouchId = null
+  touchMoved = false
   touchStartOffset = null
+
+  if (wasDragging) {
+    commitAndEndDrag()
+  }
+}
+
+function cancelAllInteractions() {
+  clearLongPressTimer()
+  detachTouchTargetMirror()
+  stopDragUpdateRaf()
+  stopAutoScroll()
+  touchMode = 'idle'
+  activeTouchId = null
+  touchMoved = false
+  touchStartOffset = null
+  pointerMode = 'idle'
+  activePointerId = null
+  mouseMoved = false
+  mouseStartOffset = null
+  isDragging.value = false
+  activeHandleVisual.value = null
+  dragRange.value = null
 }
 
 function scrollToOffset(offset: number, endOffset?: number) {
   const pane = paneEl.value
   const root = contentEl.value
   if (!pane || !root) return
-  const clamped = Math.max(0, Math.min(props.text.length, offset))
+  const clamped = clampOffset(offset)
   const spans = root.querySelectorAll<HTMLElement>('[data-seg-start]')
   let targetSpan: HTMLElement | null = null
   let targetSegStart = 0
@@ -775,10 +1539,10 @@ function scrollToOffset(offset: number, endOffset?: number) {
   if (textNode && textNode.nodeType === Node.TEXT_NODE) {
     const len = textNode.textContent?.length ?? 0
     if (len > 0) {
-      const localStart = Math.max(0, Math.min(len - 1, clamped - targetSegStart))
+      const localStart = clamp(clamped - targetSegStart, 0, len - 1)
       const localEnd =
         typeof endOffset === 'number' && endOffset > clamped
-          ? Math.max(localStart + 1, Math.min(len, endOffset - targetSegStart))
+          ? clamp(endOffset - targetSegStart, localStart + 1, len)
           : Math.min(len, localStart + 1)
       const range = document.createRange()
       range.setStart(textNode, localStart)
@@ -799,9 +1563,10 @@ function scrollToOffset(offset: number, endOffset?: number) {
       ? (pane.clientHeight - spanHeight) * 0.35
       : pane.clientHeight * 0.2
   const maxScroll = Math.max(0, pane.scrollHeight - pane.clientHeight)
-  const target = Math.max(
+  const target = clamp(
+    Math.round(pane.scrollTop + (rectTop - paneRect.top) - anchorOffset),
     0,
-    Math.min(maxScroll, Math.round(pane.scrollTop + (rectTop - paneRect.top) - anchorOffset)),
+    maxScroll,
   )
   const distance = Math.abs(target - pane.scrollTop)
   pane.scrollTo({
@@ -818,26 +1583,44 @@ function setScrollTop(top: number) {
   const pane = paneEl.value
   if (!pane) return
   const maxScroll = Math.max(0, pane.scrollHeight - pane.clientHeight)
-  pane.scrollTop = Math.max(0, Math.min(maxScroll, top))
+  pane.scrollTop = clamp(top, 0, maxScroll)
 }
 
 function onResize() {
-  if (hasSelection.value) void syncGeometry(false)
+  if (hasSelection.value && !isDragging.value) void syncGeometry(false)
 }
 
 onMounted(() => {
-  window.addEventListener('pointermove', onWindowPointerMove)
+  const pane = paneEl.value
+  if (pane) {
+    // Permanent non-passive listeners ensure e.preventDefault() is always honored on iOS & Android
+    pane.addEventListener('touchstart', onPaneTouchStart, { passive: false })
+    pane.addEventListener('touchmove', onPaneTouchMove, { passive: false })
+    pane.addEventListener('touchend', onPaneTouchEnd)
+    pane.addEventListener('touchcancel', onPaneTouchCancel)
+  }
+  window.addEventListener('pointermove', onWindowPointerMove, { passive: false })
   window.addEventListener('pointerup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerUp)
+  window.addEventListener('blur', onWindowBlur)
   window.addEventListener('resize', onResize)
+  if (hasSelection.value) updateHandleGeometryFast()
 })
 
 onBeforeUnmount(() => {
-  clearLongPressTimer()
-  detachActiveTouchMove()
-  stopAutoScroll()
+  cancelAllInteractions()
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf)
+  const pane = paneEl.value
+  if (pane) {
+    pane.removeEventListener('touchstart', onPaneTouchStart)
+    pane.removeEventListener('touchmove', onPaneTouchMove)
+    pane.removeEventListener('touchend', onPaneTouchEnd)
+    pane.removeEventListener('touchcancel', onPaneTouchCancel)
+  }
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerUp)
+  window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('resize', onResize)
 })
 
@@ -850,7 +1633,7 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
       <span class="review-select-tip">
         <UiIcon name="eye" />
         <span class="review-tip-desktop">划词审阅模式（已屏蔽系统菜单）· 轻点选句或拖选，拖动手柄可逐字微调</span>
-        <span class="review-tip-mobile">划词审阅 · 轻点选句，拖手柄微调</span>
+        <span class="review-tip-mobile">划词审阅 · 横划/点选，拖手柄微调</span>
       </span>
       <div class="review-select-banner-ops">
         <button
@@ -886,14 +1669,17 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
         class="review-select-content"
         :style="{ fontSize: fontSize + 'px' }"
         @pointerdown="onContentPointerDown"
-        @touchstart.passive="onContentTouchStart"
-        @touchmove.passive="onContentTouchMove"
-        @touchend="onContentTouchEnd"
-        @touchcancel="onContentTouchCancel"
       >
         <span
-          v-for="seg in segments"
-          :key="seg.key"
+          v-for="para in renderedParagraphs"
+          :key="para.index"
+          v-memo="[para.base, para.selKey]"
+          class="review-para"
+          :data-p-start="para.start"
+          :data-p-end="para.end"
+        ><span
+          v-for="(seg, idx) in para.segments"
+          :key="idx"
           :data-seg-start="seg.start"
           :data-seg-end="seg.end"
           :data-ann-id="seg.annId || undefined"
@@ -901,24 +1687,24 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
             seg.annKind ? `hl-${seg.annKind}` : '',
             { 'is-active': seg.annActive, 'review-sel-mark': seg.selected },
           ]"
-        >{{ seg.text }}</span>&#8203;
+        >{{ seg.text }}</span></span>&#8203;
       </div>
 
       <!-- Draggable start & end handles for effortless mobile/desktop fine adjustment -->
       <div
         v-if="hasSelection && startHandle"
         class="review-sel-handle review-sel-handle-start"
+        :class="{
+          'is-active-handle': activeHandleVisual === 'start',
+          'pin-compact': startHandle.compactPin,
+        }"
         :style="{
-          left: startHandle.left + 'px',
-          top: startHandle.top + 'px',
+          transform: `translate3d(${startHandle.left}px, ${startHandle.top}px, 0)`,
           height: startHandle.height + 'px',
         }"
         role="slider"
         aria-label="拖动调整选区起点"
         @pointerdown="onHandlePointerDown('start', $event)"
-        @pointermove="onHandlePointerMove"
-        @pointerup="onHandlePointerUp"
-        @pointercancel="onHandlePointerUp"
         @contextmenu.prevent
       >
         <span class="review-handle-pin" />
@@ -926,17 +1712,14 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
       <div
         v-if="hasSelection && endHandle"
         class="review-sel-handle review-sel-handle-end"
+        :class="{ 'is-active-handle': activeHandleVisual === 'end' }"
         :style="{
-          left: endHandle.left + 'px',
-          top: endHandle.top + 'px',
+          transform: `translate3d(${endHandle.left}px, ${endHandle.top}px, 0)`,
           height: endHandle.height + 'px',
         }"
         role="slider"
         aria-label="拖动调整选区终点"
         @pointerdown="onHandlePointerDown('end', $event)"
-        @pointermove="onHandlePointerMove"
-        @pointerup="onHandlePointerUp"
-        @pointercancel="onHandlePointerUp"
         @contextmenu.prevent
       >
         <span class="review-handle-pin" />
