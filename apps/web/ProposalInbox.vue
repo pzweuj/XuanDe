@@ -77,11 +77,39 @@ const auditFieldLabels: Record<string, string> = {
   _meta: '编辑记录',
 }
 
+function changedCustomFieldLabels(beforeVal: unknown, afterVal: unknown): string[] {
+  const beforeList = Array.isArray(beforeVal) ? beforeVal : []
+  const afterList = Array.isArray(afterVal) ? afterVal : []
+  const byKey = new Map<string, string>()
+  for (const item of beforeList) {
+    if (!item || typeof item !== 'object') continue
+    const f = item as { label?: unknown; value?: unknown; visibility?: unknown }
+    const lbl = String(f.label ?? '').trim()
+    if (lbl) byKey.set(lbl.toLowerCase(), `${String(f.value ?? '')}\0${String(f.visibility ?? '')}`)
+  }
+  const labels: string[] = []
+  for (const item of afterList) {
+    if (!item || typeof item !== 'object') continue
+    const f = item as { label?: unknown; value?: unknown; visibility?: unknown }
+    const lbl = String(f.label ?? '').trim()
+    if (!lbl) continue
+    const sig = `${String(f.value ?? '')}\0${String(f.visibility ?? '')}`
+    if (byKey.get(lbl.toLowerCase()) !== sig) labels.push(lbl)
+  }
+  return labels
+}
+
 function auditChangedSummary(log: AssetAuditLog): string {
   if (log.action !== 'update' || !log.before || !log.after) return ''
   const changed = Object.keys(log.after)
     .filter((k) => k !== '_meta' && JSON.stringify(log.before?.[k]) !== JSON.stringify(log.after?.[k]))
-    .map((k) => auditFieldLabels[k] ?? k)
+    .map((k) => {
+      if (k === 'customFields') {
+        const labels = changedCustomFieldLabels(log.before?.[k], log.after?.[k])
+        return labels.length ? `自定义条目（${labels.join('、')}）` : auditFieldLabels[k]
+      }
+      return auditFieldLabels[k] ?? k
+    })
   return changed.length ? '已更新字段：' + changed.join('、') : ''
 }
 

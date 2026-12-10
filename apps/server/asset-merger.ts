@@ -6,7 +6,7 @@ import {
   mergeCharacterCustomFields,
   normalizeProposalData,
   type AssetAuditLogRecord,
-  type CharacterCustomField,
+  type CharacterCustomFieldPatch,
   type CharacterProfile,
   type LoreProfile,
   type ProposalItem,
@@ -163,7 +163,7 @@ export function autoMergeCharacter(
     ) {
       const mergedCustom = mergeCharacterCustomFields(
         existing.customFields,
-        patch.customFields as CharacterCustomField[],
+        patch.customFields as CharacterCustomFieldPatch[],
         allowOverwrite,
       )
       if (!equal(mergedCustom, existing.customFields)) {
@@ -727,7 +727,7 @@ export function mergeCharacters(book: Book, input: MergeCharactersInput): MergeC
   if (Array.isArray(patch.customFields) && patch.customFields.length) {
     mergedCustom = mergeCharacterCustomFields(
       mergedCustom,
-      patch.customFields as CharacterCustomField[],
+      patch.customFields as CharacterCustomFieldPatch[],
       true,
     )
   }

@@ -148,6 +148,11 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
               appearance: '左眉有一道细长旧疤',
               personality: '渡口遇袭后愈发冷峻多疑',
               faction: '脱离旧帮转入暗线',
+              customFields: [
+                { label: '随身兵器', value: '袖中玄铁令牌与短刃' },
+                // Intentionally omit visibility on an existing secret custom field -> must remain 'secret'!
+                { label: '秘密底牌', value: '袖中剩余两枚淬毒银针（渡口用出一枚）' },
+              ],
               // motivation omitted -> MUST keep author's existing motivation untouched!
             },
           },
@@ -252,6 +257,11 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
     motivation: '查清十年前灭门真相',
     background: '作者亲手写的秘密背景：前朝遗孤',
     appearance: '',
+    customFields: [
+      { id: 'cf_weapon', label: '随身兵器', value: '', visibility: 'public' },
+      { id: 'cf_trump', label: '秘密底牌', value: '袖中藏有三枚淬毒银针', visibility: 'secret' },
+      { id: 'cf_catch', label: '口头禅', value: '莫急', visibility: 'public' },
+    ],
   })
   assert.ok(createdLin._meta.manualFields.includes('personality'))
   assert.ok(createdLin._meta.manualFields.includes('background'))
@@ -282,8 +292,17 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
   const completedGraph = await req('GET', `${bp}/workflows/${completed.graphId}`)
   assert.equal(completedGraph.status, 'done', `后台归档图应成功完成：${JSON.stringify(completedGraph)}`)
 
-  // Verify archivist received existing character & item settings context
-  assert.ok(seenExistingAssets?.characters?.some((c: any) => c.name === '林远'))
+  // Verify archivist received existing character & item settings context (including empty custom field templates!)
+  const seenLin = seenExistingAssets?.characters?.find((c: any) => c.name === '林远')
+  assert.ok(seenLin)
+  assert.ok(
+    seenLin.customFields?.some((f: any) => f.label === '随身兵器' && f.value === ''),
+    '归档上下文应透传作者预建的空白自定义条目',
+  )
+  assert.ok(
+    seenLin.customFields?.some((f: any) => f.label === '秘密底牌' && f.visibility === 'secret'),
+    '归档上下文应透传已有隐藏自定义条目及其可见性',
+  )
   assert.ok(seenExistingAssets?.lore?.some((l: any) => l.title === '青铜古镜'))
 
   const book = library.get(b.id)
@@ -297,6 +316,14 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
   assert.equal(linAfter.appearance, '左眉有一道细长旧疤', '空白字段应自动补全')
   assert.equal(linAfter.motivation, '查清十年前灭门真相', '提案未提及的已有字段应保持原样')
   assert.equal(linAfter.background, '作者亲手写的秘密背景：前朝遗孤', '提案未提及的已有字段应保持原样')
+  const weaponCf = linAfter.customFields.find((f) => f.label === '随身兵器')
+  const trumpCf = linAfter.customFields.find((f) => f.label === '秘密底牌')
+  const catchCf = linAfter.customFields.find((f) => f.label === '口头禅')
+  assert.equal(weaponCf?.value, '袖中玄铁令牌与短刃', '预建空白自定义条目应被归档自动填充')
+  assert.equal(weaponCf?.visibility, 'public')
+  assert.equal(trumpCf?.value, '袖中剩余两枚淬毒银针（渡口用出一枚）', '已有自定义条目应按剧情覆盖更新')
+  assert.equal(trumpCf?.visibility, 'secret', '未显式传 visibility 时不得将 secret 自定义条目降级为 public')
+  assert.equal(catchCf?.value, '莫急', '未变更的自定义条目应保持原样')
   assert.equal(linAfter._meta?.lastAutoUpdatedChapter, ch1.id)
 
   const gu = chars.find((c) => c.name === '顾长风')
@@ -346,6 +373,20 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
   assert.equal(linReverted.appearance, '', '回滚 update 审计应还原之前的外貌字段')
   assert.equal(linReverted.personality, '作者亲手写的性格：沉稳寡言', '回滚 update 审计应还原被覆盖的作者原性格')
   assert.equal(linReverted.faction, '漕帮旧部', '回滚 update 审计应还原被覆盖的原阵营')
+  assert.equal(
+    linReverted.customFields.find((f) => f.label === '随身兵器')?.value,
+    '',
+    '回滚 update 审计应还原空白自定义条目',
+  )
+  assert.equal(
+    linReverted.customFields.find((f) => f.label === '秘密底牌')?.value,
+    '袖中藏有三枚淬毒银针',
+    '回滚 update 审计应还原被覆盖的自定义条目原值',
+  )
+  assert.equal(
+    linReverted.customFields.find((f) => f.label === '秘密底牌')?.visibility,
+    'secret',
+  )
 
   // Revert auto-updated 青铜古镜 -> restores original summary/content/visibility!
   await req('POST', `${bp}/assets/audit/${mirrorUpdateLog.id}/revert`, {})

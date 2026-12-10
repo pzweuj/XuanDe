@@ -280,6 +280,19 @@ export function buildProposalTools(
         motivation: { type: 'string', description: '目标与动机' },
         relationships: { type: 'string', description: '人物关系' },
         background: { type: 'string', description: '背景与秘密' },
+        customFields: {
+          type: 'array',
+          description: '可选：新增或更新人物卡自定义条目（按 label 匹配覆盖）',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: '自定义条目名称（更新已有条目时精确沿用原名）' },
+              value: { type: 'string', description: '条目最新内容' },
+              visibility: { type: 'string', enum: ['public', 'secret'], description: '公开或仅幕后（更新已有条目时省略则保持原可见性）' },
+            },
+            required: ['label', 'value'],
+          },
+        },
         reason: { type: 'string', description: '提议建档或更新的简短理由' },
         evidence: { type: 'string', description: '正文依据或讨论出处' },
       },
@@ -988,7 +1001,11 @@ const archiveProposalToolSchema = {
     mode: { type: 'string', enum: ['create', 'update'] },
     reason: { type: 'string' },
     evidence: { type: 'string' },
-    data: { type: 'object' },
+    data: {
+      type: 'object',
+      description:
+        '人物含 name 及变更字段（如 identity/faction/status/appearance/personality/motivation/relationships/background，以及 customFields:[{label,value,visibility?}] 用于更新作者自定义条目）；词条含 title 及变更字段',
+    },
   },
   required: ['kind', 'reason', 'data'],
 }

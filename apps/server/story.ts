@@ -26,6 +26,9 @@ export const characterCustomFieldSchema = z.object({
   visibility: z.enum(['public', 'secret']).default('public'),
 })
 export type CharacterCustomField = z.infer<typeof characterCustomFieldSchema>
+export type CharacterCustomFieldPatch = Omit<CharacterCustomField, 'visibility'> & {
+  visibility?: 'public' | 'secret'
+}
 
 export const characterSchema = z.object({
   name: label,
@@ -258,22 +261,38 @@ export function normalizeCharacterStatus(val: unknown): (typeof characterStatuse
   return 'active'
 }
 
-export function normalizeCharacterCustomFields(val: unknown): CharacterCustomField[] {
-  const out: CharacterCustomField[] = []
+export function normalizeCharacterCustomFieldPatches(
+  val: unknown,
+  requireValue = false,
+): CharacterCustomFieldPatch[] {
+  const out: CharacterCustomFieldPatch[] = []
   const seen = new Map<string, number>()
   const pushItem = (rawLabel: unknown, rawValue: unknown, rawVisibility?: unknown, rawId?: unknown) => {
     const lbl = normalizeText(rawLabel, 80)
     if (!lbl) return
     const valStr = normalizeText(rawValue, 12000)
-    const vis = normalizeLoreVisibility(rawVisibility)
+    if (requireValue && !valStr) return
+    const hasExplicitVis =
+      rawVisibility !== undefined && rawVisibility !== null && String(rawVisibility).trim() !== ''
+    const vis = hasExplicitVis ? normalizeLoreVisibility(rawVisibility) : undefined
     const itemId = normalizeText(rawId, 64) || 'cf_' + id().slice(0, 8)
     const key = lbl.toLowerCase()
     const existingIdx = seen.get(key)
     if (existingIdx !== undefined) {
-      out[existingIdx] = { ...out[existingIdx], label: lbl, value: valStr, visibility: vis }
+      out[existingIdx] = {
+        ...out[existingIdx],
+        label: lbl,
+        value: valStr,
+        ...(vis !== undefined ? { visibility: vis } : {}),
+      }
     } else if (out.length < 40) {
       seen.set(key, out.length)
-      out.push({ id: itemId, label: lbl, value: valStr, visibility: vis })
+      out.push({
+        id: itemId,
+        label: lbl,
+        value: valStr,
+        ...(vis !== undefined ? { visibility: vis } : {}),
+      })
     }
   }
   if (Array.isArray(val)) {
@@ -295,9 +314,16 @@ export function normalizeCharacterCustomFields(val: unknown): CharacterCustomFie
   return out
 }
 
+export function normalizeCharacterCustomFields(val: unknown): CharacterCustomField[] {
+  return normalizeCharacterCustomFieldPatches(val, false).map((item) => ({
+    ...item,
+    visibility: item.visibility ?? 'public',
+  }))
+}
+
 export function mergeCharacterCustomFields(
   existing: CharacterCustomField[] = [],
-  incoming: CharacterCustomField[] = [],
+  incoming: CharacterCustomFieldPatch[] = [],
   overwriteExisting = true,
 ): CharacterCustomField[] {
   const result = existing.map((f) => ({ ...f }))
@@ -317,7 +343,8 @@ export function mergeCharacterCustomFields(
           ...cur,
           label: lbl,
           value: val,
-          visibility: overwriteExisting ? item.visibility : cur.visibility,
+          // Only overwrite visibility when explicitly provided; never silently downgrade secret -> public
+          visibility: overwriteExisting && item.visibility !== undefined ? item.visibility : cur.visibility,
         }
       }
     } else if (result.length < 40) {
@@ -366,7 +393,9 @@ export function normalizeProposalData(
     if (raw.relationships !== undefined) out.relationships = normalizeText(raw.relationships, 12000)
     if (raw.background !== undefined) out.background = normalizeText(raw.background, 20000)
     if (raw.customFields !== undefined) {
-      out.customFields = normalizeCharacterCustomFields(raw.customFields)
+      out.customFields = isPartialUpdate
+        ? normalizeCharacterCustomFieldPatches(raw.customFields, true)
+        : normalizeCharacterCustomFields(raw.customFields)
     }
     return out
   }
