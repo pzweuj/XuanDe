@@ -54,12 +54,19 @@ try {
     assert.equal(call.headers.cookie, undefined)
   }
   const model = page.getByRole('article', { name: 'chat', exact: true })
+  const chatUrl = mock.url + '/chat/completions'
+  await page.route(chatUrl, route => route.abort('connectionrefused'))
+  await model.getByRole('button', { name: '测试模型' }).click()
+  const connectionError = await model.getByRole('alert').innerText()
+  assert.match(connectionError, /浏览器无法连接模型网关.*127\.0\.0\.1:/)
+  assert.doesNotMatch(connectionError, /\b400\b/)
+  await page.unroute(chatUrl)
   await page.route(mock.url + '/chat/completions', route => route.fulfill({
     status: 401, headers: { 'Access-Control-Allow-Origin': origin },
     json: { error: { message: 'Invalid key browser-only-key' } },
   }))
   await model.getByRole('button', { name: '测试模型' }).click()
-  assert.match(await model.getByRole('alert').innerText(), /Invalid key \*\*\*/)
+  assert.match(await model.getByRole('alert').innerText(), /401.*Invalid key \*\*\*/)
   assert.ok(sent.every(body => !body.includes('browser-only-key')))
   assert.equal(settings.exportGateways(true)[0].key, undefined)
   await card.getByRole('button', { name: '编辑' }).click()

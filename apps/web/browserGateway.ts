@@ -35,11 +35,24 @@ type GatewayRequest = {
   body: string
 }
 
+async function loopbackPermissionDenied() {
+  try {
+    const permission = await navigator.permissions.query({ name: 'loopback-network' as PermissionName })
+    return permission.state === 'denied'
+  } catch {
+    // Older browsers may not expose this permission through the Permissions API.
+    return false
+  }
+}
+
 async function forward(ws: WebSocket, task: GatewayRequest, signal: AbortSignal) {
   const send = (frame: object) => {
     if (!signal.aborted && ws.readyState === WebSocket.OPEN)
       ws.send(JSON.stringify({ id: task.id, ...frame }))
   }
+  let readingResponse = false
+  let loopback = false
+  let endpoint = ''
   try {
     const key = localKey({ id: task.gatewayId, url: task.url })
     if (key === undefined) {
@@ -47,7 +60,10 @@ async function forward(ws: WebSocket, task: GatewayRequest, signal: AbortSignal)
       return
     }
     const path = task.protocol === 'chat' ? '/chat/completions' : '/responses'
-    const response = await fetch(baseUrl(task.url) + path, {
+    const url = new URL(baseUrl(task.url) + path)
+    endpoint = url.host
+    loopback = /^(?:127(?:\.\d+){3}|localhost|\[::1\])$/.test(url.hostname)
+    const options: RequestInit & { targetAddressSpace?: 'loopback' } = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -58,7 +74,12 @@ async function forward(ws: WebSocket, task: GatewayRequest, signal: AbortSignal)
       referrerPolicy: 'no-referrer',
       body: task.body,
       signal,
-    })
+      ...(loopback && url.protocol === 'http:' && 'targetAddressSpace' in Request.prototype
+        ? { targetAddressSpace: 'loopback' }
+        : {}),
+    }
+    const response = await fetch(url, options)
+    readingResponse = true
     send({ type: 'start', status: response.status })
     if (!response.ok) {
       // Redact echoed keys even when split between multiple network chunks.
@@ -83,7 +104,17 @@ async function forward(ws: WebSocket, task: GatewayRequest, signal: AbortSignal)
     }
     send({ type: 'end' })
   } catch {
-    send({ type: 'error', message: '浏览器请求网关失败，请检查网络、地址、跨域许可（CORS）和 HTTPS 设置' })
+    if (signal.aborted) return
+    let message: string
+    if (readingResponse) {
+      message = '浏览器读取网关响应时连接中断'
+    } else if (loopback && await loopbackPermissionDenied()) {
+      message = '浏览器禁止本站访问本机网关。请在本站的站点权限中允许访问本地网络或回环网络，然后重试'
+    } else {
+      message = '浏览器无法连接模型网关。请在 F12 控制台查看拦截原因，并检查网关地址及 CORS 设置'
+      if (loopback) message += '。请确认当前设备上的网关正在运行，并允许本站访问本地网络'
+    }
+    send({ type: 'error', message: endpoint ? message + '（' + endpoint.slice(0, 180) + '）' : message })
   }
 }
 

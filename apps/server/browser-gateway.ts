@@ -40,7 +40,7 @@ function connect(socket: WebSocket, valid: () => boolean) {
 
   // Only the SDK's JSON payload crosses this channel. The browser constructs
   // the URL and Authorization header from its own saved gateway settings.
-  return ({ gatewayId, url, protocol }: ModelConfig): typeof fetch => async (input, init) => {
+  return ({ gatewayId, url, protocol }: ModelConfig, onFailure: (error: Error) => void): typeof fetch => async (input, init) => {
     const request = new Request(input, init)
     const body = await request.text()
     const signal = request.signal
@@ -63,8 +63,10 @@ function connect(socket: WebSocket, valid: () => boolean) {
       const receive = (frame: Frame) => {
         if (frame.type === 'error') {
           cleanup()
-          if (stream) stream.error(new Error(frame.message))
-          else resolve(Response.json({ error: { message: frame.message } }, { status: 400 }))
+          const error = new Error(frame.message)
+          onFailure(error)
+          if (stream) stream.error(error)
+          else reject(error)
         } else if (frame.type === 'start' && !stream) {
           const status = frame.status
           if ([204, 205, 304].includes(status)) {

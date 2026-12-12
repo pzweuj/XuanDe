@@ -1,6 +1,6 @@
 # XuanDe
 
-单用户中文长篇小说创作工作台，核心协作模式为 **「作者担任总导演，AI 编辑部并行执行」**。作者掌控全书方向、章节分镜、修订拍板与定稿权；AI 负责分场编译、隔离执笔、多维审稿与正史资产归档。应用运行在单个 Docker 容器内，通过作者配置的 OpenAI 兼容网关调用模型。
+单用户中文长篇小说创作工作台，核心协作模式为 **「作者担任总导演，AI 编辑部并行执行」**。作者掌控全书方向、章节分镜、修订拍板与定稿权；AI 负责分场编译、隔离执笔、多维审稿与正史资产归档。应用运行在单个 Docker 容器内，通过作者配置的 OpenAI 兼容网关调用云端或本地模型。
 
 ---
 
@@ -79,7 +79,7 @@ flowchart LR
 
 - **「输入一句话全自动挂机写完一本书」**：XuanDe 把分镜、改稿应用与定稿确认权留给作者，没有一键爆款套路模板，也不支持无人工介入的无人驾驶连载。
 - **短篇创作或轻量单次对话润色**：几千字的短篇随笔很少需要分场单、正史台账与双路审稿，使用整套闭环反而偏重。
-- **零门槛即开即用或极低 Token 消耗**：需要自行通过 Docker 部署并配置外部 API 网关；单章完整闭环包含策划分场、隔离执笔、三路初审与静默归档，调用次数和耗时高于单轮对话。
+- **零门槛即开即用或极低 Token 消耗**：需要自行通过 Docker 部署并配置模型 API 网关；单章完整闭环包含策划分场、隔离执笔、三路初审与静默归档，调用次数和耗时高于单轮对话。
 - **多人团队协同或复杂富文本/剧本排版**：系统为单作者工作台，正文聚焦纯 Markdown 写作，不提供多人实时协作权限、图文混排或标准剧本格式导出。
 
 ---
@@ -130,3 +130,71 @@ docker compose pull && docker compose up -d
 客户端模式需在每个浏览器中确认地址并保存网关。无需 API Key 时可留空。浏览器密钥明文保存在本站的 localStorage 中，退出登录后仍保留，请只在可信设备使用。切回服务端或删除网关会移除当前浏览器的密钥。原服务端密钥不会下发，地址不变时切回服务端可继续使用。更换 Base URL 后需重新填写密钥。迁移包保留请求发起方，不含客户端密钥。
 
 浏览器必须能直接访问网关。跨域时网关需允许工作台来源的 POST 请求和预检请求，并允许 Content-Type 和 Authorization 请求头。HTTPS 页面建议搭配 HTTPS 网关。若使用反向代理，请为 `/api/browser-gateway` 开启 WebSocket 转发并保留原始 Host。配置后点击模型卡片的「测试模型」验证。
+
+### 连接本地模型
+
+XuanDe 可以通过 OpenAI 兼容 API 连接 Strata、Ollama、Basalt 等本地模型服务。先在运行浏览器的设备上启动模型服务，再在「模型设置」中添加网关：
+
+1. 将「请求发起方」设为「客户端（当前浏览器）」，默认协议选 `Chat Completions`。
+2. 填写模型服务的 API 前缀，例如 Strata 使用 `http://127.0.0.1:18080/v1`，Ollama 使用 `http://127.0.0.1:11434/v1`，Basalt 默认使用 `http://127.0.0.1:8080/v1`。端口以实际启动配置为准。
+3. 本地服务无需鉴权时，API Key 可以留空。新增模型时填写服务提供的模型 ID 或别名，再点击「保存并测试」。
+
+`127.0.0.1` 指运行浏览器的设备。如果模型服务运行在另一台设备，请填写浏览器能够访问的地址。如果选择服务端发起请求，地址需要从 XuanDe 容器内可达，容器中的 `127.0.0.1` 指容器自身。
+
+模型服务需要允许 XuanDe 的网页来源跨域访问。下面的 `https://xuande.example.com` 仅作示例，请替换成浏览器地址栏中 XuanDe 的实际来源，即协议、主机和端口，例如 `http://localhost:3000`。来源不包含路径和末尾的 `/`。
+
+#### Strata
+
+在启动 Strata 使用的模型配置 JSON 中，添加或更新顶层 `cors_origins`，保留原有模型和运行参数：
+
+```json
+{
+  "cors_origins": ["https://xuande.example.com"]
+}
+```
+
+示例只展示需要添加的字段。保存后重启 Strata。该设置允许指定来源访问 `/v1/*`。详见 [Strata 跨域配置](https://github.com/calvinvette/strata-inference-orin/blob/main/docs/DETAILS.md)。
+
+#### Ollama
+
+启动 Ollama 服务时设置 `OLLAMA_ORIGINS`。多个来源使用逗号分隔。
+
+```sh
+OLLAMA_ORIGINS="https://xuande.example.com" ollama serve
+```
+
+Windows PowerShell 中可使用：
+
+```powershell
+$env:OLLAMA_ORIGINS = "https://xuande.example.com"
+ollama serve
+```
+
+如果 Ollama 已作为后台服务或桌面应用运行，请先在其启动环境中设置该变量，再重启该服务或应用。默认的 localhost 来源也会被允许。详见 [Ollama 环境变量实现](https://github.com/ollama/ollama/blob/main/envconfig/config.go)和 [OpenAI 兼容接口](https://docs.ollama.com/api/openai-compatibility)。
+
+#### Basalt
+
+以下配置适用于 [jesdga95/basalt](https://github.com/jesdga95/basalt)。在现有配置文件的 `server` 对象中添加 `cors-origin`，保留其他字段：
+
+```json
+{
+  "server": {
+    "cors-origin": ["https://xuande.example.com"]
+  }
+}
+```
+
+也可以在启动命令中加入 `--cors-origin https://xuande.example.com`。保存配置后重启 Basalt，具体版本的配置结构请参阅 [Basalt 配置参考](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)。
+
+#### 检查连接
+
+修改模型服务配置后，可以从运行浏览器的设备发送预检请求。将示例中的地址和来源替换为实际值：
+
+```sh
+curl -i -X OPTIONS "http://127.0.0.1:18080/v1/chat/completions" \
+  -H "Origin: https://xuande.example.com" \
+  -H "Access-Control-Request-Method: POST" \
+  -H "Access-Control-Request-Headers: content-type,authorization"
+```
+
+响应需要包含允许该来源的 `Access-Control-Allow-Origin`，并允许 `POST` 及请求中的头。HTTP 204 本身并不表示跨域已配置成功。预检通过后，在 XuanDe 的模型卡片点击「测试模型」；如仍失败，可查看浏览器开发者工具的控制台和网络面板。浏览器提示访问本地网络或回环网络时，需要允许对应权限。

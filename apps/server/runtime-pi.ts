@@ -453,7 +453,9 @@ function extractToolResultText(result: any): string {
 }
 
 // Background workflows inherit only the connection of the initiating tab.
-export const browserGateway = new AsyncLocalStorage<(config: ModelConfig) => typeof fetch>()
+export const browserGateway = new AsyncLocalStorage<
+  (config: ModelConfig, onFailure: (error: Error) => void) => typeof fetch
+>()
 
 export async function runAgent<T = string>(
   config: ModelConfig,
@@ -515,8 +517,10 @@ export async function runAgent<T = string>(
     Math.min(3600, Math.round(options.timeoutSec ?? config.timeoutSec ?? DEFAULT_TIMEOUT_SEC)),
   )
   const timeoutMs = timeoutSec * 1000
+  // The SDK wraps rejected fetches as generic, retryable connection errors.
+  let browserError: Error | undefined
   const gatewayFetch = config.requestFrom === 'client'
-    ? browserGateway.getStore()?.(config)
+    ? browserGateway.getStore()?.(config, error => { browserError = error })
     : createLongTimeoutFetch(timeoutMs)
   if (!gatewayFetch) throw new Error('客户端网关未连接，请在当前浏览器保存网关配置并检查 WebSocket 连接')
 
@@ -830,6 +834,7 @@ export async function runAgent<T = string>(
         promptErr = err instanceof Error ? err.message : String(err)
         lastThrownErr = promptErr
       }
+      if (browserError) throw browserError
       if (thinkingOverflowTriggered) {
         thinkingOverflowTriggered = false
         thinkingOverflowCount++
