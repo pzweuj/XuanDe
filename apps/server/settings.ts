@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   randomBytes,
   scryptSync,
@@ -93,6 +94,7 @@ export type ModelConfig = {
 }
 export class Settings {
   db
+  private retryModel = new AsyncLocalStorage<{ role: Role; modelId: string }>()
   private secret: Buffer
   private sessionCache = new Map<string, number>()
   private stmtAuth: ReturnType<Settings['db']['prepare']>
@@ -286,7 +288,14 @@ export class Settings {
     this.resolve(mid)
     this.db.prepare('INSERT OR REPLACE INTO bindings VALUES(?,?)').run(role, mid)
   }
+  withRetryModel<T>(role: Role, modelId: string, start: () => T): T {
+    // Validate before enqueueing. Only this retry's async tasks inherit the selection.
+    this.resolve(modelId)
+    return this.retryModel.run({ role, modelId }, start)
+  }
   profile(role: Role) {
+    const retry = this.retryModel.getStore()
+    if (retry?.role === role) return this.resolve(retry.modelId)
     const row = this.stmtBinding.get(role)
     if (!row) fail(400, '请先在模型设置里配置网关和模型')
     return this.resolve(String(row.profile))

@@ -47,6 +47,7 @@ export interface AgentRuntimeItem {
   canRetry: boolean
   gatewayId: string
   gatewayName: string
+  modelId?: string
   model: string
   protocol: string
   thinkingLevel?: ThinkingLevel
@@ -130,6 +131,7 @@ export interface RegisterAgentInput {
   suppressAutoNotify?: boolean
   canCancel?: boolean
   gatewayKey: string
+  modelId?: string
   model: string
   protocol: string
   thinkingLevel?: ThinkingLevel
@@ -336,6 +338,7 @@ export class AgentRegistry {
       canRetry: false,
       gatewayId: input.gatewayKey,
       gatewayName: this.resolveGatewayName(input.gatewayKey),
+      modelId: input.modelId,
       model: input.model,
       protocol: input.protocol,
       thinkingLevel: input.thinkingLevel,
@@ -825,7 +828,7 @@ export class AgentRegistry {
            WHERE graph_id=?
            ORDER BY rowid ASC`,
         )
-        const callStmt = b.db.prepare('SELECT profile FROM calls WHERE id=?')
+        const callStmt = b.db.prepare('SELECT role,profile FROM calls WHERE id=?')
         for (const gr of graphRows) {
           const graphId = String(gr.id)
           const graphStatusRaw = String(gr.status)
@@ -859,7 +862,8 @@ export class AgentRegistry {
                   : nodeStatusRaw === 'failed'
                     ? 'failed'
                     : graphStatus
-            const role = safeRole(String(nr.role ?? 'chief'))
+            let role = safeRole(String(nr.role ?? 'chief'))
+            let modelId: string | undefined
             let model = ''
             let protocol = ''
             let gatewayId = ''
@@ -874,6 +878,8 @@ export class AgentRegistry {
                 const callRow = callStmt.get(lastCallId)
                 if (callRow) {
                   const prof = JSON.parse(String(callRow.profile || '{}')) as Record<string, unknown>
+                  role = safeRole(String(callRow.role))
+                  modelId = typeof prof.id === 'string' ? prof.id : undefined
                   model = String(prof.model ?? '')
                   protocol = String(prof.protocol ?? '')
                   gatewayId = String(prof.gatewayUrl ?? '')
@@ -914,6 +920,7 @@ export class AgentRegistry {
               canRetry: canRetryItem('workflow', kind, status, ch?.id ?? cid),
               gatewayId,
               gatewayName: gatewayId ? this.resolveGatewayName(gatewayId) : '',
+              modelId,
               model,
               protocol,
               thinkingChars,

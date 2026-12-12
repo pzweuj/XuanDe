@@ -864,6 +864,7 @@ export interface AgentRuntimeItem {
   canRetry: boolean
   gatewayId: string
   gatewayName: string
+  modelId?: string
   model: string
   protocol: string
   thinkingLevel?: ThinkingLevel

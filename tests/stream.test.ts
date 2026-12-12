@@ -93,5 +93,21 @@ test('SSE 断开可重连，取消保留已输出正文，重试另建任务', a
   await s.jobs.tail
   assert.notEqual(retry.id, rid)
   assert.equal(s.jobs.get(b, retry.id).status, 'done')
+  const options = await (await fetch(runUrl + '/retry-options', { headers })).json()
+  assert.equal(options.role, 'planner')
+  assert.equal(options.originalModelId, s.settings.profile('planner').id)
+  const alternate = s.settings.model({
+    name: '备用策划', model: 'alternate', prompt: '', protocol: null, gateway: gid,
+  })
+  const switched = await (await fetch(runUrl + '/retry', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ modelId: alternate }),
+  })).json()
+  await s.jobs.tail
+  const rerun = s.jobs.get(b, switched.id)
+  assert.equal(rerun.status, 'done')
+  assert.equal(rerun.activity.model, 'alternate')
+  assert.equal(s.settings.profile('planner').id, options.originalModelId)
   assert.equal(b.chapter(c.id).revision, '')
 })

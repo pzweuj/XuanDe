@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, states, type Chapter } from './client'
+import RetryModelDialog from './RetryModelDialog.vue'
 
 interface BatchJob {
   id: string
@@ -35,6 +36,7 @@ const firstId = ref(
 const lastId = ref(finalized.value.at(-1)?.id ?? '')
 const jobIds = ref<string[]>([])
 const jobs = ref<BatchJob[]>([])
+const retryJob = ref<BatchJob | null>(null)
 const submitting = ref(false)
 const loadingBatch = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | undefined
@@ -156,9 +158,10 @@ async function submit() {
   }
 }
 
-async function retryJob(j: BatchJob) {
-  const res = await api<{ id: string }>(`/books/${props.bookId}/jobs/${j.id}/retry`, 'POST')
-  jobIds.value = jobIds.value.map((x) => (x === j.id ? res.id : x))
+function onRetried(id: string) {
+  const j = retryJob.value
+  if (!j) return
+  jobIds.value = jobIds.value.map((x) => (x === j.id ? id : x))
   emit('notice', `已重新排队归档「${j.chapterTitle}」`)
   startPolling(true)
 }
@@ -230,7 +233,7 @@ onBeforeUnmount(() => {
             <p v-if="j.error" class="error">{{ j.error }}</p>
             <button
               v-if="['failed', 'cancelled', 'interrupted'].includes(j.status)"
-              @click="retryJob(j)"
+              @click="retryJob = j"
             >
               重试本章
             </button>
@@ -239,6 +242,13 @@ onBeforeUnmount(() => {
       </div>
     </template>
   </section>
+  <RetryModelDialog
+    v-if="retryJob"
+    :path="`/books/${bookId}/jobs/${retryJob.id}`"
+    :task="`归档 · ${retryJob.chapterTitle}`"
+    @retried="onRetried"
+    @close="retryJob = null"
+  />
 </template>
 <style scoped>
 .batch-archive {

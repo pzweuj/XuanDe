@@ -237,10 +237,19 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
 
   // 3. Retry the failed archive via POST /workflows/:graphId/retry -> succeeds!
   mode = 'always_ok'
-  const retried = await req('POST', `${bp}/workflows/${c2.graphId}/retry`, {})
+  const options = await req('GET', `${bp}/workflows/${c2.graphId}/retry-options`)
+  assert.equal(options.originalModelId, failedCall.profile.id)
+  assert.equal(options.role, 'archivist')
+  const alternate = await req('POST', '/settings/models', {
+    name: '备用归档', gateway: g.id, model: 'arch-alternate', prompt: '',
+  })
+  const retried = await req('POST', `${bp}/workflows/${c2.graphId}/retry`, { modelId: alternate.id })
   assert.ok(retried.graphId && retried.graphId !== c2.graphId)
   await scheduler.waitGraph(retried.graphId)
   const g2Retry = await req('GET', `${bp}/workflows/${retried.graphId}`)
+  const retriedOptions = await req('GET', `${bp}/workflows/${retried.graphId}/retry-options`)
+  assert.equal(retriedOptions.originalModelId, alternate.id)
+  assert.equal(retriedOptions.boundModelId, options.originalModelId)
   assert.equal(g2Retry.status, 'done', `重试后归档应成功，实际: ${JSON.stringify(g2Retry.summary)}`)
 
   const started = Promise.withResolvers<void>()

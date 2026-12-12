@@ -11,6 +11,7 @@ import {
   type WorkflowGraph,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import RetryModelDialog from './RetryModelDialog.vue'
 
 const props = defineProps<{
   bookId: string
@@ -35,7 +36,7 @@ const expandedGraphId = ref(props.focusGraphId || '')
 const expandedCallId = ref<number | null>(null)
 const callDetails = ref<Record<number, DebugCallDetail>>({})
 const loadingCallId = ref<number | null>(null)
-const retryingId = ref('')
+const retryGraph = ref<WorkflowGraph | null>(null)
 
 const retryableKinds = new Set([
   'complete_archive',
@@ -162,19 +163,9 @@ async function loadCallPayload(callId: number) {
   }
 }
 
-async function retryWorkflow(g: WorkflowGraph) {
-  if (retryingId.value) return
-  retryingId.value = g.id
-  errorMsg.value = ''
-  try {
-    const res = await api<{ graphId: string }>(`/books/${props.bookId}/workflows/${g.id}/retry`, 'POST', {})
-    emit('retried', res.graphId)
-    emit('close')
-  } catch (e: any) {
-    errorMsg.value = e?.message || '重试工作流失败'
-  } finally {
-    retryingId.value = ''
-  }
+function onRetried(graphId: string) {
+  emit('retried', graphId)
+  emit('close')
 }
 
 async function copyReport() {
@@ -311,10 +302,9 @@ function canRetry(g: WorkflowGraph) {
             <button
               type="button"
               class="primary v2-mini-btn"
-              :disabled="retryingId === g.id"
-              @click.stop="retryWorkflow(g)"
+              @click.stop="retryGraph = g"
             >
-              <UiIcon name="reset" />{{ retryingId === g.id ? '重试中…' : '重新执行此工作流' }}
+              <UiIcon name="reset" />重新执行此工作流
             </button>
           </div>
 
@@ -500,4 +490,11 @@ function canRetry(g: WorkflowGraph) {
       </template>
     </div>
   </section>
+  <RetryModelDialog
+    v-if="retryGraph"
+    :path="`/books/${bookId}/workflows/${retryGraph.id}`"
+    :task="workflowKindNames[retryGraph.kind] ?? retryGraph.kind"
+    @retried="onRetried"
+    @close="retryGraph = null"
+  />
 </template>

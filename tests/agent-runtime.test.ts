@@ -74,7 +74,9 @@ test('全局 Agent 运行状态：跨书并发与网关排队可见、统一中�
   }> = []
   let autoRespond = false
 
-  const gw = await startControlledGateway((req, res) => {
+  const receivedModels: string[] = []
+  const gw = await startControlledGateway((req, res, body) => {
+    receivedModels.push(body.model)
     if (autoRespond) {
       writeChatSseDone(res, '[]')
       return
@@ -286,6 +288,7 @@ test('全局 Agent 运行状态：跨书并发与网关排队可见、统一中�
   )
   assert.ok(cancelledB, 'Cancelled Book B agent should be in recent history')
   assert.equal(cancelledB.canRetry, true, 'Cancelled review workflow should support one-click retry')
+  assert.equal(cancelledB.modelId, modelId)
 
   // 6. Retry cancelled Book B workflow via /api/runtime/agents/:id/retry
   const retryRes = await app.inject({
@@ -306,6 +309,34 @@ test('全局 Agent 运行状态：跨书并发与网关排队可见、统一中�
     )
   })
 
+  // A retry overrides just the selected agent, including when a sibling shares its default model.
+  await built.scheduler.waitGraph(retryRes.json().graphId)
+  const alternate = built.settings.model({
+    gateway: gwId, name: '备用模型', model: 'gpt-alternate', prompt: '', protocol: null,
+  })
+  const path = `/api/runtime/agents/${encodeURIComponent(cancelledB.id)}`
+  const options = (await app.inject({ method: 'GET', url: path + '/retry-options', headers })).json()
+  assert.equal(options.originalModelId, modelId)
+  assert.equal(options.role, cancelledB.role)
+  assert.deepEqual(options.models.map((m: any) => m.id).sort(), [modelId, alternate].sort())
+  assert.equal(options.models[0].gatewayName, '测试主网关')
+  const invalid = await app.inject({
+    method: 'POST', url: path + '/retry', headers, payload: { modelId: gwId },
+  })
+  assert.equal(invalid.statusCode, 404)
+  receivedModels.length = 0
+  const switched = await app.inject({
+    method: 'POST', url: path + '/retry', headers, payload: { modelId: alternate },
+  })
+  assert.equal(switched.statusCode, 200)
+  const switchedId = switched.json().graphId
+  await built.scheduler.waitGraph(switchedId)
+  const agents = built.agentRegistry.getSnapshot().recent.filter((a) => a.graphId === switchedId)
+  assert.equal(agents.find((a) => a.role === cancelledB.role)?.modelId, alternate)
+  assert.ok(agents.some((a) => a.role !== cancelledB.role && a.modelId === modelId))
+  assert.equal(receivedModels.filter((m) => m === 'gpt-alternate').length, 1)
+  assert.equal(built.settings.profile(cancelledB.role).id, modelId)
+
   // 7. Verify SPA /agents route when dist/web exists
   const spaRes = await app.inject({ method: 'GET', url: '/agents' })
   assert.equal(spaRes.statusCode, 200)
@@ -316,6 +347,7 @@ test('全局 Agent 运行状态：跨书并发与网关排队可见、统一中�
   const built2 = await buildApp(dir, 'secret-pass')
   try {
     const hydrated = built2.agentRegistry.getSnapshot()
+    assert.ok(hydrated.recent.some((r) => r.graphId === switchedId && r.modelId === alternate))
     assert.ok(hydrated.recent.length >= 2, 'Fresh server should hydrate recent cross-book workflows')
     assert.ok(
       hydrated.recent.some((r) => r.bookTitle === '山河纪' && r.chapterTitle === '初入长安'),

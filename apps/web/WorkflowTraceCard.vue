@@ -11,6 +11,7 @@ import {
   type WorkflowNode,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import RetryModelDialog from './RetryModelDialog.vue'
 
 const props = defineProps<{
   bookId: string
@@ -33,8 +34,7 @@ const graph = ref<WorkflowGraph | null>(null)
 const expanded = ref(!props.compact)
 const inspectNodeKey = ref('')
 const cancelling = ref(false)
-const retrying = ref(false)
-const retryErr = ref('')
+const retryOpen = ref(false)
 const now = ref(Date.now())
 let unsubscribeStream: (() => void) | null = null
 let ticker: ReturnType<typeof setInterval> | undefined
@@ -307,23 +307,6 @@ async function cancel() {
   }
 }
 
-async function retry() {
-  if (!graph.value || retrying.value) return
-  retrying.value = true
-  retryErr.value = ''
-  try {
-    const res = await api<{ graphId: string }>(
-      `/books/${props.bookId}/workflows/${graph.value.id}/retry`,
-      'POST',
-      {},
-    )
-    emit('retried', res.graphId)
-  } catch (e: any) {
-    retryErr.value = e?.message || '重试失败'
-  } finally {
-    retrying.value = false
-  }
-}
 </script>
 
 <template>
@@ -363,10 +346,9 @@ async function retry() {
           v-else-if="canRetry"
           type="button"
           class="wf-cancel-btn"
-          :disabled="retrying"
-          @click="retry"
+          @click="retryOpen = true"
         >
-          <UiIcon name="reset" />{{ retrying ? '重试中…' : '重试' }}
+          <UiIcon name="reset" />重试
         </button>
         <button
           v-if="graph.status === 'failed' || graph.status === 'interrupted'"
@@ -529,8 +511,14 @@ async function retry() {
 
       <div v-else-if="graph.status === 'failed' && graph.summary?.error" class="wf-error-box">
         <div>{{ graph.summary.error }}</div>
-        <div v-if="retryErr" class="wf-meta-line">{{ retryErr }}</div>
       </div>
     </div>
   </section>
+  <RetryModelDialog
+    v-if="retryOpen && graph"
+    :path="`/books/${bookId}/workflows/${graph.id}`"
+    :task="kindLabel"
+    @retried="emit('retried', $event)"
+    @close="retryOpen = false"
+  />
 </template>

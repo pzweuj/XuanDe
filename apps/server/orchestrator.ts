@@ -345,6 +345,7 @@ export class Orchestrator {
         suppressAutoNotify: isChiefChat,
         canCancel: true,
         gatewayKey,
+        modelId: cfg.id,
         model: cfg.model,
         protocol: cfg.protocol,
         thinkingLevel,

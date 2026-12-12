@@ -669,6 +669,7 @@ export class Jobs {
           jobId: rid,
           canCancel: true,
           gatewayKey,
+          modelId: cfg.id,
           model: cfg.model,
           protocol: cfg.protocol,
           thinkingLevel,

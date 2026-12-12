@@ -10,6 +10,7 @@ import {
   type GatewayProtocol,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import RetryModelDialog from './RetryModelDialog.vue'
 
 const emit = defineEmits<{
   jump: [item: AgentRuntimeItem]
@@ -26,7 +27,7 @@ const historyFilter = ref<'all' | 'failed' | 'done' | 'cancelled'>('all')
 const bookFilter = ref('')
 const expandedIds = reactive(new Set<string>())
 const busyCancel = reactive(new Set<string>())
-const busyRetry = reactive(new Set<string>())
+const retryItem = ref<AgentRuntimeItem | null>(null)
 const now = ref(Date.now())
 
 let unsubscribe: (() => void) | null = null
@@ -179,19 +180,6 @@ async function cancelItem(item: AgentRuntimeItem) {
     emit('notice', err instanceof Error ? err.message : '中止失败')
   } finally {
     busyCancel.delete(item.id)
-  }
-}
-
-async function retryItem(item: AgentRuntimeItem) {
-  if (busyRetry.has(item.id)) return
-  busyRetry.add(item.id)
-  try {
-    await api(`/runtime/agents/${encodeURIComponent(item.id)}/retry`, 'POST')
-    emit('notice', `已重新发起「${item.workflowLabel}」`)
-  } catch (err) {
-    emit('notice', err instanceof Error ? err.message : '重试失败')
-  } finally {
-    busyRetry.delete(item.id)
   }
 }
 
@@ -834,8 +822,7 @@ function usageSummary(item: AgentRuntimeItem) {
                 class="as-btn-sm as-btn-retry as-row-action-btn"
                 title="重试工作流"
                 aria-label="重试工作流"
-                :disabled="busyRetry.has(item.id)"
-                @click="retryItem(item)"
+                @click="retryItem = item"
               >
                 <UiIcon name="reset" /><span class="as-desktop-only">重试</span>
               </button>
@@ -854,8 +841,7 @@ function usageSummary(item: AgentRuntimeItem) {
                 v-if="item.canRetry"
                 type="button"
                 class="as-btn-sm as-btn-retry"
-                :disabled="busyRetry.has(item.id)"
-                @click="retryItem(item)"
+                @click="retryItem = item"
               >
                 <UiIcon name="reset" />重试
               </button>
@@ -903,6 +889,13 @@ function usageSummary(item: AgentRuntimeItem) {
       </div>
     </section>
   </section>
+  <RetryModelDialog
+    v-if="retryItem"
+    :path="`/runtime/agents/${encodeURIComponent(retryItem.id)}`"
+    :task="`${retryItem.workflowLabel} · ${retryItem.chapterTitle || retryItem.bookTitle}`"
+    @retried="emit('notice', `已重新发起「${retryItem.workflowLabel}」`)"
+    @close="retryItem = null"
+  />
 </template>
 
 <style scoped>

@@ -4,8 +4,8 @@ import { extname, join, resolve } from 'node:path'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { z, ZodError } from 'zod'
-import { Library } from './storage.js'
-import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels } from './settings.js'
+import { Library, type Book } from './storage.js'
+import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels, type Role } from './settings.js'
 import { Jobs, taskSchema } from './workflows.js'
 import { WorkflowScheduler } from './scheduler.js'
 import { AgentRegistry, type AgentTaskNotification } from './agent-registry.js'
@@ -52,6 +52,9 @@ const cookie = (r: Pick<FastifyRequest, 'headers'>) =>
     .find((c) => c.startsWith('xuande='))
     ?.slice(7) ?? ''
 const revision = z.union([uid, z.literal('')])
+const retrySchema = z.object({ modelId: uid.optional() })
+type RetryTarget = { role: Role; modelId?: string }
+
 export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
   const app = Fastify({ bodyLimit: 12 * 1024 * 1024 })
   const MIGRATION_UPLOAD_LIMIT = 200 * 1024 * 1024
@@ -75,6 +78,31 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   const cid = (r: FastifyRequest) => uid.parse(params(r).cid)
   const bp = '/api/books/:bid',
     cp = bp + '/chapters/:cid'
+  function retryOptions(target: RetryTarget) {
+    const { gateways, models, bindings } = settings.list()
+    const names = new Map(gateways.map((g) => [g.id, g.name]))
+    return {
+      role: target.role,
+      originalModelId: target.modelId,
+      boundModelId: bindings[target.role],
+      models: models.map(({ id, name, model, gateway }) => ({
+        id, name, model, gatewayName: names.get(gateway),
+      })),
+    }
+  }
+  function retry<T>(r: FastifyRequest, target: () => RetryTarget, start: () => T) {
+    const { modelId } = retrySchema.parse(r.body ?? {})
+    return modelId ? settings.withRetryModel(target().role, modelId, start) : start()
+  }
+  function callTarget(b: Book, run: string, fallbackRole: string, callId?: number): RetryTarget {
+    const row = callId
+      ? b.db.prepare('SELECT role,profile FROM calls WHERE run=? AND id=?').get(run, callId)
+      : b.db.prepare('SELECT role,profile FROM calls WHERE run=? ORDER BY id DESC LIMIT 1').get(run)
+    return {
+      role: z.enum(roles).parse(row?.role ?? fallbackRole),
+      modelId: row?.profile ? JSON.parse(String(row.profile)).id : undefined,
+    }
+  }
   app.setErrorHandler((err: Error & { statusCode?: number }, _r, reply) => {
     const code = err instanceof ZodError ? 400 : (err.statusCode ?? 500)
     reply
@@ -798,17 +826,28 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     jobs.cancel(params(r).rid)
     return { ok: true }
   })
-  app.post(bp + '/jobs/:rid/retry', async (r) => {
-    const b = book(r),
-      run = jobs.get(b, params(r).rid)
+  function retryJob(b: Book, rid: string) {
+    const run = jobs.get(b, rid)
     if (['queued', 'running'].includes(String(run.status))) fail(409, '任务正在运行')
     if (run.kind === 'archive') {
       b.sync(String(run.chapter))
       if (run.input.revision !== b.chapter(String(run.chapter)).revision) fail(409, '已有新版，本次归档已跳过')
     }
     const nextId = jobs.start(b, String(run.chapter), taskSchema.parse(run.input))
-    if (run.kind === 'archive') b.replaceArchiveBatchJob(params(r).rid, nextId)
-    return { id: nextId }
+    if (run.kind === 'archive') b.replaceArchiveBatchJob(rid, nextId)
+    return nextId
+  }
+  function jobTarget(r: FastifyRequest) {
+    const b = book(r)
+    const rid = uid.parse(params(r).rid)
+    const job = b.db.prepare('SELECT kind FROM runs WHERE id=?').get(rid)
+    if (!job) fail(404, '任务不存在')
+    return callTarget(b, rid, job.kind === 'archive' ? 'archivist' : 'chief')
+  }
+  app.get(bp + '/jobs/:rid/retry-options', async (r) => retryOptions(jobTarget(r)))
+  app.post(bp + '/jobs/:rid/retry', async (r) => {
+    const id = retry(r, () => jobTarget(r), () => retryJob(book(r), params(r).rid))
+    return { id }
   })
   app.post(cp + '/accept/:rid', async (r) => {
     const b = book(r),
@@ -1221,8 +1260,19 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     scheduler.getGraph(book(r), params(r).graphId)
     return { ok: true, cancelled: scheduler.cancelGraph(params(r).graphId) }
   })
+  function workflowTarget(r: FastifyRequest) {
+    const b = book(r)
+    const g = scheduler.getGraph(b, params(r).graphId, true)
+    const node = g.nodes.find((n) => n.nodeKey === g.summary.failedNodeKey)
+      ?? g.nodes.find((n) => n.status === 'failed' && !n.result.abortedBySiblingFailure)
+    if (node && !node.callIds.length) return { role: z.enum(roles).parse(node.role) }
+    return callTarget(b, g.id, node?.role ?? g.nodes[0]?.role ?? 'chief', node?.callIds.at(-1))
+  }
+  app.get(bp + '/workflows/:graphId/retry-options', async (r) => retryOptions(workflowTarget(r)))
   app.post(bp + '/workflows/:graphId/retry', async (r) => {
-    const { graphId } = orchestrator.retryWorkflow(book(r), params(r).graphId)
+    const { graphId } = retry(r, () => workflowTarget(r), () =>
+      orchestrator.retryWorkflow(book(r), params(r).graphId),
+    )
     return { graphId }
   })
 
@@ -1498,32 +1548,28 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const cancelled = agentRegistry.cancel(entryId)
     return { ok: true, cancelled }
   })
-  app.post('/api/runtime/agents/:id/retry', async (r) => {
+  function runtimeTarget(r: FastifyRequest) {
     const entryId = decodeURIComponent(params(r).id ?? '')
     const item = agentRegistry.getItem(entryId)
     if (!item) fail(404, '未找到对应的 Agent 运行记录')
+    return item
+  }
+  app.get('/api/runtime/agents/:id/retry-options', async (r) => retryOptions(runtimeTarget(r)))
+  app.post('/api/runtime/agents/:id/retry', async (r) => {
+    const item = runtimeTarget(r)
     if (item.bookId && library.get(item.bookId).bookMeta().locked) {
       fail(423, '该作品已锁定（只读模式），请先在书架或作品总览解锁后再重试')
     }
-    if (item.source === 'workflow' && item.graphId) {
-      const b = library.get(item.bookId)
-      const { graphId } = orchestrator.retryWorkflow(b, item.graphId)
-      return { ok: true, graphId }
-    }
-    if (item.source === 'legacy_job' && item.jobId) {
-      const b = library.get(item.bookId)
-      const run = jobs.get(b, item.jobId)
-      if (['queued', 'running'].includes(String(run.status))) fail(409, '任务正在运行')
-      if (run.kind === 'archive') {
-        b.sync(String(run.chapter))
-        if (run.input.revision !== b.chapter(String(run.chapter)).revision)
-          fail(409, '已有新版，本次归档已跳过')
+    return retry(r, () => item, () => {
+      if (item.source === 'workflow' && item.graphId) {
+        const { graphId } = orchestrator.retryWorkflow(library.get(item.bookId), item.graphId)
+        return { ok: true, graphId }
       }
-      const nextId = jobs.start(b, String(run.chapter), taskSchema.parse(run.input))
-      if (run.kind === 'archive') b.replaceArchiveBatchJob(item.jobId, nextId)
-      return { ok: true, jobId: nextId }
-    }
-    fail(400, '该任务暂不支持直接重试，请直达对应页面重新发起')
+      if (item.source === 'legacy_job' && item.jobId) {
+        return { ok: true, jobId: retryJob(library.get(item.bookId), item.jobId) }
+      }
+      fail(400, '该任务暂不支持直接重试，请直达对应页面重新发起')
+    })
   })
 
   if (existsSync(join(web, 'index.html'))) {
