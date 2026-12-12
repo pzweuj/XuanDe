@@ -17,10 +17,12 @@
     "@earendil-works/pi-agent-core": "1.6.1",
     "@earendil-works/pi-ai": "1.6.1",
     "fastify": "^5",
+    "ws": "8.23.0",
     "zod": "^4"
   },
   "devDependencies": {
     "@types/node": "^24",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-vue": "^6",
     "esbuild": "0.28.2",
     "playwright-core": "1.65.1",

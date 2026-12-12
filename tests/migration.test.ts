@@ -72,6 +72,9 @@ test('跨实例完整迁移：导出 ZIP 并导入全新实例，章节归档状
   })
   assert.equal(gwRes.statusCode, 200)
   const gatewayId = gwRes.json().id as string
+  const clientId = src.settings.gateway({
+    name: '浏览器网关', url: 'http://localhost:8123/v1', protocol: 'responses', requestFrom: 'client',
+  })
 
   const modelRes = await src.app.inject({
     method: 'POST',
@@ -306,7 +309,8 @@ test('跨实例完整迁移：导出 ZIP 并导入全新实例，章节归档状
   assert.equal(imported.importedBooks[0].staleCount, 1)
   assert.equal(imported.importedBooks[0].pendingCount, 1)
   assert.equal(imported.agentSettingsImported, true)
-  assert.equal(imported.gatewaysImported, 1)
+  assert.equal(imported.gatewaysImported, 2)
+  assert.equal(dst.settings.list().gateways.find(g => g.id === clientId)?.requestFrom, 'client')
   assert.equal(imported.modelsImported, 1)
 
   // Verify settings re-encrypted with target's own key & target login password untouched

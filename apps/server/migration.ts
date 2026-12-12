@@ -347,7 +347,7 @@ export function exportMigrationZip(
         if (typeof mid === 'string' && mid) bindings[role] = mid
       }
       manifest.gatewayConfig = {
-        hasSecrets: includeSecrets,
+        hasSecrets: gateways.some(g => Boolean(g.key)),
         gateways,
         models,
         bindings,
@@ -671,6 +671,7 @@ export function importMigrationZip(
           name: gw.name,
           url: gw.url,
           protocol: gw.protocol,
+          requestFrom: gw.requestFrom ?? 'server',
           key: gw.key,
           maxConcurrency: gw.maxConcurrency,
         })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { browserHeaders } from './browserGateway'
 import {
   api,
   apiGetDedup,
@@ -222,6 +223,7 @@ async function sendMessage() {
     const resp = await fetch(`/api/books/${props.bookId}/chief/chat`, {
       method: 'POST',
       headers: {
+        ...await browserHeaders(),
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },

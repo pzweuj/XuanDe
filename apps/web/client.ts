@@ -1,3 +1,5 @@
+import { browserHeaders } from './browserGateway'
+
 export class ApiError extends Error {
   status: number
   constructor(status: number, msg: string) {
@@ -6,9 +8,14 @@ export class ApiError extends Error {
   }
 }
 export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const useGateway = method === 'POST' && !path.endsWith('/cancel') &&
+    (path.startsWith('/books/') || path.endsWith('/test') || path.endsWith('/retry'))
   const r = await fetch('/api' + path, {
     method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    headers: {
+      ...(useGateway ? await browserHeaders() : {}),
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await r.json()
@@ -466,6 +473,7 @@ export interface GatewayEntry {
   name: string
   url: string
   protocol: GatewayProtocol
+  requestFrom: 'server' | 'client'
   maxConcurrency?: number
 }
 export interface ModelEntry {

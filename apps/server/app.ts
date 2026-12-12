@@ -1,4 +1,5 @@
 import Fastify, { type FastifyRequest } from 'fastify'
+import { installBrowserGateway } from './browser-gateway.js'
 import { extname, join, resolve } from 'node:path'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
@@ -44,7 +45,7 @@ import {
 import { atomic, closeDb, fail, hash, id, label, prose, transaction, uid } from './util.js'
 
 const params = (r: FastifyRequest) => r.params as Record<string, string>
-const cookie = (r: FastifyRequest) =>
+const cookie = (r: Pick<FastifyRequest, 'headers'>) =>
   r.headers.cookie
     ?.split(';')
     .map((c) => c.trim())
@@ -139,6 +140,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
     return payload
   })
+  const disconnectBrowser = installBrowserGateway(app, settings, cookie)
   app.get('/health', async () => ({ ok: true }))
   const attempts = new Map<string, { since: number; count: number }>()
   app.post('/api/login', async (r, p) => {
@@ -166,6 +168,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.post('/api/logout', async (r, p) => {
     settings.logout(cookie(r))
+    disconnectBrowser(cookie(r))
     p.header('Set-Cookie', 'xuande=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
     return { ok: true }
   })

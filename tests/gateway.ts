@@ -11,6 +11,14 @@ export interface RequestLog {
 export async function gateway(reply: (request: RequestLog) => string | Promise<string>) {
   const calls: RequestLog[] = []
   const server = createServer(async (req, res) => {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin)
+      res.setHeader('Access-Control-Allow-Headers', 'authorization, content-type')
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204).end()
+        return
+      }
+    }
     let raw = ''
     for await (const chunk of req) raw += chunk
     const body = JSON.parse(raw),

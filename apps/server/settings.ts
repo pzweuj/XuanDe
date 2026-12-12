@@ -58,6 +58,7 @@ export const gatewaySchema = z.object({
       '请填写 HTTP(S) API 前缀',
     ),
   protocol,
+  requestFrom: z.enum(['server', 'client']).optional(),
   key: z.string().max(8192).optional(),
   maxConcurrency: z.number().int().min(1).max(16).optional().default(DEFAULT_GATEWAY_CONCURRENCY),
 })
@@ -79,6 +80,7 @@ export const modelSchema = z.object({
 export type ModelConfig = {
   id: string
   gatewayId?: string
+  requestFrom?: 'server' | 'client'
   maxConcurrency?: number
   name: string
   model: string
@@ -118,6 +120,7 @@ export class Settings {
        UPDATE profiles SET timeoutSec=1200 WHERE timeoutSec=600;`,
       `ALTER TABLE profiles ADD COLUMN maxTokens INTEGER;`,
       `ALTER TABLE gateways ADD COLUMN maxConcurrency INTEGER NOT NULL DEFAULT 3;`,
+      `ALTER TABLE gateways ADD COLUMN requestFrom TEXT NOT NULL DEFAULT 'server';`,
     ])
     const file = join(root, 'secrets', 'gateway.key')
     if (!existsSync(file)) {
@@ -140,7 +143,7 @@ export class Settings {
     this.stmtRoleThinking = this.db.prepare('SELECT level FROM role_thinking WHERE role=?')
     this.stmtBinding = this.db.prepare('SELECT profile FROM bindings WHERE role=?')
     this.stmtResolve = this.db.prepare(
-      'SELECT p.id,p.gateway AS gatewayId,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
+      'SELECT p.id,p.gateway AS gatewayId,g.requestFrom,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
     )
   }
   login(password: string) {
@@ -201,17 +204,21 @@ export class Settings {
   }
   gateway(input: Omit<z.infer<typeof gatewaySchema>, 'maxConcurrency'> & { maxConcurrency?: number }) {
     const gid = input.id ?? id()
-    const old = this.db.prepare('SELECT secret,maxConcurrency FROM gateways WHERE id=?').get(gid)
-    const secret = input.key ? this.encrypt(input.key) : String(old?.secret ?? this.encrypt(''))
+    const old = this.db.prepare('SELECT url,secret,maxConcurrency,requestFrom FROM gateways WHERE id=?').get(gid)
+    const url = input.url.replace(/\/+$/, '')
+    const requestFrom = input.requestFrom ?? old?.requestFrom ?? 'server'
+    if (requestFrom === 'client' && input.key) fail(400, '客户端密钥请仅保存在浏览器中')
+    // Keep an inactive server key for switching back, but never carry it to a new URL.
+    const secret = input.key ? this.encrypt(input.key) : old?.url === url ? old.secret : this.encrypt('')
     const maxConcurrency =
       input.maxConcurrency !== undefined && Number.isFinite(input.maxConcurrency)
         ? Math.max(1, Math.min(16, Math.round(input.maxConcurrency)))
         : Number(old?.maxConcurrency ?? DEFAULT_GATEWAY_CONCURRENCY)
     this.db
       .prepare(
-        'INSERT INTO gateways(id,name,url,protocol,secret,maxConcurrency) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,protocol=excluded.protocol,secret=excluded.secret,maxConcurrency=excluded.maxConcurrency',
+        'INSERT INTO gateways(id,name,url,protocol,secret,maxConcurrency,requestFrom) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,protocol=excluded.protocol,secret=excluded.secret,maxConcurrency=excluded.maxConcurrency,requestFrom=excluded.requestFrom',
       )
-      .run(gid, input.name, input.url.replace(/\/+$/, ''), input.protocol, secret, maxConcurrency)
+      .run(gid, input.name, url, input.protocol, secret, maxConcurrency, requestFrom)
     return gid
   }
   deleteGateway(gid: string) {
@@ -292,7 +299,7 @@ export class Settings {
       ...rest,
       maxTokens: maxTokens == null ? null : Number(maxTokens),
       maxConcurrency: maxConcurrency == null ? DEFAULT_GATEWAY_CONCURRENCY : Number(maxConcurrency),
-      key: this.decrypt(String(secret)),
+      key: row.requestFrom === 'client' ? '' : this.decrypt(String(secret)),
     } as ModelConfig
   }
   rolePrompt(role: Role) {
@@ -315,7 +322,7 @@ export class Settings {
   }
   list() {
     return {
-      gateways: this.db.prepare('SELECT id,name,url,protocol,maxConcurrency FROM gateways').all(),
+      gateways: this.db.prepare('SELECT id,name,url,protocol,maxConcurrency,requestFrom FROM gateways').all(),
       models: this.db.prepare('SELECT * FROM profiles').all(),
       bindings: Object.fromEntries(
         this.db
@@ -327,12 +334,13 @@ export class Settings {
   }
   exportGateways(includeSecrets = false) {
     const rows = this.db
-      .prepare('SELECT id,name,url,protocol,secret,maxConcurrency FROM gateways')
+      .prepare('SELECT id,name,url,protocol,secret,maxConcurrency,requestFrom FROM gateways')
       .all() as Array<{
       id: string
       name: string
       url: string
       protocol: 'chat' | 'responses'
+      requestFrom: 'server' | 'client'
       secret: string
       maxConcurrency: number
     }>
@@ -341,8 +349,9 @@ export class Settings {
       name: String(row.name),
       url: String(row.url),
       protocol: row.protocol,
+      requestFrom: row.requestFrom,
       maxConcurrency: Number(row.maxConcurrency ?? DEFAULT_GATEWAY_CONCURRENCY),
-      ...(includeSecrets ? { key: this.decrypt(String(row.secret)) } : {}),
+      ...(includeSecrets && row.requestFrom === 'server' ? { key: this.decrypt(String(row.secret)) } : {}),
     }))
   }
 }

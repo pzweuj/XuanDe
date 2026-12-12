@@ -293,13 +293,13 @@ onMounted(() => {
               <input v-model="includeGateways" type="checkbox" />
               <span>
                 <strong>包含网关、模型与角色绑定配置</strong>
-                <small>默认不含 API Key；若需同时迁走密钥可勾选下方选项。</small>
+                <small>保留请求发起方。客户端密钥不随迁移包导出，请在目标浏览器重新保存网关。</small>
               </span>
             </label>
             <label v-if="includeGateways" class="mig-check-row mig-sub-option">
               <input v-model="includeSecrets" type="checkbox" />
               <span>
-                <strong>同时导出网关 API Key（明文写入迁移包）</strong>
+                <strong>同时导出服务端网关 API Key（明文写入迁移包）</strong>
                 <small class="mig-warn-text">导入目标实例后会立即使用新实例密钥重新加密；请妥善保管并及时删除临时 ZIP。</small>
               </span>
             </label>

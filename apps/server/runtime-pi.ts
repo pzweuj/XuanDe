@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import https from 'node:https'
 import { Readable } from 'node:stream'
 import { Agent, type AgentTool } from '@earendil-works/pi-agent-core'
@@ -451,6 +452,9 @@ function extractToolResultText(result: any): string {
   return parts.join(' ')
 }
 
+// Background workflows inherit only the connection of the initiating tab.
+export const browserGateway = new AsyncLocalStorage<(config: ModelConfig) => typeof fetch>()
+
 export async function runAgent<T = string>(
   config: ModelConfig,
   system: string,
@@ -511,7 +515,10 @@ export async function runAgent<T = string>(
     Math.min(3600, Math.round(options.timeoutSec ?? config.timeoutSec ?? DEFAULT_TIMEOUT_SEC)),
   )
   const timeoutMs = timeoutSec * 1000
-  const longTimeoutFetch = createLongTimeoutFetch(timeoutMs)
+  const gatewayFetch = config.requestFrom === 'client'
+    ? browserGateway.getStore()?.(config)
+    : createLongTimeoutFetch(timeoutMs)
+  if (!gatewayFetch) throw new Error('客户端网关未连接，请在当前浏览器保存网关配置并检查 WebSocket 连接')
 
   const emitProgress = (phase: PiActivityState['phase'], force = false, log?: PiActivityLogItem) => {
     const now = Date.now()
@@ -545,7 +552,7 @@ export async function runAgent<T = string>(
         maxRetries: 0,
         maxTokens: activeMaxTokens,
         timeoutMs,
-        fetch: longTimeoutFetch,
+        fetch: gatewayFetch,
         ...(activeThinking !== 'off' ? { reasoning: activeThinking } : {}),
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
       }
