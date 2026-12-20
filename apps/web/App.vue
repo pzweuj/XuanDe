@@ -379,6 +379,7 @@ function toggleDesktopNav() {
   desktopNavCollapsed.value = !desktopNavCollapsed.value
   localStorage.setItem('xuande.desktopNavCollapsed', desktopNavCollapsed.value ? '1' : '0')
 }
+const bookContentsRef = ref<HTMLElement | null>(null)
 const assistantVisible = ref(true)
 const assistantWidth = ref<number>(Number(localStorage.getItem('xuande.assistantWidth') || 0))
 const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '' })
@@ -880,6 +881,117 @@ const activeChapterSummary = computed<Chapter | undefined>(() => {
   }
   return resolveActiveChapter(book.value)
 })
+const currentTocChapterId = computed(() => {
+  if (!book.value?.chapters.length) return ''
+  if (detail.value && book.value.chapters.some((c) => c.id === detail.value!.id)) {
+    return detail.value.id
+  }
+  return activeChapterSummary.value?.id ?? ''
+})
+
+let tocScrollSeq = 0
+let tocResizeObserver: ResizeObserver | null = null
+let lastTocVisible = false
+
+function scrollTocToChapterNow(chapterId: string): boolean {
+  const container = bookContentsRef.value
+  if (!container || !chapterId || container.clientHeight <= 0) return false
+  const buttons = container.querySelectorAll<HTMLButtonElement>('button.chapter[data-chapter-id]')
+  let target: HTMLButtonElement | null = null
+  for (const btn of buttons) {
+    if (btn.dataset.chapterId === chapterId) {
+      target = btn
+      break
+    }
+  }
+  if (!target) return false
+  const containerRect = container.getBoundingClientRect()
+  const itemRect = target.getBoundingClientRect()
+  if (containerRect.height <= 0 || itemRect.height <= 0) return false
+  const nextTop =
+    container.scrollTop +
+    (itemRect.top - containerRect.top) -
+    (container.clientHeight - itemRect.height) / 2
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
+  container.scrollTop = Math.max(0, Math.min(maxScroll, Math.round(nextTop)))
+  return true
+}
+
+function scheduleTocScrollToCurrent() {
+  const seq = ++tocScrollSeq
+  void nextTick(() => {
+    if (seq !== tocScrollSeq) return
+    const chapterId = currentTocChapterId.value
+    if (!chapterId) return
+    if (!scrollTocToChapterNow(chapterId)) {
+      requestAnimationFrame(() => {
+        if (seq !== tocScrollSeq) return
+        const latestId = currentTocChapterId.value
+        if (latestId) scrollTocToChapterNow(latestId)
+      })
+    }
+  })
+}
+
+watch(
+  bookContentsRef,
+  (el) => {
+    tocResizeObserver?.disconnect()
+    tocResizeObserver = null
+    if (!el) {
+      lastTocVisible = false
+      return
+    }
+    lastTocVisible = el.clientHeight > 0
+    if (lastTocVisible) {
+      scheduleTocScrollToCurrent()
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      tocResizeObserver = new ResizeObserver(() => {
+        const visible = el.clientHeight > 0
+        if (visible && !lastTocVisible) {
+          lastTocVisible = true
+          scheduleTocScrollToCurrent()
+        } else if (!visible) {
+          lastTocVisible = false
+        }
+      })
+      tocResizeObserver.observe(el)
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  () => book.value?.id,
+  (nextId, prevId) => {
+    if (nextId && nextId !== prevId) {
+      scheduleTocScrollToCurrent()
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  desktopNavCollapsed,
+  (collapsed) => {
+    if (!collapsed) scheduleTocScrollToCurrent()
+  },
+  { flush: 'post' },
+)
+
+watch(
+  sidebarOpen,
+  (open) => {
+    if (open) scheduleTocScrollToCurrent()
+  },
+  { flush: 'post' },
+)
+
+onBeforeUnmount(() => {
+  tocResizeObserver?.disconnect()
+  tocResizeObserver = null
+})
 const chapterIndex = computed(() =>
   book.value && detail.value ? book.value.chapters.findIndex((c) => c.id === detail.value!.id) : -1,
 )
@@ -999,6 +1111,7 @@ async function init() {
     }
   }
   if (workPage.value !== '稿件变更') await syncPage()
+  scheduleTocScrollToCurrent()
 }
 async function login() {
   try {
@@ -1075,7 +1188,10 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
   void syncBookRunningArchives(id)
   if (!loadChapter && !chapter) return
   const first = resolveActiveChapter(book.value, chapter)?.id
-  if (first) await openChapter(first, { syncActive: Boolean(chapter) })
+  if (first) {
+    await openChapter(first, { syncActive: Boolean(chapter) })
+    if (chapter) scheduleTocScrollToCurrent()
+  }
 }
 function isMobileViewport() {
   return typeof window !== 'undefined' && window.matchMedia('(max-width: 850px)').matches
@@ -2790,7 +2906,7 @@ function archiveRange() {
         </div>
       </section>
 
-      <section v-if="book" class="library book-contents">
+      <section v-if="book" ref="bookContentsRef" class="library book-contents">
         <div class="split-title">
           <h3>卷章目录 <small v-if="book.chapters.length" class="toc-count" aria-hidden="true">{{ book.chapters.length }}</small></h3>
           <div v-if="!bookLocked" class="v2-toc-head-ops">
@@ -2835,6 +2951,7 @@ function archiveRange() {
           <button
             v-for="ch in group.chapters"
             :key="ch.id"
+            :data-chapter-id="ch.id"
             class="chapter"
             :class="{ selected: !settingsPage && !agentsPage && !workPage && detail?.id === ch.id }"
             :title="chapterStateTitle(ch)"
