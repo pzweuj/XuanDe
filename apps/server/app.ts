@@ -130,6 +130,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       path.startsWith('/api/books/:bid') &&
       !['GET', 'HEAD', 'OPTIONS'].includes(r.method) &&
       path !== '/api/books/:bid/lock' &&
+      path !== '/api/books/:bid/active-chapter' &&
       !path.endsWith('/cancel')
     ) {
       if (book(r).bookMeta().locked) {
@@ -358,6 +359,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const meta = b.saveBookMeta({ locked })
     return { id: b.bookId, title: b.title, locked: meta.locked, meta }
   })
+  app.put(bp + '/active-chapter', async (r) => {
+    const { chapterId } = z.object({ chapterId: uid }).parse(r.body)
+    return book(r).touchChapter(chapterId)
+  })
   app.delete(bp, async (r) => {
     library.delete(params(r).bid)
     return { ok: true }
@@ -394,7 +399,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.post(bp + '/chapters', async (r) => {
     const v = z.object({ title: label, volume: label }).parse(r.body)
-    return book(r).add(v.title, v.volume)
+    const b = book(r)
+    const ch = b.add(v.title, v.volume)
+    b.touchChapter(ch.id)
+    return ch
   })
   app.delete(cp, async (r) => {
     book(r).deleteChapter(cid(r))
@@ -499,7 +507,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.put(cp + '/outline', async r => {
     const {text, version} = z.object({text: prose, version: z.string().length(64)}).parse(r.body)
-    book(r).saveOutline(cid(r), text, version)
+    const b = book(r), chId = cid(r)
+    b.saveOutline(chId, text, version)
+    b.touchChapter(chId)
     return { version: hash(text) }
   })
   app.put(cp + '/title', async (r) => {
@@ -507,6 +517,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       c = b.chapter(cid(r)),
       { title } = z.object({ title: label }).parse(r.body)
     b.db.prepare('UPDATE chapters SET title=? WHERE id=?').run(title, c.id)
+    b.touchChapter(c.id)
     b.manifest()
     return { ok: true }
   })
@@ -514,7 +525,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const { targetWords } = z
       .object({ targetWords: z.number().int().min(200).max(50000).nullable() })
       .parse(r.body)
-    return { targetWords: book(r).setChapterTargetWords(cid(r), targetWords) }
+    const b = book(r), chId = cid(r)
+    const saved = b.setChapterTargetWords(chId, targetWords)
+    b.touchChapter(chId)
+    return { targetWords: saved }
   })
   app.put(cp + '/scenes', async (r) => {
     const b = book(r),
@@ -522,11 +536,15 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       s = scenesSchema.parse(r.body)
     if (new Set(s.map((x) => x.id)).size !== s.length) fail(400, '场景 ID 重复')
     b.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(s), c.id)
+    b.touchChapter(c.id)
     return s
   })
   app.put(cp + '/draft', async (r) => {
     const v = z.object({ text: prose, base: revision, version: revision }).parse(r.body)
-    return book(r).saveDraft(cid(r), v.text, v.base, v.version)
+    const b = book(r), chId = cid(r)
+    const saved = b.saveDraft(chId, v.text, v.base, v.version)
+    b.touchChapter(chId)
+    return saved
   })
   app.post(cp + '/finalize', async (r) => {
     const v = z.object({ text: prose, base: revision, version: revision }).parse(r.body),
@@ -536,6 +554,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       fail(409, '工作稿已更新，请先比较')
     const prevRevision = c.revision
     const rev = b.finalize(c.id, v.text, v.base)
+    b.touchChapter(c.id)
     const changed = rev !== prevRevision
     const isRevision = Boolean(prevRevision) && changed
     const downstreamStale = isRevision
@@ -807,9 +826,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const latest = runs.length ? jobs.get(b, String(runs[0].id), true) : null
     return { runs, discussions, latest }
   })
-  app.post(cp + '/jobs', async (r) => ({
-    id: jobs.start(book(r), cid(r), taskSchema.parse(r.body)),
-  }))
+  app.post(cp + '/jobs', async (r) => {
+    const b = book(r), chId = cid(r)
+    const runId = jobs.start(b, chId, taskSchema.parse(r.body))
+    b.touchChapter(chId)
+    return { id: runId }
+  })
   app.get(bp + '/jobs', async (r) => {
     const raw = String((r.query as Record<string, string>)?.ids ?? '')
     const ids = raw
@@ -885,6 +907,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       text = draft.text.slice(0, start) + text + draft.text.slice(start + res.selection.length)
     }
     const saved = b.saveDraft(c.id, text, v.base, v.version)
+    b.touchChapter(c.id)
     if(res.generatedScenes) b.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(res.generatedScenes),c.id)
     for (const d of res.used ?? [])
       b.db
@@ -960,7 +983,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.get(cp + '/storyboard', async (r) => book(r).storyboard(cid(r)))
   app.put(cp + '/storyboard', async (r) => {
     const input = chapterStoryboardSchema.partial().parse(r.body)
-    return book(r).saveStoryboard(cid(r), input)
+    const b = book(r), chId = cid(r)
+    const saved = b.saveStoryboard(chId, input)
+    b.touchChapter(chId)
+    return saved
   })
   // 2b. Closed-loop Reverse Feedback: Archived Result -> Re-summarize Outline / Split Storyboards (Planner)
   app.post(cp + '/archive/reverse-sync', async (r) => {
@@ -969,13 +995,15 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         target: archiveReverseSyncTargetSchema.default('outline'),
       })
       .parse(r.body ?? {})
-    const { graphId } = orchestrator.startArchiveReverseSync(book(r), cid(r), body.target)
+    const b = book(r), chId = cid(r)
+    const { graphId } = orchestrator.startArchiveReverseSync(b, chId, body.target)
+    b.touchChapter(chId)
     return { graphId, target: body.target }
   })
 
   // 3. Single-Chapter Draft Generation (Stage 3: Author-triggered Mode B Full Closed Loop)
   app.post(cp + '/draft/generate', async (r) => {
-    const b = book(r)
+    const b = book(r), chId = cid(r)
     const body = z
       .object({
         instruction: z.string().max(12000).optional(),
@@ -983,7 +1011,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         applyToDraft: z.boolean().optional(),
       })
       .parse(r.body ?? {})
-    const { graphId } = orchestrator.startDraftPipeline(b, cid(r), body)
+    const { graphId } = orchestrator.startDraftPipeline(b, chId, body)
+    b.touchChapter(chId)
     return { graphId }
   })
 
@@ -1022,7 +1051,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         quote = loc.matchedQuote
       }
     }
-    return b.addAnnotation({
+    const created = b.addAnnotation({
       chapter: chId,
       draftHash: hash(text),
       source: 'author',
@@ -1035,6 +1064,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       suggestion: body.suggestion,
       status: 'open',
     })
+    b.touchChapter(chId)
+    return created
   })
   app.patch(cp + '/annotations/:aid', async (r) => {
     const b = book(r)
@@ -1100,7 +1131,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return { ok: true }
   })
   app.post(cp + '/annotations/review', async (r) => {
-    const { graphId } = orchestrator.startReviewAnnotations(book(r), cid(r))
+    const b = book(r), chId = cid(r)
+    const { graphId } = orchestrator.startReviewAnnotations(b, chId)
+    b.touchChapter(chId)
     return { graphId }
   })
 
@@ -1122,7 +1155,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         instruction: z.string().max(12000).optional(),
       })
       .parse(r.body ?? {})
-    const { graphId } = orchestrator.startRevision(book(r), cid(r), body)
+    const b = book(r), chId = cid(r)
+    const { graphId } = orchestrator.startRevision(b, chId, body)
+    b.touchChapter(chId)
     return { graphId }
   })
   app.post(cp + '/revise/apply', async (r) => {
@@ -1136,7 +1171,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         mode: z.enum(['local', 'chapter']).optional(),
       })
       .parse(r.body)
-    return orchestrator.applyRevision(book(r), cid(r), body)
+    const b = book(r), chId = cid(r)
+    const result = orchestrator.applyRevision(b, chId, body)
+    b.touchChapter(chId)
+    return result
   })
   app.post(cp + '/revise/discard', async (r) => {
     const body = z
@@ -1156,7 +1194,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         version: revision,
       })
       .parse(r.body)
-    const res = orchestrator.completeChapter(book(r), cid(r), body)
+    const b = book(r), chId = cid(r)
+    const res = orchestrator.completeChapter(b, chId, body)
+    b.touchChapter(chId)
     return { revision: res.revision, graphId: res.graphId }
   })
   app.get(bp + '/assets/audit', async (r) => {
@@ -1185,6 +1225,13 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         stream: z.boolean().optional(),
       })
       .parse(r.body)
+    if (body.scope === 'chapter' && uid.safeParse(body.scopeId).success) {
+      try {
+        b.touchChapter(body.scopeId)
+      } catch {
+        // ignore if chapter id does not exist
+      }
+    }
 
     const wantsStream =
       body.stream === true || String(r.headers.accept ?? '').includes('text/event-stream')

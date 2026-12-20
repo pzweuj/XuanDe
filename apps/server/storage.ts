@@ -364,6 +364,8 @@ export class Book {
     chapterTargetWords: number
     chapterWordTolerance: number
     locked: boolean
+    lastChapterId: string
+    lastChapterAt: number
   } {
     const rows = this.db.prepare('SELECT key,value FROM book_meta').all() as {
       key: string
@@ -380,7 +382,18 @@ export class Book {
       chapterTargetWords: Number(map.chapterTargetWords || 0) || 0,
       chapterWordTolerance,
       locked: map.locked === '1',
+      lastChapterId: map.lastChapterId ?? '',
+      lastChapterAt: Number(map.lastChapterAt || 0) || 0,
     }
+  }
+  touchChapter(cid: string, at = Date.now()) {
+    const ch = this.chapter(cid)
+    const ts = Math.max(0, Math.round(at))
+    transaction(this.db, () => {
+      this.db.prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)').run('lastChapterId', ch.id)
+      this.db.prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)').run('lastChapterAt', String(ts))
+    })
+    return { lastChapterId: ch.id, lastChapterAt: ts }
   }
   saveBookMeta(input: {
     synopsis?: string
@@ -668,6 +681,7 @@ export class Book {
       this.db.prepare('DELETE FROM pending WHERE chapter=?').run(ch.id)
       this.db.prepare('DELETE FROM revisions WHERE chapter=?').run(ch.id)
       this.db.prepare('DELETE FROM chapters WHERE id=?').run(ch.id)
+      this.db.prepare("DELETE FROM book_meta WHERE key='lastChapterId' AND value=?").run(ch.id)
       const rest = this.chapters()
       rest.forEach((c, i) => this.db.prepare('UPDATE chapters SET position=? WHERE id=?').run(i + 1, c.id))
       if (ch.revision) this.invalidate(ch.position)
@@ -2692,6 +2706,8 @@ export class Library {
             chapterTargetWords: m.chapterTargetWords,
             chapterWordTolerance: m.chapterWordTolerance,
             locked: m.locked,
+            lastChapterId: m.lastChapterId,
+            lastChapterAt: m.lastChapterAt,
             chapterCount: s.chapterCount,
             finalizedCount: s.finalizedCount,
             totalWords: s.totalWords,
@@ -2717,6 +2733,8 @@ export class Library {
         chapterTargetWords: m.chapterTargetWords,
         chapterWordTolerance: m.chapterWordTolerance,
         locked: m.locked,
+        lastChapterId: m.lastChapterId,
+        lastChapterAt: m.lastChapterAt,
         chapterCount: s.chapterCount,
         finalizedCount: s.finalizedCount,
         totalWords: s.totalWords,

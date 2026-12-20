@@ -7,11 +7,17 @@ export class ApiError extends Error {
     this.status = status
   }
 }
-export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T = any>(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  opts?: { keepalive?: boolean },
+): Promise<T> {
   const useGateway = method === 'POST' && !path.endsWith('/cancel') &&
     (path.startsWith('/books/') || path.endsWith('/test') || path.endsWith('/retry'))
   const r = await fetch('/api' + path, {
     method,
+    keepalive: opts?.keepalive,
     headers: {
       ...(useGateway ? await browserHeaders() : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -257,6 +263,8 @@ export interface BookMeta {
   chapterTargetWords?: number
   chapterWordTolerance?: number
   locked?: boolean
+  lastChapterId?: string
+  lastChapterAt?: number
 }
 export interface WordBudget {
   target: number
@@ -329,6 +337,8 @@ export interface BookSummary {
   chapterTargetWords?: number
   chapterWordTolerance?: number
   locked?: boolean
+  lastChapterId?: string
+  lastChapterAt?: number
   chapterCount?: number
   finalizedCount?: number
   totalWords?: number

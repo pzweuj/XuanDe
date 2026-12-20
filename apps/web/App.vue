@@ -442,6 +442,9 @@ async function overview() {
   await flushIfNeeded()
   changeUrl(bookPath('book'))
   await syncPage()
+  if (Date.now() - lastBookFetchAt > 1000) {
+    void refreshBookOnly().catch(() => {})
+  }
 }
 const breadcrumb = computed(() =>
   agentsPage.value
@@ -510,7 +513,7 @@ function showPage(page: string, autoLoadChapter = true) {
     !detail.value &&
     activeChapterSummary.value
   ) {
-    openChapter(activeChapterSummary.value.id).catch(caught)
+    openChapter(activeChapterSummary.value.id, { syncActive: false }).catch(caught)
   }
 }
 function displayNotes(tab: AssetTab) {
@@ -558,7 +561,7 @@ async function syncPage() {
       workPage.value = '主编收件箱'
     } else if (wantsManuscript) {
       if (!detail.value && activeChapterSummary.value) {
-        await openChapter(activeChapterSummary.value.id)
+        await openChapter(activeChapterSummary.value.id, { syncActive: false })
       }
     } else {
       workPage.value = '作品总览'
@@ -745,24 +748,137 @@ function handleShortcut(e: KeyboardEvent) {
   }
 }
 
+const LAST_SERVER_ACTIVITY_KEY = 'xuande.lastServerActivityAt'
+let lastBookFetchAt = 0
+let lastVisibilitySyncAt = 0
+let activeSyncSeq = 0
+
+function recordSeenServerActivity(at?: number) {
+  if (!at || !Number.isFinite(at) || at <= 0) return
+  const prev = Number(localStorage.getItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
+  if (at > prev) localStorage.setItem(LAST_SERVER_ACTIVITY_KEY, String(at))
+}
+
+function syncLocalChapterFromBook(b: Book) {
+  const serverId = b.meta?.lastChapterId
+  if (serverId && b.chapters.some((c) => c.id === serverId)) {
+    localStorage.setItem('xuande.chapter.' + b.id, serverId)
+  }
+  recordSeenServerActivity(b.meta?.lastChapterAt)
+}
+
+function resolveActiveChapter(b: Book | undefined, explicitId?: string): Chapter | undefined {
+  if (!b?.chapters.length) return undefined
+  if (explicitId) {
+    const hit = b.chapters.find((c) => c.id === explicitId)
+    if (hit) return hit
+  }
+  const serverId = b.meta?.lastChapterId
+  if (serverId) {
+    const hit = b.chapters.find((c) => c.id === serverId)
+    if (hit) return hit
+  }
+  const localId = localStorage.getItem('xuande.chapter.' + b.id)
+  if (localId) {
+    const hit = b.chapters.find((c) => c.id === localId)
+    if (hit) return hit
+  }
+  return b.chapters[0]
+}
+
+function resolveTargetBook(list: BookSummary[], queryBook: string | null): BookSummary | undefined {
+  if (!list.length) return undefined
+  if (queryBook) {
+    const hit = list.find((b) => b.id === queryBook)
+    if (hit) return hit
+  }
+  const seenAt = Number(localStorage.getItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
+  let latest: BookSummary | undefined
+  for (const b of list) {
+    const at = b.lastChapterAt ?? 0
+    if (at > 0 && (!latest || at > (latest.lastChapterAt ?? 0))) latest = b
+  }
+  if (latest && (latest.lastChapterAt ?? 0) > seenAt) {
+    return latest
+  }
+  return list.find((b) => b.id === localStorage.getItem('xuande.book')) ?? list[0]
+}
+
+function syncActiveChapter(bookId: string, chapterId: string) {
+  const seq = ++activeSyncSeq
+  if (book.value?.id === bookId) {
+    book.value.meta = { ...book.value.meta, lastChapterId: chapterId }
+  }
+  const idx = books.value.findIndex((b) => b.id === bookId)
+  if (idx >= 0) {
+    books.value[idx] = { ...books.value[idx], lastChapterId: chapterId }
+  }
+  void api<{ lastChapterId: string; lastChapterAt: number }>(
+    `/books/${bookId}/active-chapter`,
+    'PUT',
+    { chapterId },
+    { keepalive: true },
+  )
+    .then((res) => {
+      if (seq !== activeSyncSeq) return
+      if (book.value?.id === bookId) {
+        book.value.meta = {
+          ...book.value.meta,
+          lastChapterId: res.lastChapterId,
+          lastChapterAt: res.lastChapterAt,
+        }
+      }
+      const i = books.value.findIndex((b) => b.id === bookId)
+      if (i >= 0) {
+        books.value[i] = {
+          ...books.value[i],
+          lastChapterId: res.lastChapterId,
+          lastChapterAt: res.lastChapterAt,
+        }
+      }
+      recordSeenServerActivity(res.lastChapterAt)
+    })
+    .catch(() => {})
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState !== 'visible') return
+  if (!authed.value || loading.value) return
+  const now = Date.now()
+  if (now - lastVisibilitySyncAt < 2000) return
+  lastVisibilitySyncAt = now
+  if (workPage.value === '作品总览' && book.value) {
+    void refreshBookOnly().catch(() => {})
+  } else if (workPage.value === '我的书架') {
+    void api<BookSummary[]>('/books')
+      .then((list) => {
+        books.value = list
+      })
+      .catch(() => {})
+  }
+}
+
 onMounted(() => {
   window.addEventListener('popstate', restorePage)
   window.addEventListener('keydown', handleShortcut, true)
   window.addEventListener('keyup', handleBossKeyUp, true)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', restorePage)
   window.removeEventListener('keydown', handleShortcut, true)
   window.removeEventListener('keyup', handleBossKeyUp, true)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 
 const bp = computed(() => '/books/' + book.value?.id)
 const cp = computed(() => bp.value + '/chapters/' + detail.value?.id)
 const activeChapterSummary = computed<Chapter | undefined>(() => {
-  if (detail.value) return detail.value
   if (!book.value?.chapters.length) return undefined
-  const saved = localStorage.getItem('xuande.chapter.' + book.value.id)
-  return book.value.chapters.find((c) => c.id === saved) ?? book.value.chapters[0]
+  if (!workPage.value && !settingsPage.value && !agentsPage.value && detail.value) {
+    return book.value.chapters.find((c) => c.id === detail.value!.id) ?? detail.value
+  }
+  return resolveActiveChapter(book.value)
 })
 const chapterIndex = computed(() =>
   book.value && detail.value ? book.value.chapters.findIndex((c) => c.id === detail.value!.id) : -1,
@@ -833,7 +949,8 @@ async function init() {
   const view = query.get('view')
   const needsManuscript = !isSettings && view === 'manuscript'
   const hintBook = query.get('book') || localStorage.getItem('xuande.book') || ''
-  const hintChapter = hintBook ? localStorage.getItem('xuande.chapter.' + hintBook) || '' : ''
+  const hintChapter =
+    query.get('chapter') || (hintBook ? localStorage.getItem('xuande.chapter.' + hintBook) || '' : '')
 
   const booksPromise = api<BookSummary[]>('/books')
   const settingsPromise = api<{ models?: unknown[] }>('/settings').catch(() => null)
@@ -851,38 +968,34 @@ async function init() {
   void settingsPromise.then((s) => {
     if (s && Array.isArray(s.models)) modelReady.value = s.models.length > 0
   })
-  const target =
-    books.value.find((b) => b.id === query.get('book')) ??
-    books.value.find((b) => b.id === localStorage.getItem('xuande.book')) ??
-    books.value[0]
+  const target = resolveTargetBook(books.value, query.get('book'))
+  for (const b of books.value) recordSeenServerActivity(b.lastChapterAt)
   if (target) {
     const prefetchedBook = target.id === hintBook ? await bookPromise : null
     const prefetchedChapter = target.id === hintBook ? await chapterPromise : null
     if (prefetchedBook) {
       book.value = prefetchedBook
+      lastBookFetchAt = Date.now()
       selectedBook.value = target.id
       localStorage.setItem('xuande.book', target.id)
+      syncLocalChapterFromBook(prefetchedBook)
       detail.value = undefined
       text.value = ''
       syncBgArchivingChapters()
       void syncBookRunningArchives(target.id)
       if (needsManuscript) {
-        const first =
-          (prefetchedChapter && prefetchedBook.chapters.some((c) => c.id === prefetchedChapter.id)
-            ? prefetchedChapter.id
-            : undefined) ??
-          prefetchedBook.chapters.find((c) => c.id === localStorage.getItem('xuande.chapter.' + target.id))
-            ?.id ??
-          prefetchedBook.chapters[0]?.id
+        const explicitChapter = query.get('chapter') || undefined
+        const first = resolveActiveChapter(prefetchedBook, explicitChapter)?.id
         if (prefetchedChapter && first === prefetchedChapter.id) {
           setDetail(prefetchedChapter)
           localStorage.setItem('xuande.chapter.' + target.id, first)
+          if (explicitChapter) syncActiveChapter(target.id, first)
         } else if (first) {
-          await openChapter(first)
+          await openChapter(first, { syncActive: Boolean(explicitChapter) })
         }
       }
     } else {
-      await openBook(target.id, undefined, needsManuscript)
+      await openBook(target.id, query.get('chapter') || undefined, needsManuscript)
     }
   }
   if (workPage.value !== '稿件变更') await syncPage()
@@ -951,19 +1064,18 @@ onBeforeUnmount(() => {
 async function openBook(id: string, chapter?: string, loadChapter = true) {
   await flushIfNeeded()
   book.value = await api<Book>('/books/' + id)
+  lastBookFetchAt = Date.now()
   selectedBook.value = id
   localStorage.setItem('xuande.book', id)
+  syncLocalChapterFromBook(book.value)
   detail.value = undefined
   text.value = ''
   activeV2GraphByChapter.value = {}
   syncBgArchivingChapters()
   void syncBookRunningArchives(id)
   if (!loadChapter && !chapter) return
-  const first =
-    chapter ??
-    book.value!.chapters.find((c) => c.id === localStorage.getItem('xuande.chapter.' + id))?.id ??
-    book.value!.chapters[0]?.id
-  if (first) await openChapter(first)
+  const first = resolveActiveChapter(book.value, chapter)?.id
+  if (first) await openChapter(first, { syncActive: Boolean(chapter) })
 }
 function isMobileViewport() {
   return typeof window !== 'undefined' && window.matchMedia('(max-width: 850px)').matches
@@ -1051,7 +1163,7 @@ function setDetail(d: Detail) {
     void loadChapterPendingRevision(book.value.id, d.id)
   }
 }
-async function openChapter(id: string) {
+async function openChapter(id: string, opts?: { syncActive?: boolean }) {
   await flushIfNeeded()
   const seq = ++chapterReqSeq
   chapterLoading.value = true
@@ -1059,7 +1171,11 @@ async function openChapter(id: string) {
     const d = await api<Detail>(bp.value + '/chapters/' + id)
     if (seq !== chapterReqSeq) return
     setDetail(d)
-    localStorage.setItem('xuande.chapter.' + book.value!.id, id)
+    const bid = book.value!.id
+    localStorage.setItem('xuande.chapter.' + bid, id)
+    if (opts?.syncActive !== false) {
+      syncActiveChapter(bid, id)
+    }
     mobilePane.value = '正文'
     sidebarOpen.value = false
   } finally {
@@ -1069,7 +1185,9 @@ async function openChapter(id: string) {
 async function refreshBookOnly() {
   if (!book.value) return
   const updated = await api<Book>(bp.value)
+  lastBookFetchAt = Date.now()
   book.value = updated
+  syncLocalChapterFromBook(updated)
   // Sync current book entry in books list in-place instead of re-fetching GET /books for all books.
   const idx = books.value.findIndex((b) => b.id === updated.id)
   if (idx >= 0) {
@@ -1082,6 +1200,8 @@ async function refreshBookOnly() {
       chapterTargetWords: updated.meta.chapterTargetWords,
       chapterWordTolerance: updated.meta.chapterWordTolerance,
       locked: updated.meta.locked,
+      lastChapterId: updated.meta.lastChapterId,
+      lastChapterAt: updated.meta.lastChapterAt,
       chapterCount: updated.stats.chapterCount,
       finalizedCount: updated.stats.finalizedCount,
       totalWords: updated.stats.totalWords,
@@ -1093,7 +1213,8 @@ async function refreshBookOnly() {
   if (detail.value && !book.value.chapters.some((c) => c.id === detail.value!.id)) {
     detail.value = undefined
     text.value = ''
-    if (book.value.chapters[0]) await openChapter(book.value.chapters[0].id)
+    const next = resolveActiveChapter(book.value)
+    if (!workPage.value && next) await openChapter(next.id, { syncActive: false })
   }
 }
 async function refresh() {
@@ -1106,10 +1227,13 @@ async function refresh() {
   const initial = detail.value
   const wasDirty = text.value !== initial.draft.text
   book.value = await api<Book>(bp.value)
+  lastBookFetchAt = Date.now()
+  syncLocalChapterFromBook(book.value)
   if (!book.value.chapters.some((c) => c.id === initial.id)) {
     detail.value = undefined
     text.value = ''
-    if (book.value.chapters[0]) await openChapter(book.value.chapters[0].id)
+    const next = resolveActiveChapter(book.value)
+    if (next) await openChapter(next.id, { syncActive: false })
     return
   }
   const d = await api<Detail>(path)
@@ -1148,6 +1272,9 @@ async function flush(): Promise<Draft> {
     const result = await saving
     d.draft = result
     saveState.value = '工作稿已保存'
+    if (book.value) {
+      book.value.meta = { ...book.value.meta, lastChapterId: d.id }
+    }
     const entry = book.value?.chapters.find((c) => c.id === d.id)
     if (entry) entry.wordCount = countWords(value)
     return result
@@ -1219,6 +1346,7 @@ async function newItem() {
   if (workPage.value === '新建作品') {
     const b = await api('/books', 'POST', { title: title.value })
     books.value = await api('/books')
+    for (const item of books.value) recordSeenServerActivity(item.lastChapterAt)
     await openBook(b.id)
     await overview()
     return
@@ -2339,6 +2467,7 @@ async function saveNotes() {
 }
 async function selectBook(id: string) {
   await flushIfNeeded()
+  for (const b of books.value) recordSeenServerActivity(b.lastChapterAt)
   await openBook(id, undefined, false)
   if (workPage.value !== '稿件变更') await overview()
 }
