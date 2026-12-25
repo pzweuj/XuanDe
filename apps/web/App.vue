@@ -273,10 +273,11 @@ const isAssetHubTab = computed(() =>
 
 const settingsPage = ref(location.pathname === '/settings')
 const agentsPage = ref(location.pathname === '/agents')
-type SettingsTab = 'agents' | 'models' | 'migration'
+type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration'
 const settingsLinks = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
   { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
+  { id: 'mcp', label: 'MCP 接入', shortLabel: 'MCP', icon: 'compass' },
   { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },
 ] as const
 

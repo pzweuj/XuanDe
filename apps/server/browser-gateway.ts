@@ -109,9 +109,11 @@ export function installBrowserGateway(
   const server = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
   const tabs = new Map<string, { token: string; transport: ReturnType<typeof connect>; socket: WebSocket }>()
   app.server.on('upgrade', (req, socket, head) => {
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname
+    if (pathname !== '/api/browser-gateway') return
     const origin = req.headers.origin && URL.parse(req.headers.origin)
     const token = cookie(req)
-    if (req.url !== '/api/browser-gateway' || !origin || origin.host !== req.headers.host ||
+    if (!origin || origin.host !== req.headers.host ||
         !['http:', 'https:'].includes(origin.protocol) || !settings.authenticated(token)) {
       socket.destroy()
       return

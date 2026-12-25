@@ -115,7 +115,7 @@ async function remove() {
     <h3>{{ entry ? '编辑模型' : '新增模型' }}</h3>
     <fieldset :disabled="busy">
       <label>显示名称<input ref="firstField" v-model.trim="draft.name" required maxlength="240" placeholder="正文写作" /></label>
-      <label>模型 ID<input v-model.trim="draft.model" required maxlength="240" placeholder="网关提供的模型标识" /></label>
+      <label>模型 ID<input v-model.trim="draft.model" required maxlength="240" :placeholder="gateways.find(g => g.id === draft?.gateway)?.requestFrom === 'mcp' || gateways.find(g => g.id === draft?.gateway)?.requestFrom === 'bridge' ? '填 default 或本机模型 ID（如 sonnet / o3）' : '网关提供的模型标识'" /></label>
       <label>所属网关<select v-model="draft.gateway" required>
         <option v-if="!gateways.length" value="" disabled>请先添加网关</option>
         <option v-for="g in gateways" :key="g.id" :value="g.id">{{ g.name }}</option>
@@ -159,7 +159,7 @@ async function remove() {
     <p class="entry-address">{{ entry.model }}</p>
     <dl>
       <dt>网关</dt><dd>{{ gateway?.name }}</dd>
-      <dt>协议</dt><dd>{{ protocolNames[entry.protocol ?? gateway?.protocol ?? 'chat'] }}</dd>
+      <dt>协议</dt><dd>{{ gateway?.requestFrom === 'mcp' ? 'MCP 协议' : protocolNames[entry.protocol ?? gateway?.protocol ?? 'chat'] }}</dd>
       <dt>超时</dt><dd>{{ entry.timeoutSec ?? 1200 }} 秒</dd>
       <dt>输出上限</dt><dd>{{ entry.maxTokens ? `${entry.maxTokens.toLocaleString()} tok` : '跟随角色默认' }}</dd>
       <template v-if="entry.prompt?.trim()"><dt>APPEND_SYSTEM</dt><dd>已配置（{{ entry.prompt.trim().length }} 字）</dd></template>

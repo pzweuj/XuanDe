@@ -1,5 +1,8 @@
 import Fastify, { type FastifyRequest } from 'fastify'
 import { installBrowserGateway } from './browser-gateway.js'
+import { BRIDGE_SCRIPT_SOURCE } from './bridge-script.js'
+import { ExternalModelHub } from './external-models.js'
+import { installMcpServer } from './mcp-server.js'
 import { extname, join, resolve } from 'node:path'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
@@ -64,6 +67,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     (_req, body, done) => done(null, body),
   )
   const settings = new Settings(root, password),
+    externalHub = new ExternalModelHub(),
     library = new Library(join(root, 'books')),
     scheduler = new WorkflowScheduler(),
     agentRegistry = new AgentRegistry(settings, scheduler),
@@ -71,6 +75,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     blueprint = new BlueprintService(settings, scheduler, agentRegistry),
     orchestrator = new Orchestrator(settings, scheduler, blueprint, agentRegistry),
     organizer = new AssetOrganizer(settings, agentRegistry)
+  settings.attachExternalHub(externalHub)
   agentRegistry.hydrateFromLibrary(library)
   library.isBusy = (bid) =>
     jobs.isBookBusy(bid) || scheduler.isBookBusy(bid) || organizer.isBookBusy(bid)
@@ -170,6 +175,17 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return payload
   })
   const disconnectBrowser = installBrowserGateway(app, settings, cookie)
+  externalHub.installBridgeWebSocket(app, settings)
+  installMcpServer(app, {
+    library,
+    settings,
+    jobs,
+    scheduler,
+    orchestrator,
+    blueprint,
+    agentRegistry,
+    externalHub,
+  })
   app.get('/health', async () => ({ ok: true }))
   const attempts = new Map<string, { since: number; count: number }>()
   app.post('/api/login', async (r, p) => {
@@ -251,6 +267,83 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     } catch (error) {
       fail(422, '模型测试失败：' + (error instanceof Error ? error.message : '网关未返回文本'))
     }
+  })
+  app.get('/api/mcp/status', async () => ({
+    keys: settings.listMcpKeys(),
+    ...externalHub.getStatusSnapshot(),
+    endpointPath: '/mcp',
+    bridgePath: '/api/mcp/bridge',
+    bridgeScriptPath: '/mcp/bridge.mjs',
+  }))
+  app.post('/api/mcp/keys', async (r) => {
+    const { name } = z.object({ name: label }).parse(r.body)
+    return settings.createMcpKey(name)
+  })
+  app.delete('/api/mcp/keys/:id', async (r) => {
+    const kid = uid.parse(params(r).id)
+    settings.deleteMcpKey(kid)
+    externalHub.disconnectKey(kid)
+    return { ok: true }
+  })
+  app.post('/api/mcp/quick-setup', async (r) => {
+    const body = z
+      .object({
+        mode: z.enum(['mcp', 'bridge']),
+        name: label.optional(),
+        target: z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z0-9._-]{1,64}$/, '标识仅支持字母、数字、点、下划线和短横线')
+          .optional()
+          .default('default'),
+        model: label.optional(),
+        bindAll: z.boolean().optional().default(false),
+      })
+      .parse(r.body ?? {})
+    const target = body.target.toLowerCase()
+    const url = body.mode === 'mcp' ? `mcp://${target}` : `bridge://${target}`
+    const gwName =
+      body.name ||
+      (body.mode === 'mcp'
+        ? `MCP 外部 Agent (${target})`
+        : `本地 CLI 桥接 (${target})`)
+    const modelName =
+      body.mode === 'mcp'
+        ? `MCP Agent · ${target}`
+        : `本地桥接 · ${target}`
+    const modelIdStr = body.model || (body.mode === 'mcp' ? 'default' : target === 'default' ? 'default' : target)
+    const list = settings.list()
+    const existingGw = list.gateways.find(
+      (g: any) => g.requestFrom === body.mode && g.url === url,
+    )
+    const gid = existingGw?.id
+      ? String(existingGw.id)
+      : settings.gateway({
+          name: gwName,
+          url,
+          protocol: 'chat',
+          requestFrom: body.mode,
+          maxConcurrency: body.mode === 'mcp' ? 2 : 3,
+        })
+    const existingModel = list.models.find((m: any) => m.gateway === gid && m.model === modelIdStr)
+    const mid = existingModel?.id
+      ? String(existingModel.id)
+      : settings.model({
+          gateway: gid,
+          name: modelName,
+          model: modelIdStr,
+          prompt: '',
+          protocol: null,
+        })
+    if (body.bindAll) {
+      for (const role of roles) settings.bind(role, mid)
+    }
+    return { gatewayId: gid, modelId: mid, url, mode: body.mode }
+  })
+  app.get('/api/mcp/bridge-script', async (_r, p) => {
+    p.header('Content-Disposition', 'attachment; filename="xuande-bridge.mjs"')
+    p.type('text/javascript; charset=utf-8')
+    return BRIDGE_SCRIPT_SOURCE
   })
   app.post('/api/migration/export', async (r, p) => {
     const input = exportMigrationSchema.parse(r.body ?? {})
@@ -1684,6 +1777,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   }
   app.addHook('onClose', async () => {
     for (const closeStream of [...activeRuntimeStreams]) closeStream()
+    externalHub.close()
     organizer.close()
     for (const controller of jobs.controller.values()) controller.abort()
     await jobs.tail
@@ -1691,5 +1785,5 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     library.close()
     closeDb(settings.db)
   })
-  return { app, library, settings, jobs, scheduler, orchestrator, blueprint, agentRegistry }
+  return { app, library, settings, jobs, scheduler, orchestrator, blueprint, agentRegistry, externalHub }
 }

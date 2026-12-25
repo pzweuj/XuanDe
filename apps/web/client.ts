@@ -470,6 +470,13 @@ export interface Book {
 }
 export type GatewayProtocol = 'chat' | 'responses'
 export const protocolNames = { chat: 'Chat Completions', responses: 'Responses' }
+export type GatewayRequestFrom = 'server' | 'client' | 'mcp' | 'bridge'
+export const requestFromNames: Record<GatewayRequestFrom, string> = {
+  server: '服务端',
+  client: '客户端（浏览器）',
+  mcp: 'MCP 外部 Agent',
+  bridge: '本地 CLI 桥接',
+}
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high'
 export const thinkingLevelNames: Record<ThinkingLevel, string> = {
   high: '高（深度推理，默认）',
@@ -483,8 +490,60 @@ export interface GatewayEntry {
   name: string
   url: string
   protocol: GatewayProtocol
-  requestFrom: 'server' | 'client'
+  requestFrom: GatewayRequestFrom
   maxConcurrency?: number
+}
+export interface McpKeyItem {
+  id: string
+  name: string
+  prefix: string
+  created: number
+  lastUsed: number | null
+}
+export interface McpSessionItem {
+  sessionId: string
+  keyId: string
+  keyName: string
+  clientName: string
+  clientVersion: string
+  supportsSampling: boolean
+  hasSseStream: boolean
+  connectedAt: number
+  lastSeenAt: number
+}
+export interface BridgeWorkerItem {
+  id: string
+  workerId: string
+  keyId: string
+  keyName: string
+  mode: 'claude' | 'codex' | 'openai' | 'custom'
+  label: string
+  models: string[]
+  connectedAt: number
+  lastSeenAt: number
+  activeTasks: number
+}
+export interface McpPendingTaskItem {
+  taskId: string
+  target: string
+  model: string
+  modelName: string
+  status: 'pending' | 'claimed'
+  createdAt: number
+  claimedAt: number | null
+  claimedBy: string | null
+  timeoutSec: number
+  promptPreview: string
+  toolCount: number
+}
+export interface McpStatusSnapshot {
+  keys: McpKeyItem[]
+  sessions: McpSessionItem[]
+  workers: BridgeWorkerItem[]
+  pendingTasks: McpPendingTaskItem[]
+  endpointPath: string
+  bridgePath: string
+  bridgeScriptPath: string
 }
 export interface ModelEntry {
   id: string

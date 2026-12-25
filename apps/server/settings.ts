@@ -43,23 +43,59 @@ export function capThinkingLevel(level: ThinkingLevel, maxLevel: ThinkingLevel):
   return curIdx <= maxIdx ? level : maxLevel
 }
 const protocol = z.enum(['responses', 'chat'])
+export const requestFromModes = ['server', 'client', 'mcp', 'bridge'] as const
+export type RequestFrom = (typeof requestFromModes)[number]
+export const EXTERNAL_HUB = Symbol('xuande.externalHub')
 export const DEFAULT_GATEWAY_CONCURRENCY = 3
+
+function isValidHttpApiUrl(v: string) {
+  try {
+    const parsed = new URL(v)
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      !parsed.search &&
+      !parsed.hash &&
+      !parsed.username &&
+      !parsed.password
+    )
+  } catch {
+    return false
+  }
+}
+
+function isValidVirtualTargetUrl(v: string, scheme: 'mcp:' | 'bridge:') {
+  try {
+    const parsed = new URL(v)
+    return (
+      parsed.protocol === scheme &&
+      Boolean(parsed.hostname) &&
+      !parsed.search &&
+      !parsed.hash &&
+      !parsed.username &&
+      !parsed.password
+    )
+  } catch {
+    return false
+  }
+}
+
 export const gatewaySchema = z.object({
   id: uid.optional(),
   name: label,
   url: z
-    .url()
+    .string()
+    .trim()
+    .max(2048)
     .refine(
       (v) =>
-        /^https?:\/\//.test(v) &&
-        !new URL(v).search &&
-        !new URL(v).hash &&
-        !new URL(v).username &&
-        !new URL(v).password,
-      '请填写 HTTP(S) API 前缀',
+        v === '' ||
+        isValidHttpApiUrl(v) ||
+        isValidVirtualTargetUrl(v, 'mcp:') ||
+        isValidVirtualTargetUrl(v, 'bridge:'),
+      '请填写有效的 HTTP(S) API 前缀、mcp://<标识> 或 bridge://<标识>',
     ),
   protocol,
-  requestFrom: z.enum(['server', 'client']).optional(),
+  requestFrom: z.enum(requestFromModes).optional(),
   key: z.string().max(8192).optional(),
   maxConcurrency: z.number().int().min(1).max(16).optional().default(DEFAULT_GATEWAY_CONCURRENCY),
 })
@@ -81,7 +117,7 @@ export const modelSchema = z.object({
 export type ModelConfig = {
   id: string
   gatewayId?: string
-  requestFrom?: 'server' | 'client'
+  requestFrom?: RequestFrom
   maxConcurrency?: number
   name: string
   model: string
@@ -91,13 +127,24 @@ export type ModelConfig = {
   key: string
   timeoutSec?: number
   maxTokens?: number | null
+  [EXTERNAL_HUB]?: unknown
+}
+export type McpKeyRecord = {
+  id: string
+  name: string
+  prefix: string
+  created: number
+  lastUsed: number | null
 }
 export class Settings {
   db
   private retryModel = new AsyncLocalStorage<{ role: Role; modelId: string }>()
   private secret: Buffer
+  private externalHub?: unknown
   private sessionCache = new Map<string, number>()
+  private mcpKeyLastUsedWrite = new Map<string, number>()
   private stmtAuth: ReturnType<Settings['db']['prepare']>
+  private stmtMcpKeyAuth: ReturnType<Settings['db']['prepare']>
   private stmtRolePrompt: ReturnType<Settings['db']['prepare']>
   private stmtRoleThinking: ReturnType<Settings['db']['prepare']>
   private stmtBinding: ReturnType<Settings['db']['prepare']>
@@ -123,6 +170,7 @@ export class Settings {
       `ALTER TABLE profiles ADD COLUMN maxTokens INTEGER;`,
       `ALTER TABLE gateways ADD COLUMN maxConcurrency INTEGER NOT NULL DEFAULT 3;`,
       `ALTER TABLE gateways ADD COLUMN requestFrom TEXT NOT NULL DEFAULT 'server';`,
+      `CREATE TABLE mcp_keys(id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, lastUsed INTEGER);`,
     ])
     const file = join(root, 'secrets', 'gateway.key')
     if (!existsSync(file)) {
@@ -141,6 +189,7 @@ export class Settings {
     }
     this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now())
     this.stmtAuth = this.db.prepare('SELECT expires FROM sessions WHERE token=? AND expires>?')
+    this.stmtMcpKeyAuth = this.db.prepare('SELECT id,name,prefix FROM mcp_keys WHERE digest=?')
     this.stmtRolePrompt = this.db.prepare('SELECT prompt FROM role_prompts WHERE role=?')
     this.stmtRoleThinking = this.db.prepare('SELECT level FROM role_thinking WHERE role=?')
     this.stmtBinding = this.db.prepare('SELECT profile FROM bindings WHERE role=?')
@@ -192,6 +241,60 @@ export class Settings {
     this.sessionCache.delete(digest)
     this.db.prepare('DELETE FROM sessions WHERE token=?').run(digest)
   }
+  attachExternalHub(hub: unknown) {
+    this.externalHub = hub
+  }
+  createMcpKey(name: string): McpKeyRecord & { key: string } {
+    const cleanName = label.parse(name)
+    const kid = id()
+    const rawKey = 'xd_mcp_' + randomBytes(28).toString('base64url')
+    const prefix = rawKey.slice(0, 15) + '…'
+    const digest = hash(rawKey)
+    const created = Date.now()
+    this.db
+      .prepare('INSERT INTO mcp_keys(id,name,prefix,digest,created,lastUsed) VALUES(?,?,?,?,?,NULL)')
+      .run(kid, cleanName, prefix, digest, created)
+    return { id: kid, name: cleanName, prefix, key: rawKey, created, lastUsed: null }
+  }
+  listMcpKeys(): McpKeyRecord[] {
+    return this.db
+      .prepare('SELECT id,name,prefix,created,lastUsed FROM mcp_keys ORDER BY created DESC')
+      .all()
+      .map((r) => ({
+        id: String(r.id),
+        name: String(r.name),
+        prefix: String(r.prefix),
+        created: Number(r.created),
+        lastUsed: r.lastUsed === null || r.lastUsed === undefined ? null : Number(r.lastUsed),
+      }))
+  }
+  authenticateMcpKey(rawKey: string): { id: string; name: string; prefix: string } | null {
+    const token = rawKey.trim()
+    if (!token || token.length < 16 || token.length > 512) return null
+    const digest = hash(token)
+    const row = this.stmtMcpKeyAuth.get(digest) as
+      | { id: string; name: string; prefix: string }
+      | undefined
+    if (!row) return null
+    const now = Date.now()
+    const lastWrite = this.mcpKeyLastUsedWrite.get(row.id) ?? 0
+    if (now - lastWrite >= 30_000) {
+      this.mcpKeyLastUsedWrite.set(row.id, now)
+      try {
+        this.db.prepare('UPDATE mcp_keys SET lastUsed=? WHERE id=?').run(now, row.id)
+      } catch {
+        // ignore transient busy error on usage timestamp update
+      }
+    }
+    return { id: String(row.id), name: String(row.name), prefix: String(row.prefix) }
+  }
+  deleteMcpKey(kid: string) {
+    uid.parse(kid)
+    const exists = this.db.prepare('SELECT id FROM mcp_keys WHERE id=?').get(kid)
+    if (!exists) fail(404, 'MCP Key 不存在')
+    this.db.prepare('DELETE FROM mcp_keys WHERE id=?').run(kid)
+    this.mcpKeyLastUsedWrite.delete(kid)
+  }
   private encrypt(key: string) {
     const iv = randomBytes(12),
       cipher = createCipheriv('aes-256-gcm', this.secret, iv)
@@ -207,11 +310,30 @@ export class Settings {
   gateway(input: Omit<z.infer<typeof gatewaySchema>, 'maxConcurrency'> & { maxConcurrency?: number }) {
     const gid = input.id ?? id()
     const old = this.db.prepare('SELECT url,secret,maxConcurrency,requestFrom FROM gateways WHERE id=?').get(gid)
-    const url = input.url.replace(/\/+$/, '')
-    const requestFrom = input.requestFrom ?? old?.requestFrom ?? 'server'
+    const requestFrom = (input.requestFrom ?? old?.requestFrom ?? 'server') as RequestFrom
+    const rawUrl =
+      input.url?.trim() ||
+      (requestFrom === 'mcp' ? 'mcp://default' : requestFrom === 'bridge' ? 'bridge://default' : '')
+    const url = rawUrl.replace(/\/+$/, '')
+    if (requestFrom === 'mcp' && !isValidVirtualTargetUrl(url, 'mcp:')) {
+      fail(400, 'MCP 模式地址请使用 mcp://<标识>（如 mcp://default）')
+    }
+    if (requestFrom === 'bridge' && !isValidVirtualTargetUrl(url, 'bridge:') && !isValidHttpApiUrl(url)) {
+      fail(400, '本地桥接地址请使用 bridge://<worker标识> 或本机 HTTP(S) API 前缀')
+    }
+    if ((requestFrom === 'server' || requestFrom === 'client') && !isValidHttpApiUrl(url)) {
+      fail(400, '请填写 HTTP(S) API 前缀')
+    }
     if (requestFrom === 'client' && input.key) fail(400, '客户端密钥请仅保存在浏览器中')
+    if ((requestFrom === 'mcp' || requestFrom === 'bridge') && input.key)
+      fail(400, 'MCP / 本地桥接模式通过 MCP Key 鉴权，无需填写服务端 API Key')
     // Keep an inactive server key for switching back, but never carry it to a new URL.
-    const secret = input.key ? this.encrypt(input.key) : old?.url === url ? old.secret : this.encrypt('')
+    const secret =
+      input.key && requestFrom === 'server'
+        ? this.encrypt(input.key)
+        : old?.url === url
+          ? old.secret
+          : this.encrypt('')
     const maxConcurrency =
       input.maxConcurrency !== undefined && Number.isFinite(input.maxConcurrency)
         ? Math.max(1, Math.min(16, Math.round(input.maxConcurrency)))
@@ -304,12 +426,20 @@ export class Settings {
     const row = this.stmtResolve.get(mid)
     if (!row) fail(404, '模型配置不存在')
     const { secret, maxTokens, maxConcurrency, ...rest } = row
-    return {
+    const cfg = {
       ...rest,
       maxTokens: maxTokens == null ? null : Number(maxTokens),
       maxConcurrency: maxConcurrency == null ? DEFAULT_GATEWAY_CONCURRENCY : Number(maxConcurrency),
-      key: row.requestFrom === 'client' ? '' : this.decrypt(String(secret)),
+      key: row.requestFrom === 'server' ? this.decrypt(String(secret)) : '',
     } as ModelConfig
+    if (this.externalHub) {
+      Object.defineProperty(cfg, EXTERNAL_HUB, {
+        value: this.externalHub,
+        enumerable: false,
+        configurable: true,
+      })
+    }
+    return cfg
   }
   rolePrompt(role: Role) {
     const row = this.stmtRolePrompt.get(role)
@@ -349,7 +479,7 @@ export class Settings {
       name: string
       url: string
       protocol: 'chat' | 'responses'
-      requestFrom: 'server' | 'client'
+      requestFrom: RequestFrom
       secret: string
       maxConcurrency: number
     }>

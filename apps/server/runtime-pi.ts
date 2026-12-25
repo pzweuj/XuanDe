@@ -9,10 +9,16 @@ import { streamSimple as responses } from '@earendil-works/pi-ai/api/openai-resp
 import {
   DEFAULT_THINKING_LEVEL,
   DEFAULT_TIMEOUT_SEC,
+  EXTERNAL_HUB,
   type ModelConfig,
   type Role,
   type ThinkingLevel,
 } from './settings.js'
+import type {
+  ExternalMessage,
+  ExternalModelHub,
+  ExternalToolDef,
+} from './external-models.js'
 import { instructions } from './role-prompts.js'
 
 function shouldBypassProxy(hostname: string, noProxy: string): boolean {
@@ -470,6 +476,41 @@ export async function runAgent<T = string>(
   const maxTurns = options.maxTurns ?? (tools.length ? 6 : 1)
   const cacheRetention: CacheRetention = options.cacheRetention ?? 'short'
   let activeThinking: ThinkingLevel = options.thinkingLevel ?? DEFAULT_THINKING_LEVEL
+  const timeoutSec = Math.max(
+    30,
+    Math.min(3600, Math.round(options.timeoutSec ?? config.timeoutSec ?? DEFAULT_TIMEOUT_SEC)),
+  )
+  const timeoutMs = timeoutSec * 1000
+
+  const externalHub = config[EXTERNAL_HUB] as ExternalModelHub | undefined
+  let browserError: Error | undefined
+  let bridgeHttpFetch: typeof fetch | null = null
+  if (config.requestFrom === 'bridge') {
+    if (!externalHub) {
+      throw new Error('外部模型枢纽未初始化，无法使用本地桥接网关')
+    }
+    bridgeHttpFetch = externalHub.resolveBridgeFetch(config, (error) => {
+      browserError = error
+    })
+  }
+  if (config.requestFrom === 'mcp' || (config.requestFrom === 'bridge' && !bridgeHttpFetch)) {
+    if (!externalHub) {
+      throw new Error('外部模型枢纽未初始化，无法调用 MCP / 本地桥接模型')
+    }
+    return runExternalAgent(
+      externalHub,
+      config,
+      system,
+      input,
+      signal,
+      options,
+      activeMaxTokens,
+      activeThinking,
+      timeoutSec,
+      maxTurns,
+    )
+  }
+
   const makeModels = (enableReasoning: boolean) => {
     const base = {
       id: config.model,
@@ -512,16 +553,15 @@ export async function runAgent<T = string>(
   const pendingArgs = new Map<string, unknown>()
   let repairing = false
   let usage = emptyUsage()
-  const timeoutSec = Math.max(
-    30,
-    Math.min(3600, Math.round(options.timeoutSec ?? config.timeoutSec ?? DEFAULT_TIMEOUT_SEC)),
-  )
-  const timeoutMs = timeoutSec * 1000
   // The SDK wraps rejected fetches as generic, retryable connection errors.
-  let browserError: Error | undefined
-  const gatewayFetch = config.requestFrom === 'client'
-    ? browserGateway.getStore()?.(config, error => { browserError = error })
-    : createLongTimeoutFetch(timeoutMs)
+  const gatewayFetch =
+    config.requestFrom === 'bridge' && bridgeHttpFetch
+      ? bridgeHttpFetch
+      : config.requestFrom === 'client'
+        ? browserGateway.getStore()?.(config, (error) => {
+            browserError = error
+          })
+        : createLongTimeoutFetch(timeoutMs)
   if (!gatewayFetch) throw new Error('客户端网关未连接，请在当前浏览器保存网关配置并检查 WebSocket 连接')
 
   const emitProgress = (phase: PiActivityState['phase'], force = false, log?: PiActivityLogItem) => {
@@ -1110,6 +1150,240 @@ export async function runAgent<T = string>(
     }
   } finally {
     bounded.removeEventListener('abort', stop)
+  }
+}
+
+async function runExternalAgent<T = string>(
+  hub: ExternalModelHub,
+  config: ModelConfig,
+  system: string,
+  input: string,
+  signal: AbortSignal,
+  options: RunAgentOptions<T>,
+  maxTokens: number,
+  thinkingLevel: ThinkingLevel,
+  timeoutSec: number,
+  maxTurns: number,
+): Promise<{ text: string; data: T; toolTrace: ToolTraceItem[]; usage: TokenUsage }> {
+  const internalTimeout = AbortSignal.timeout(timeoutSec * 1000)
+  const bounded = AbortSignal.any([signal, internalTimeout])
+  const tools = options.tools ?? []
+  const toolMap = new Map(tools.map((t) => [t.name, t]))
+  const toToolDefs = (list: AgentTool<any>[]): ExternalToolDef[] =>
+    list.map((t) => ({
+      name: t.name,
+      description: t.description ?? '',
+      parameters: ((t.parameters ?? { type: 'object', properties: {} }) as unknown) as Record<string, unknown>,
+    }))
+
+  const toolTrace: ToolTraceItem[] = []
+  let usage = emptyUsage()
+  let thinkingChars = 0
+  let outputChars = 0
+  let thinkingBuf = ''
+  let lastEmitAt = 0
+  let repairing = false
+
+  const emitProgress = (phase: PiActivityState['phase'], force = false, log?: PiActivityLogItem) => {
+    const now = Date.now()
+    if (!force && !log && now - lastEmitAt < 350) return
+    lastEmitAt = now
+    options.onActivity?.({
+      phase,
+      thinkingLevel,
+      thinkingChars,
+      outputChars,
+      thinkingPreview: thinkingBuf.slice(-260),
+      log,
+    })
+  }
+
+  const modeLabel = config.requestFrom === 'mcp' ? 'MCP 外部 Agent' : '本地 CLI 桥接'
+  emitProgress('connecting', true, {
+    at: Date.now(),
+    kind: 'start',
+    text: `发起${modeLabel}调用 · ${config.model}（上限 ${maxTokens} tok · 超时 ${timeoutSec}s）`,
+  })
+
+  const messages: ExternalMessage[] = [{ role: 'user', content: input }]
+  let activeTools = [...tools]
+  let turnText = ''
+
+  const executeOnce = async (currentPrompt: string) => {
+    let loggedThinking = false
+    let loggedStreaming = false
+    try {
+      const res = await hub.execute({
+        config,
+        system,
+        prompt: currentPrompt,
+        messages: [...messages],
+        tools: toToolDefs(activeTools),
+        maxTokens,
+        thinkingLevel,
+        temperature: options.temperature,
+        timeoutSec,
+        signal: bounded,
+        onDelta: (delta) => {
+          outputChars += delta.length
+          if (!repairing) options.delta?.(delta)
+          if (!loggedStreaming) {
+            loggedStreaming = true
+            emitProgress('streaming', true, {
+              at: Date.now(),
+              kind: 'streaming',
+              text: repairing ? '开始输出自修复后的结构化结果' : `收到${modeLabel}流式输出`,
+            })
+          } else {
+            emitProgress('streaming')
+          }
+        },
+        onThinkingDelta: (td) => {
+          thinkingChars += td.length
+          thinkingBuf = (thinkingBuf + td).slice(-400)
+          if (!loggedThinking) {
+            loggedThinking = true
+            emitProgress('thinking', true, {
+              at: Date.now(),
+              kind: 'thinking',
+              text: `${modeLabel}进入思考推理阶段`,
+            })
+          } else {
+            emitProgress('thinking')
+          }
+        },
+        onStatus: (text) => {
+          emitProgress('connecting', true, { at: Date.now(), kind: 'start', text })
+        },
+      })
+      if (res.usage) {
+        usage = mergeUsage(usage, {
+          input: res.usage.input ?? 0,
+          output: res.usage.output ?? 0,
+          cacheRead: res.usage.cacheRead ?? 0,
+          cacheWrite: res.usage.cacheWrite ?? 0,
+          totalTokens:
+            res.usage.totalTokens ??
+            (res.usage.input ?? 0) + (res.usage.output ?? 0),
+        })
+      }
+      return res
+    } catch (err) {
+      if (signal.aborted) signal.throwIfAborted()
+      if (internalTimeout.aborted) {
+        throw new Error(
+          config.requestFrom === 'mcp'
+            ? `MCP 外部 Agent 任务超时（已超过 ${timeoutSec} 秒）：尚无外部 Agent 认领并提交结果。请在 Codex / Claude Code / Antigravity 中调用 model_task_wait 接单，或改用「本地 CLI 桥接」模式自动调度本机 CLI。`
+            : `本地桥接模型响应超时（已超过 ${timeoutSec} 秒），可在「模型设置」中调高超时上限`,
+        )
+      }
+      throw err
+    }
+  }
+
+  for (let turn = 0; turn < maxTurns; turn++) {
+    const res = await executeOnce(
+      turn === 0
+        ? input
+        : messages
+            .map((m) =>
+              m.role === 'tool'
+                ? `[Tool Result: ${m.toolName ?? 'tool'}]\n${m.content}`
+                : `[${m.role}]\n${m.content}`,
+            )
+            .join('\n\n'),
+    )
+    turnText = res.text ?? ''
+    const calls = res.toolCalls?.filter((c) => toolMap.has(c.name)) ?? []
+    if (!calls.length || activeTools.length === 0) {
+      break
+    }
+
+    if (turnText.trim()) {
+      messages.push({ role: 'assistant', content: turnText })
+    }
+    for (const call of calls) {
+      const tool = toolMap.get(call.name)!
+      const callStart = Date.now()
+      options.onToolEvent?.({ phase: 'start', toolName: tool.name, args: call.arguments })
+      emitProgress('tool', true)
+      let isError = false
+      let fullText = ''
+      try {
+        const result = await tool.execute(
+          'ext_' + String(Date.now()) + '_' + Math.random().toString(36).slice(2, 6),
+          call.arguments,
+          bounded,
+        )
+        fullText = extractToolResultText(result)
+      } catch (toolErr) {
+        isError = true
+        fullText = toolErr instanceof Error ? toolErr.message : String(toolErr)
+      }
+      const durationMs = Date.now() - callStart
+      const summary = fullText.slice(0, 140)
+      toolTrace.push({ toolName: tool.name, args: call.arguments, summary, isError, durationMs })
+      options.onToolEvent?.({
+        phase: 'end',
+        toolName: tool.name,
+        args: call.arguments,
+        summary,
+        isError,
+      })
+      messages.push({
+        role: 'tool',
+        toolName: tool.name,
+        content: fullText.slice(0, 8000),
+      })
+    }
+    if (options.shouldStopAfterTools?.()) break
+    emitProgress('connecting', true)
+  }
+
+  if (options.shouldStopAfterTools?.()) {
+    const data = options.validate ? options.validate(turnText) : (turnText as unknown as T)
+    return { text: turnText, data, toolTrace, usage }
+  }
+
+  if (!turnText.trim() && !(options.allowEmptyWithTools && toolTrace.length > 0)) {
+    throw new Error(`${modeLabel}未返回有效文本，请检查外部 Agent 或本地桥接输出`)
+  }
+
+  if (!options.validate) {
+    return { text: turnText, data: turnText as unknown as T, toolTrace, usage }
+  }
+
+  try {
+    const data = options.validate(turnText)
+    return { text: turnText, data, toolTrace, usage }
+  } catch (firstErr) {
+    repairing = true
+    activeTools = []
+    let lastErr: unknown = firstErr
+    for (let repairPass = 1; repairPass <= 2; repairPass++) {
+      const reason = lastErr instanceof Error ? lastErr.message : String(lastErr)
+      emitProgress('repairing', true, {
+        at: Date.now(),
+        kind: 'repair',
+        text: `结构化校验未通过（${reason.slice(0, 60)}），正在请求${modeLabel}修复（第 ${repairPass}/2 次）`,
+      })
+      messages.push({ role: 'assistant', content: turnText })
+      const repairPrompt = `你的上一条回复未通过结构化校验（${reason}）。请严格仅输出一个完整闭合的合法纯 JSON，不要包裹 \`\`\`json 代码块，不要附带任何解释或多余文字，确保字符串内换行已转义为 \\n 且无尾逗号。`
+      messages.push({ role: 'user', content: repairPrompt })
+      const res = await executeOnce(
+        input + '\n\n' + repairPrompt,
+      )
+      turnText = res.text ?? ''
+      try {
+        const data = options.validate(turnText)
+        return { text: turnText, data, toolTrace, usage }
+      } catch (nextErr) {
+        lastErr = nextErr
+      }
+    }
+    const finalReason = lastErr instanceof Error ? lastErr.message : String(lastErr)
+    const snippet = turnText.trim().replace(/\s+/g, ' ').slice(0, 120)
+    throw new Error(`${finalReason}${snippet ? `；返回开头片段：「${snippet}…」` : ''}`)
   }
 }
 
