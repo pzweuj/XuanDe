@@ -4,8 +4,12 @@ import { BRIDGE_SCRIPT_SOURCE } from './bridge-script.js'
 import { ExternalModelHub } from './external-models.js'
 import { installMcpServer } from './mcp-server.js'
 import { extname, join, resolve } from 'node:path'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
+import { createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs'
+import { promisify } from 'node:util'
+import { brotliCompress, brotliCompressSync, constants as zlibConstants, gzip, gzipSync } from 'node:zlib'
+
+const brotliCompressAsync = promisify(brotliCompress)
+const gzipAsync = promisify(gzip)
 import { z, ZodError } from 'zod'
 import { Library, type Book } from './storage.js'
 import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels, type Role } from './settings.js'
@@ -23,9 +27,10 @@ import {
   organizeInputSchema,
 } from './organizer.js'
 import {
+  cleanupStaleMigrationTmp,
   conflictModes,
   exportMigrationSchema,
-  exportMigrationZip,
+  exportMigrationToFile,
   importMigrationZip,
   inspectMigrationZip,
 } from './migration.js'
@@ -59,13 +64,15 @@ const retrySchema = z.object({ modelId: uid.optional() })
 type RetryTarget = { role: Role; modelId?: string }
 
 export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
-  const app = Fastify({ bodyLimit: 12 * 1024 * 1024 })
+  const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1'
+  const app = Fastify({ bodyLimit: 12 * 1024 * 1024, trustProxy })
   const MIGRATION_UPLOAD_LIMIT = 200 * 1024 * 1024
   app.addContentTypeParser(
     ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
     { parseAs: 'buffer', bodyLimit: MIGRATION_UPLOAD_LIMIT },
     (_req, body, done) => done(null, body),
   )
+  cleanupStaleMigrationTmp(root)
   const settings = new Settings(root, password),
     externalHub = new ExternalModelHub(),
     library = new Library(join(root, 'books')),
@@ -74,7 +81,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     jobs = new Jobs(settings, scheduler, agentRegistry),
     blueprint = new BlueprintService(settings, scheduler, agentRegistry),
     orchestrator = new Orchestrator(settings, scheduler, blueprint, agentRegistry),
-    organizer = new AssetOrganizer(settings, agentRegistry)
+    organizer = new AssetOrganizer(settings, agentRegistry, { gatewayPool: scheduler.gatewayPool })
+  const activeSseClosers = new Set<() => void>()
   settings.attachExternalHub(externalHub)
   agentRegistry.hydrateFromLibrary(library)
   library.isBusy = (bid) =>
@@ -108,8 +116,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       modelId: row?.profile ? JSON.parse(String(row.profile)).id : undefined,
     }
   }
-  app.setErrorHandler((err: Error & { statusCode?: number }, _r, reply) => {
+  app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const code = err instanceof ZodError ? 400 : (err.statusCode ?? 500)
+    if (code >= 500) {
+      console.error(`[XuanDe 500] ${req.method} ${req.url}:`, err)
+    }
     reply
       .code(code)
       .send({
@@ -127,7 +138,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     p.header('Cache-Control', 'no-store')
     if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method)) {
       const origin = r.headers.origin
-      if (origin && new URL(origin).host !== r.headers.host) fail(403, '请求来源不匹配')
+      if (origin) {
+        const parsedOrigin = URL.parse(origin)
+        if (!parsedOrigin || parsedOrigin.host !== r.headers.host) fail(403, '请求来源不匹配')
+      }
       if (r.headers['sec-fetch-site'] === 'cross-site') fail(403, '请求来源不匹配')
     }
     if (path !== '/api/login' && !settings.authenticated(cookie(r))) fail(401, '请登录')
@@ -162,7 +176,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       p.header('Content-Encoding', 'br')
       p.header('Vary', 'Accept-Encoding')
       p.removeHeader('content-length')
-      return brotliCompressSync(buf, {
+      return brotliCompressAsync(buf, {
         params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
       })
     }
@@ -170,12 +184,20 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       p.header('Content-Encoding', 'gzip')
       p.header('Vary', 'Accept-Encoding')
       p.removeHeader('content-length')
-      return gzipSync(buf, { level: 6 })
+      return gzipAsync(buf, { level: 6 })
     }
     return payload
   })
   const disconnectBrowser = installBrowserGateway(app, settings, cookie)
   externalHub.installBridgeWebSocket(app, settings)
+  // Guard against unmatched WebSocket upgrade paths leaking open TCP sockets
+  app.server.on('upgrade', (req, socket) => {
+    const pathname = URL.parse(req.url || '/', 'http://localhost')?.pathname
+    if (pathname !== '/api/browser-gateway' && pathname !== '/api/mcp/bridge') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+    }
+  })
   installMcpServer(app, {
     library,
     settings,
@@ -214,7 +236,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.post('/api/logout', async (r, p) => {
     settings.logout(cookie(r))
     disconnectBrowser(cookie(r))
-    p.header('Set-Cookie', 'xuande=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+    p.header(
+      'Set-Cookie',
+      'xuande=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' +
+        (process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''),
+    )
     return { ok: true }
   })
   app.get('/api/settings', async () => ({
@@ -347,11 +373,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.post('/api/migration/export', async (r, p) => {
     const input = exportMigrationSchema.parse(r.body ?? {})
-    const { buffer, filename } = exportMigrationZip(root, library, settings, input)
+    const { zipPath, filename, cleanup } = exportMigrationToFile(root, library, settings, input)
     const safeName = encodeURIComponent(filename)
     p.header('Content-Disposition', `attachment; filename*=UTF-8''${safeName}`)
     p.type('application/zip')
-    return buffer
+    const stream = createReadStream(zipPath)
+    stream.once('close', cleanup)
+    stream.once('error', cleanup)
+    return stream
   })
   app.post(
     '/api/migration/inspect',
@@ -457,7 +486,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return book(r).touchChapter(chapterId)
   })
   app.delete(bp, async (r) => {
-    library.delete(params(r).bid)
+    const bid = params(r).bid
+    if (library.isBusy(bid)) {
+      fail(409, '该作品有正在进行的后台任务，请先取消或等待完成后再删除')
+    }
+    library.delete(bid)
     return { ok: true }
   })
   app.put(bp + '/volumes', async (r) => {
@@ -1010,6 +1043,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.get(bp + '/jobs/:rid/events', async (r, p) => {
     const b = book(r),
+      bid = b.bookId,
       rid = uid.parse(params(r).rid)
     jobs.get(b, rid)
     p.hijack()
@@ -1018,8 +1052,26 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       'Cache-Control': 'no-cache',
       'X-Accel-Buffering': 'no',
     })
+    const unpin = library.pinBook(bid)
     let offset = 0
+    let closed = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      activeSseClosers.delete(closeStream)
+      clearInterval(heartbeat)
+      jobs.events.off(rid, send)
+      unpin()
+    }
+    const closeStream = () => {
+      cleanup()
+      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
+    }
     const send = () => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
       const live = jobs.liveState(rid)
       if (live) {
         const delta = live.output.slice(offset)
@@ -1036,24 +1088,32 @@ export async function buildApp(root: string, password?: string, web = resolve('d
             }) +
             '\n\n',
         )
-        if (!['queued', 'running'].includes(live.status)) p.raw.end()
+        if (!['queued', 'running'].includes(live.status)) closeStream()
         return
       }
       const row = b.db
         .prepare(
           'SELECT status,stage,error,substr(output,?+1) delta,length(output) length FROM runs WHERE id=?',
         )
-        .get(offset, rid)!
-      offset = Number(row.length)
+        .get(offset, rid) as Record<string, unknown> | undefined
+      if (!row) {
+        closeStream()
+        return
+      }
+      offset = Number(row.length ?? offset)
       p.raw.write('data: ' + JSON.stringify(row) + '\n\n')
-      if (!['queued', 'running'].includes(String(row.status))) p.raw.end()
+      if (!['queued', 'running'].includes(String(row.status))) closeStream()
     }
-    const heartbeat = setInterval(() => p.raw.write(': ping\n\n'), 15000)
+    const heartbeat = setInterval(() => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write(': ping\n\n')
+    }, 15000)
+    activeSseClosers.add(closeStream)
     jobs.events.on(rid, send)
-    p.raw.on('close', () => {
-      clearInterval(heartbeat)
-      jobs.events.off(rid, send)
-    })
+    p.raw.on('close', cleanup)
     send()
   })
   // ==================== XuanDe V2.0 API Routes ====================
@@ -1338,10 +1398,34 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       'Cache-Control': 'no-cache',
       'X-Accel-Buffering': 'no',
     })
+    const unpin = library.pinBook(b.bookId)
     const controller = new AbortController()
-    p.raw.on('close', () => controller.abort())
+    let closed = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      activeSseClosers.delete(closeStream)
+      clearInterval(heartbeat)
+      controller.abort()
+      unpin()
+    }
+    const closeStream = () => {
+      cleanup()
+      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
+    }
+    const heartbeat = setInterval(() => {
+      if (closed || p.raw.destroyed || p.raw.writableEnded) {
+        cleanup()
+        return
+      }
+      p.raw.write(': ping\n\n')
+    }, 15000)
+    activeSseClosers.add(closeStream)
+    p.raw.on('close', cleanup)
     const writeEvent = (evt: Record<string, unknown>) => {
-      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.write('data: ' + JSON.stringify(evt) + '\n\n')
+      if (!closed && !p.raw.destroyed && !p.raw.writableEnded) {
+        p.raw.write('data: ' + JSON.stringify(evt) + '\n\n')
+      }
     }
     try {
       const result = await orchestrator.chatWithChief(b, body, controller.signal, {
@@ -1353,7 +1437,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     } catch (err) {
       writeEvent({ type: 'error', error: err instanceof Error ? err.message : '主编回复失败' })
     } finally {
-      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
+      closeStream()
     }
   })
 
@@ -1550,12 +1634,19 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       'X-Accel-Buffering': 'no',
     })
     const eventKey = 'graph:' + graphId
+    const unpin = library.pinBook(b.bookId)
     let closed = false
     const cleanup = () => {
       if (closed) return
       closed = true
+      activeSseClosers.delete(closeStream)
       clearInterval(heartbeat)
       scheduler.events.off(eventKey, send)
+      unpin()
+    }
+    const closeStream = () => {
+      cleanup()
+      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
     }
     const send = () => {
       if (closed || p.raw.destroyed || p.raw.writableEnded) {
@@ -1567,8 +1658,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       const payloadGraph = isTerminal ? scheduler.getGraph(b, graphId, false) : compactGraph
       p.raw.write('data: ' + JSON.stringify(payloadGraph) + '\n\n')
       if (isTerminal) {
-        cleanup()
-        p.raw.end()
+        closeStream()
       }
     }
     const heartbeat = setInterval(() => {
@@ -1578,6 +1668,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       }
       p.raw.write(': ping\n\n')
     }, 15000)
+    activeSseClosers.add(closeStream)
     scheduler.events.on(eventKey, send)
     p.raw.on('close', cleanup)
     send()
@@ -1777,6 +1868,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   }
   app.addHook('onClose', async () => {
     for (const closeStream of [...activeRuntimeStreams]) closeStream()
+    for (const closeStream of [...activeSseClosers]) closeStream()
     externalHub.close()
     organizer.close()
     for (const controller of jobs.controller.values()) controller.abort()

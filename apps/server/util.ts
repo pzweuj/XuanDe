@@ -1,8 +1,27 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
+
+declare const __XUANDE_APP_VERSION__: string | undefined
+
+function resolveAppVersion(): string {
+  if (typeof __XUANDE_APP_VERSION__ === 'string' && __XUANDE_APP_VERSION__) {
+    return __XUANDE_APP_VERSION__
+  }
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+      version?: string
+    }
+    if (pkg.version) return pkg.version
+  } catch {
+    // ignore
+  }
+  return '2.7.0'
+}
+
+export const APP_VERSION = resolveAppVersion()
 
 export const id = randomUUID
 export const uid = z.string().uuid()
@@ -22,8 +41,17 @@ export function fail(code: number, message: string): never {
 export function atomic(path: string, content: string | Buffer) {
   mkdirSync(dirname(path), { recursive: true })
   const temp = path + '.' + id() + '.tmp'
-  writeFileSync(temp, content, { mode: 0o600, flush: true })
-  renameSync(temp, path)
+  try {
+    writeFileSync(temp, content, { mode: 0o600, flush: true })
+    renameSync(temp, path)
+  } catch (err) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err
+  }
 }
 export const read = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : '')
 export function openDb(path: string) {
@@ -42,15 +70,44 @@ export function closeDb(db: DatabaseSync) {
   }
   db.close()
 }
+const txDepth = new WeakMap<DatabaseSync, number>()
+
 export function transaction<T>(db: DatabaseSync, action: () => T): T {
+  const depth = txDepth.get(db) ?? 0
+  if (depth > 0) {
+    const sp = `sp_${depth}_${Math.random().toString(36).slice(2, 8)}`
+    db.exec(`SAVEPOINT ${sp}`)
+    txDepth.set(db, depth + 1)
+    try {
+      const value = action()
+      db.exec(`RELEASE SAVEPOINT ${sp}`)
+      return value
+    } catch (error) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`)
+      } catch {
+        // ignore rollback cleanup errors
+      }
+      throw error
+    } finally {
+      txDepth.set(db, depth)
+    }
+  }
   db.exec('BEGIN IMMEDIATE')
+  txDepth.set(db, 1)
   try {
     const value = action()
     db.exec('COMMIT')
     return value
   } catch (error) {
-    db.exec('ROLLBACK')
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // ignore rollback errors
+    }
     throw error
+  } finally {
+    txDepth.set(db, 0)
   }
 }
 export function migrate(db: DatabaseSync, migrations: string[]) {
@@ -91,6 +148,18 @@ function sanitizeLlmJson(raw: string): string {
         escaped += ch
       }
     } else {
+      if (ch === '/' && raw[i + 1] === '/') {
+        i += 2
+        while (i < raw.length && raw[i] !== '\n') i++
+        if (i < raw.length) escaped += '\n'
+        continue
+      }
+      if (ch === '/' && raw[i + 1] === '*') {
+        i += 2
+        while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++
+        i++
+        continue
+      }
       if (ch === '"') inStr = true
       escaped += ch
     }
@@ -140,10 +209,17 @@ function stripOuterFence(s: string): string {
 }
 
 export function jsonResult(text: string): unknown {
-  const cleaned = text
+  const withoutClosedThink = text
     .replace(/^\uFEFF/, '')
     .replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '')
     .trim()
+  let cleaned = withoutClosedThink
+  if (/<(?:think|thought)>/i.test(cleaned)) {
+    const truncated = cleaned.replace(/<(?:think|thought)>[\s\S]*$/gi, '').trim()
+    cleaned = /[{\[]/.test(truncated)
+      ? truncated
+      : cleaned.replace(/<\/?(?:think|thought)>/gi, '').trim()
+  }
 
   const directCandidates = new Set<string>([stripOuterFence(cleaned), cleaned])
   // Also handle prose followed by a single ```json ... ``` block (greedy to last closing fence)
@@ -166,6 +242,9 @@ export function jsonResult(text: string): unknown {
   // Scan all balanced top-level {...} or [...] blocks and return the largest valid JSON structure.
   let best: { value: unknown; length: number } | null = null
   let hasUnclosed = false
+  const firstOpenIdx = cleaned.search(/[{\[]/)
+  const firstOpenChar = firstOpenIdx >= 0 ? cleaned[firstOpenIdx] : ''
+  let firstOpenUnclosed = false
   for (let start = 0; start < cleaned.length; start++) {
     const open = cleaned[start]
     if (open !== '{' && open !== '[') continue
@@ -194,6 +273,7 @@ export function jsonResult(text: string): unknown {
     }
     if (matchedEnd < 0) {
       hasUnclosed = true
+      if (start === firstOpenIdx) firstOpenUnclosed = true
       continue
     }
     const len = matchedEnd - start + 1
@@ -207,6 +287,11 @@ export function jsonResult(text: string): unknown {
     }
   }
 
+  // If the outermost array `[...` was truncated mid-stream, do NOT silently return a single inner `{...}` item;
+  // signal truncation so callers can trigger truncation recovery instead of failing schema validation.
+  if (firstOpenUnclosed && firstOpenChar === '[' && best && !Array.isArray(best.value)) {
+    throw new SyntaxError('模型返回内容不是有效的 JSON 结构（JSON 数组未闭合，疑似输出被截断）')
+  }
   if (best) return best.value
   if (hasUnclosed) {
     throw new SyntaxError('模型返回内容不是有效的 JSON 结构（JSON 未闭合，疑似输出被截断）')

@@ -99,7 +99,10 @@ async function poll() {
 function startPolling(immediate = true) {
   stopPolling()
   if (immediate) void poll()
-  pollTimer = setInterval(() => void poll(), 1200)
+  pollTimer = setInterval(() => {
+    if (document.hidden) return
+    void poll()
+  }, 1200)
 }
 
 async function loadActiveBatch() {

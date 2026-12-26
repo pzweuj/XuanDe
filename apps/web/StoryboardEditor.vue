@@ -166,9 +166,21 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
 })
 
+async function flushPendingSaves(keepalive = false) {
+  clearTimers()
+  const tasks: Promise<unknown>[] = []
+  if (outlineDirty.value && !outlineSaving.value && !outlineSyncRunning.value && props.bookId && props.chapterId) {
+    tasks.push(saveOutline(true, keepalive))
+  }
+  if (dirty.value && !saving.value && !storyboardSyncRunning.value && props.bookId && props.chapterId) {
+    tasks.push(saveStoryboard(true, keepalive))
+  }
+  if (tasks.length) await Promise.allSettled(tasks)
+}
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
-  clearTimers()
+  void flushPendingSaves(true)
   clearSyncSubscriptions()
 })
 
@@ -362,6 +374,8 @@ watch(
 
 defineExpose({
   reload: () => loadChapterData(true),
+  flush: () => flushPendingSaves(false),
+  hasUnsaved: () => outlineDirty.value || dirty.value,
 })
 
 const mustHitCount = computed(() => beats.value.filter((b) => b.priority === 'must_hit').length)
@@ -405,7 +419,7 @@ function onDrop(targetIdx: number) {
   scheduleStoryboardSave()
 }
 
-async function saveOutline(silent = false) {
+async function saveOutline(silent = false, keepalive = false) {
   if (!outlineDirty.value || outlineSaving.value || outlineSyncRunning.value) return
   if (outlineTimer !== undefined) {
     window.clearTimeout(outlineTimer)
@@ -418,6 +432,7 @@ async function saveOutline(silent = false) {
       `/books/${props.bookId}/chapters/${props.chapterId}/outline`,
       'PUT',
       { text: outlineText.value, version: outlineVersion.value },
+      { keepalive },
     )
     outlineVersion.value = res.version
     outlineDirty.value = false
@@ -430,7 +445,7 @@ async function saveOutline(silent = false) {
   }
 }
 
-async function saveStoryboard(silent = false) {
+async function saveStoryboard(silent = false, keepalive = false) {
   if (saving.value || storyboardSyncRunning.value) return
   if (sbTimer !== undefined) {
     window.clearTimeout(sbTimer)
@@ -453,6 +468,7 @@ async function saveStoryboard(silent = false) {
         chapterIntent: chapterIntent.value,
         storyboards: cleanedBeats,
       },
+      { keepalive },
     )
     if (!silent) {
       beats.value = saved.storyboards.map((b) => ({ ...b }))

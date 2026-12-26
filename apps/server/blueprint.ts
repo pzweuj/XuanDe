@@ -6,7 +6,7 @@ import { roleMaxTokens, roleTemperatures, runAgent, systemText } from './runtime
 import type { WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import type { Book } from './storage.js'
-import { atomic, fail, jsonResult, label, prose, runParallelFailFast, uid } from './util.js'
+import { atomic, fail, id, jsonResult, label, prose, runParallelFailFast, uid } from './util.js'
 
 export const blueprintGenerateSchema = z.object({
   masterOutline: prose.refine((s) => s.trim().length > 0, '请提供故事总大纲'),
@@ -181,9 +181,51 @@ export class BlueprintService {
         usage: res.usage,
         outputChars: outputChars || res.text.length,
       })
+      try {
+        book.db
+          .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
+          .run(
+            ctx?.graphId ?? id(),
+            role,
+            JSON.stringify({
+              model: cfg.model,
+              protocol: cfg.protocol,
+              thinkingLevel,
+              nodeKey: ctx?.nodeKey ?? role,
+              status: 'done',
+              usage: res.usage ?? null,
+            }),
+            sys.slice(0, 4000),
+            msg.slice(0, 12000),
+            '[]',
+          )
+      } catch {
+        // non-fatal audit logging failure
+      }
       return res.data
     } catch (err) {
       const errObj = err instanceof Error ? err : new Error(String(err))
+      try {
+        book.db
+          .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
+          .run(
+            ctx?.graphId ?? id(),
+            role,
+            JSON.stringify({
+              model: cfg.model,
+              protocol: cfg.protocol,
+              thinkingLevel,
+              nodeKey: ctx?.nodeKey ?? role,
+              status: 'failed',
+              error: errObj.message.slice(0, 2000),
+            }),
+            sys.slice(0, 4000),
+            msg.slice(0, 12000),
+            '[]',
+          )
+      } catch {
+        // ignore
+      }
       const abortMsg =
         signal.aborted && signal.reason instanceof Error && signal.reason.message
           ? signal.reason.message
@@ -196,6 +238,10 @@ export class BlueprintService {
   }
 
   startBlueprint(book: Book, input: BlueprintGenerateInput): { graphId: string; done: Promise<void> } {
+    // Validate required role bindings before mutating outline.md / style.md
+    this.settings.profile('chief')
+    if (input.generateOutlines) this.settings.profile('planner')
+
     // Persist master outline & optional metadata immediately
     atomic(join(book.root, 'planning', 'outline.md'), input.masterOutline)
     if (input.style !== undefined && input.style.trim()) {
@@ -401,12 +447,14 @@ export class BlueprintService {
                 )
 
                 const writtenInBatch: Array<{ title: string; outline: string }> = []
+                const allowPositionalFallback = parsed.length === targets.length
+                const normTitle = (s: string) => s.replace(/\s+/g, '').trim()
                 for (let idx = 0; idx < targets.length; idx++) {
                   const target = targets[idx]
                   const matched =
                     parsed.find((p) => p.chapterId === target.id) ??
-                    parsed.find((p) => p.title && p.title.trim() === target.title.trim()) ??
-                    parsed[idx]
+                    parsed.find((p) => p.title && normTitle(p.title) === normTitle(target.title)) ??
+                    (allowPositionalFallback ? parsed[idx] : undefined)
                   if (matched?.outline?.trim()) {
                     book.saveOutlineUnchecked(target.id, matched.outline.trim())
                     generatedCount++
@@ -557,12 +605,14 @@ export class BlueprintService {
           )
 
           const written: Array<{ title: string; outline: string }> = []
+          const allowPositionalFallback = parsed.length === targets.length
+          const normTitle = (s: string) => s.replace(/\s+/g, '').trim()
           for (let i = 0; i < targets.length; i++) {
             const ch = targets[i]
             const matched =
               parsed.find((p) => p.chapterId === ch.id) ??
-              parsed.find((p) => p.title && p.title.trim() === ch.title.trim()) ??
-              parsed[i]
+              parsed.find((p) => p.title && normTitle(p.title) === normTitle(ch.title)) ??
+              (allowPositionalFallback ? parsed[i] : undefined)
             if (matched?.outline?.trim()) {
               book.saveOutlineUnchecked(ch.id, matched.outline.trim())
               generated++

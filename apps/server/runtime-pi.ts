@@ -10,6 +10,7 @@ import {
   DEFAULT_THINKING_LEVEL,
   DEFAULT_TIMEOUT_SEC,
   EXTERNAL_HUB,
+  isValidHttpApiUrl,
   type ModelConfig,
   type Role,
   type ThinkingLevel,
@@ -20,6 +21,33 @@ import type {
   ExternalToolDef,
 } from './external-models.js'
 import { instructions } from './role-prompts.js'
+
+const sharedHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 32,
+})
+const sharedHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 32,
+})
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms))
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 function shouldBypassProxy(hostname: string, noProxy: string): boolean {
   if (!noProxy.trim()) return false
@@ -131,6 +159,7 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
           method,
           headers: reqHeaders,
           timeout: idleTimeoutMs,
+          agent: url.protocol === 'https:' ? sharedHttpsAgent : sharedHttpAgent,
         },
         (res) => {
           activeRes = res
@@ -145,6 +174,10 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
             cleanup()
             settled = true
             const nextUrl = new URL(location, url)
+            if (!isValidHttpApiUrl(nextUrl.toString(), true)) {
+              reject(new Error('网关重定向目标不被允许：' + nextUrl.origin))
+              return
+            }
             const keepMethod = status === 307 || status === 308
             const nextMethod = keepMethod ? method : status === 303 || method === 'POST' ? 'GET' : method
             const nextBody = nextMethod === 'GET' || nextMethod === 'HEAD' ? undefined : bodyBuf
@@ -375,6 +408,8 @@ export interface RunAgentOptions<T = string> {
   allowRetryWithTools?: boolean
   shouldStopAfterTools?: () => boolean
   retryBackoffMs?: number[]
+  /** Optional prior conversation turns (user/assistant) for native multi-turn Prefix Caching. */
+  historyMessages?: Array<{ role: 'user' | 'assistant'; content: string }>
   onToolEvent?: (evt: {
     phase: 'start' | 'end'
     toolName: string
@@ -578,12 +613,34 @@ export async function runAgent<T = string>(
     })
   }
 
+  const initialHistoryMessages = (options.historyMessages ?? []).map((m) =>
+    m.role === 'user'
+      ? { role: 'user' as const, content: m.content, timestamp: Date.now() }
+      : {
+          role: 'assistant' as const,
+          content: [{ type: 'text' as const, text: m.content }],
+          api: config.protocol === 'chat' ? 'openai-completions' : 'openai-responses',
+          provider: 'openai',
+          model: config.model,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop' as const,
+          timestamp: Date.now(),
+        },
+  )
+
   const agent = new Agent({
     initialState: {
       systemPrompt: system,
       model: config.protocol === 'chat' ? cm : rm,
       tools,
-      messages: [],
+      messages: initialHistoryMessages as any,
     },
     sessionId: options.sessionId,
     streamFn: (_model, context, reqOptions) => {
@@ -612,11 +669,14 @@ export async function runAgent<T = string>(
     },
   })
 
+  let inInlineThink = false
+
   agent.subscribe((event) => {
     if (event.type === 'turn_start') {
       turnText = ''
       lastStopReason = ''
       hadThinking = false
+      inInlineThink = false
       turnThinkingChars = 0
       turnOutputChars = 0
       turnToolCalled = false
@@ -629,8 +689,32 @@ export async function runAgent<T = string>(
     ) {
       const delta = event.assistantMessageEvent.delta
       turnText += delta
+      if (/<(?:think|thought)>/i.test(delta)) inInlineThink = true
+      if (inInlineThink) {
+        hadThinking = true
+        thinkingChars += delta.length
+        turnThinkingChars += delta.length
+        thinkingBuf = (thinkingBuf + delta).slice(-400)
+        if (/<\/(?:think|thought)>/i.test(delta)) inInlineThink = false
+        const thinkingCap = options.maxThinkingChars
+          ? Math.round(options.maxThinkingChars * (thinkingOverflowCount > 0 ? 1.5 : 1))
+          : 0
+        if (
+          thinkingCap > 0 &&
+          !thinkingOverflowTriggered &&
+          turnThinkingChars >= thinkingCap &&
+          turnOutputChars === 0 &&
+          !turnToolCalled &&
+          !repairing
+        ) {
+          thinkingOverflowTriggered = true
+          agent.abort()
+        }
+        emitProgress('thinking')
+        return
+      }
       outputChars += delta.length
-      turnOutputChars += delta.length
+      if (delta.trim().length > 0) turnOutputChars += delta.length
       if (!repairing) options.delta?.(delta)
       if (!loggedStreaming) {
         loggedStreaming = true
@@ -965,7 +1049,7 @@ export async function runAgent<T = string>(
         })
         resetAgentSession()
         currentPrompt = nextResetPrompt()
-        await new Promise((r) => setTimeout(r, backoffMs))
+        await sleepWithSignal(backoffMs, bounded)
         if (bounded.aborted) break
         continue
       }
@@ -1095,7 +1179,7 @@ export async function runAgent<T = string>(
             : '') +
           '请严格仅输出一个完整闭合的合法纯 JSON，禁止使用 ```json 代码块，禁止附带任何解释文字，确保字符串内换行已转义为 \\n 且无尾逗号。'
 
-        if (wasTruncated || repairPass === 2) {
+        if (wasTruncated || repairPass === 2 || prevLen > 4000) {
           const prevStop = lastStopReason
           activeThinking = 'off'
           syncAgentModel()
@@ -1105,7 +1189,9 @@ export async function runAgent<T = string>(
             kind: 'repair',
             text: wasTruncated
               ? `输出已达长度上限被截断（${prevLen} 字 / stop=${prevStop || 'unknown'}），已关闭思考并精简重试（第 ${repairPass}/2 次）`
-              : `首次自修复仍未通过，已切换纯净模式重新生成合法 JSON（第 ${repairPass}/2 次）`,
+              : prevLen > 4000 && repairPass === 1
+                ? `损坏输出过长（${prevLen} 字），已切换纯净重置模式重新生成合法 JSON（第 ${repairPass}/2 次）`
+                : `首次自修复仍未通过，已切换纯净模式重新生成合法 JSON（第 ${repairPass}/2 次）`,
           })
           await runPromptWithRetry(cleanRetryPrompt, {
             resetFallbackPrompt: cleanRetryPrompt,
@@ -1205,7 +1291,10 @@ async function runExternalAgent<T = string>(
     text: `发起${modeLabel}调用 · ${config.model}（上限 ${maxTokens} tok · 超时 ${timeoutSec}s）`,
   })
 
-  const messages: ExternalMessage[] = [{ role: 'user', content: input }]
+  const messages: ExternalMessage[] = [
+    ...(options.historyMessages ?? []).map((m) => ({ role: m.role, content: m.content })),
+    { role: 'user', content: input },
+  ]
   let activeTools = [...tools]
   let turnText = ''
 

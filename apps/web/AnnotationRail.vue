@@ -770,20 +770,40 @@ function onGraphFailed(g: WorkflowGraph) {
           </div>
 
           <div class="v2-ar-filters" role="tablist" aria-label="批注来源过滤">
-            <button type="button" :class="{ active: filter === 'all' }" @click="setFilter('all')">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="filter === 'all'"
+              :class="{ active: filter === 'all' }"
+              @click="setFilter('all')"
+            >
               全部 ({{ counts.all }})
             </button>
             <button
               type="button"
+              role="tab"
+              :aria-selected="filter === 'continuity'"
               :class="{ active: filter === 'continuity' }"
               @click="setFilter('continuity')"
             >
               🟠 连贯 ({{ counts.continuity }})
             </button>
-            <button type="button" :class="{ active: filter === 'editor' }" @click="setFilter('editor')">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="filter === 'editor'"
+              :class="{ active: filter === 'editor' }"
+              @click="setFilter('editor')"
+            >
               🟣 文学 ({{ counts.editor }})
             </button>
-            <button type="button" :class="{ active: filter === 'author' }" @click="setFilter('author')">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="filter === 'author'"
+              :class="{ active: filter === 'author' }"
+              @click="setFilter('author')"
+            >
               🔵 我的 ({{ counts.author }})
             </button>
           </div>

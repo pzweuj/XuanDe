@@ -150,7 +150,11 @@ export class GatewaySemaphorePool {
       bucket = { active: 0, limit, waiters: [] }
       this.buckets.set(key, bucket)
     } else {
+      const raised = limit > bucket.limit
       bucket.limit = limit
+      if (raised && bucket.active < bucket.limit && bucket.waiters.length > 0) {
+        this.pump(key, bucket)
+      }
     }
 
     const makeRelease = (b: SemaphoreBucket) => {
@@ -402,34 +406,50 @@ export class WorkflowScheduler {
     cid: string,
     signal?: AbortSignal,
     onWait?: (waitingChapters: string[]) => void,
+    options?: { throwOnFailedEarlier?: boolean },
   ): Promise<string[]> {
     signal?.throwIfAborted()
     const earlier = book.earlier(cid)
-    const waiting: Array<{ title: string; promise: Promise<void> }> = []
+    const waiting: Array<{ id: string; title: string; promise: Promise<void> }> = []
     for (const ch of earlier) {
       const p = this.archivePromises.get(this.archiveKey(book.bookId, ch.id))
-      if (p) waiting.push({ title: ch.title, promise: p })
+      if (p) waiting.push({ id: ch.id, title: ch.title, promise: p })
     }
     if (!waiting.length) return []
     const titles = waiting.map((w) => w.title)
     onWait?.(titles)
     if (signal) {
-      await Promise.race([
-        Promise.all(waiting.map((w) => w.promise)),
-        new Promise<never>((_, reject) => {
-          if (signal.aborted) {
-            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-            return
-          }
-          signal.addEventListener(
-            'abort',
-            () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError')),
-            { once: true },
-          )
-        }),
-      ])
+      let onAbort: (() => void) | null = null
+      try {
+        await Promise.race([
+          Promise.all(waiting.map((w) => w.promise)),
+          new Promise<never>((_, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+              return
+            }
+            onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            signal.addEventListener('abort', onAbort, { once: true })
+          }),
+        ])
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort)
+      }
     } else {
       await Promise.all(waiting.map((w) => w.promise))
+    }
+    if (options?.throwOnFailedEarlier) {
+      const notReady = waiting.filter((w) => {
+        try {
+          const ch = book.chapter(w.id)
+          return Boolean(ch.revision) && ch.archive !== 'ready'
+        } catch {
+          return false
+        }
+      })
+      if (notReady.length) {
+        throw new Error(`前章归档未完成或失败（${notReady.map((x) => x.title).join('、')}），已中止当前操作以防止正史断链`)
+      }
     }
     return titles
   }

@@ -99,22 +99,9 @@ function myersDiff(a: string[], b: string[], maxD: number): DiffSegment[] | null
   return rev
 }
 
-export function diffText(oldText: string, newText: string): {
-  segments: DiffSegment[]
-  added: number
-  removed: number
-} {
-  if (oldText === newText) {
-    return {
-      segments: oldText ? [{ type: 'same', text: oldText }] : [],
-      added: 0,
-      removed: 0,
-    }
-  }
+function diffTokensBounded(oldText: string, newText: string, maxD = 1800): DiffSegment[] {
   const a = tokenize(oldText)
   const b = tokenize(newText)
-
-  // Trim shared prefix and suffix to keep edit search small even on long chapters.
   let prefix = 0
   while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++
   let suffix = 0
@@ -122,19 +109,19 @@ export function diffText(oldText: string, newText: string): {
     suffix < a.length - prefix &&
     suffix < b.length - prefix &&
     a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  )
+  ) {
     suffix++
+  }
 
   const midA = a.slice(prefix, a.length - suffix)
   const midB = b.slice(prefix, b.length - suffix)
   const parts: DiffSegment[] = []
   if (prefix) parts.push({ type: 'same', text: a.slice(0, prefix).join('') })
 
-  const tokenResult = myersDiff(midA, midB, 1800)
+  const tokenResult = myersDiff(midA, midB, maxD)
   if (tokenResult) {
     parts.push(...tokenResult)
   } else {
-    // Fall back to line-level Myers diff when the chapter was almost completely rewritten.
     const la = midA.join('').split('\n').map((line, i, arr) => (i < arr.length - 1 ? line + '\n' : line))
     const lb = midB.join('').split('\n').map((line, i, arr) => (i < arr.length - 1 ? line + '\n' : line))
     const lineResult = myersDiff(la, lb, 1000)
@@ -147,6 +134,57 @@ export function diffText(oldText: string, newText: string): {
   }
 
   if (suffix) parts.push({ type: 'same', text: a.slice(a.length - suffix).join('') })
+  return parts
+}
+
+function splitParagraphChunks(text: string): string[] {
+  if (!text) return []
+  const lines = text.split('\n')
+  return lines.map((line, i) => (i < lines.length - 1 ? line + '\n' : line))
+}
+
+export function diffText(oldText: string, newText: string): {
+  segments: DiffSegment[]
+  added: number
+  removed: number
+} {
+  if (oldText === newText) {
+    return {
+      segments: oldText ? [{ type: 'same', text: oldText }] : [],
+      added: 0,
+      removed: 0,
+    }
+  }
+
+  let parts: DiffSegment[]
+  // Two-stage paragraph -> token diff for long chapters (> 5000 chars) to avoid O(ND) memory spikes on main thread
+  if (oldText.length + newText.length > 5000) {
+    const pa = splitParagraphChunks(oldText)
+    const pb = splitParagraphChunks(newText)
+    const paraDiff = myersDiff(pa, pb, 1200)
+    if (paraDiff) {
+      const mergedParas = merge(paraDiff)
+      parts = []
+      for (let i = 0; i < mergedParas.length; i++) {
+        const cur = mergedParas[i]
+        const next = mergedParas[i + 1]
+        if (cur.type === 'del' && next?.type === 'add') {
+          parts.push(...diffTokensBounded(cur.text, next.text, 900))
+          i++
+        } else if (cur.type === 'add' && next?.type === 'del') {
+          parts.push(...diffTokensBounded(next.text, cur.text, 900))
+          i++
+        } else {
+          parts.push(cur)
+        }
+      }
+    } else {
+      parts = diffTokensBounded(oldText, newText, 1200)
+    }
+  } else {
+    parts = diffTokensBounded(oldText, newText, 1800)
+  }
+
   const segments = merge(parts)
   let added = 0
   let removed = 0

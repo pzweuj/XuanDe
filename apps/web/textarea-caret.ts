@@ -46,6 +46,9 @@ export interface TextareaRangeMetrics {
 }
 
 let cachedMirror: HTMLDivElement | null = null
+let cachedStyleKey = ''
+let cachedLineHeight = 32
+let cachedBorderTop = 0
 
 function getMirror(): HTMLDivElement {
   if (!cachedMirror) {
@@ -67,30 +70,29 @@ function getMirror(): HTMLDivElement {
 
 function prepareMirror(el: HTMLTextAreaElement): {
   mirror: HTMLDivElement
-  style: CSSStyleDeclaration
   lineHeight: number
   borderTop: number
 } {
-  const style = window.getComputedStyle(el)
   const mirror = getMirror()
-
-  for (const prop of MIRROR_PROPS) {
-    mirror.style[prop] = style[prop]
+  const key = `${el.clientWidth}:${el.style.fontSize}:${el.className}:${document.documentElement.dataset.theme ?? ''}`
+  if (key !== cachedStyleKey) {
+    const style = window.getComputedStyle(el)
+    for (const prop of MIRROR_PROPS) {
+      mirror.style[prop] = style[prop]
+    }
+    const borderX =
+      (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0)
+    cachedBorderTop = parseFloat(style.borderTopWidth) || 0
+    mirror.style.width = `${el.clientWidth + borderX}px`
+    mirror.style.height = 'auto'
+    mirror.style.overflowX = 'hidden'
+    mirror.style.overflowY = 'hidden'
+    mirror.style.scrollbarGutter = 'auto'
+    cachedLineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.8 || 32
+    cachedStyleKey = key
   }
-  // Match exact clientWidth (which already excludes the textarea's scrollbar),
-  // so disable scrollbars/gutter on the mirror to avoid subtracting scrollbar width twice.
-  const borderX =
-    (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0)
-  const borderTop = parseFloat(style.borderTopWidth) || 0
-  mirror.style.width = `${el.clientWidth + borderX}px`
-  mirror.style.height = 'auto'
-  mirror.style.overflowX = 'hidden'
-  mirror.style.overflowY = 'hidden'
-  mirror.style.scrollbarGutter = 'auto'
   mirror.textContent = ''
-
-  const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.8 || 32
-  return { mirror, style, lineHeight, borderTop }
+  return { mirror, lineHeight: cachedLineHeight, borderTop: cachedBorderTop }
 }
 
 /**
@@ -111,8 +113,8 @@ export function getTextareaRangeMetrics(
   const before = document.createTextNode(value.slice(0, clampedStart))
   const rangeSpan = document.createElement('span')
   rangeSpan.textContent = clampedEnd > clampedStart ? value.slice(clampedStart, clampedEnd) : '\u200b'
-  const after = document.createTextNode(value.slice(clampedEnd))
-  mirror.append(before, rangeSpan, after)
+  // Trailing text after clampedEnd never affects [start, end) layout metrics; omitting it avoids reflowing the rest of long chapters.
+  mirror.append(before, rangeSpan)
 
   const mirrorRect = mirror.getBoundingClientRect()
   const contentOriginTop = mirrorRect.top + borderTop
@@ -149,9 +151,8 @@ export function getTextareaSelectionPosition(
   const selected = document.createTextNode(value.slice(start, end))
   const endMark = document.createElement('span')
   endMark.textContent = '\u200b'
-  const after = document.createTextNode(value.slice(end))
 
-  mirror.append(before, startMark, selected, endMark, after)
+  mirror.append(before, startMark, selected, endMark)
 
   const startTop = startMark.offsetTop - el.scrollTop
   const endTop = endMark.offsetTop - el.scrollTop

@@ -699,15 +699,31 @@ function computeSelectionGeometry(updateHandles = true): SelectionPosition | nul
     return null
   }
 
-  const rects: DOMRect[] = []
-  marks.forEach((m) => {
-    const list = m.getClientRects()
+  // O(1) boundary rect extraction: find first non-empty rect from start and last from end
+  // instead of collecting hundreds of DOMRects across 30+ selected paragraphs.
+  let first: DOMRect | null = null
+  for (let mi = 0; mi < marks.length && !first; mi++) {
+    const list = marks[mi].getClientRects()
     for (let i = 0; i < list.length; i++) {
       const r = list[i]
-      if (r.width > 0.5 && r.height > 0.5) rects.push(r)
+      if (r.width > 0.5 && r.height > 0.5) {
+        first = r
+        break
+      }
     }
-  })
-  if (!rects.length) {
+  }
+  let last: DOMRect | null = null
+  for (let mi = marks.length - 1; mi >= 0 && !last; mi--) {
+    const list = marks[mi].getClientRects()
+    for (let i = list.length - 1; i >= 0; i--) {
+      const r = list[i]
+      if (r.width > 0.5 && r.height > 0.5) {
+        last = r
+        break
+      }
+    }
+  }
+  if (!first || !last) {
     if (updateHandles) {
       startHandle.value = null
       endHandle.value = null
@@ -716,8 +732,6 @@ function computeSelectionGeometry(updateHandles = true): SelectionPosition | nul
   }
 
   const paneRect = pane.getBoundingClientRect()
-  const first = rects[0]
-  const last = rects[rects.length - 1]
 
   if (updateHandles) {
     const startTop = first.top - paneRect.top + pane.scrollTop
@@ -738,12 +752,8 @@ function computeSelectionGeometry(updateHandles = true): SelectionPosition | nul
   const stage = pane.closest('.manuscript-stage') as HTMLElement | null
   const anchorRect = (stage ?? pane).getBoundingClientRect()
 
-  let minTop = Number.POSITIVE_INFINITY
-  let maxBottom = Number.NEGATIVE_INFINITY
-  for (const r of rects) {
-    if (r.top < minTop) minTop = r.top
-    if (r.bottom > maxBottom) maxBottom = r.bottom
-  }
+  const minTop = Math.min(first.top, last.top)
+  const maxBottom = Math.max(first.bottom, last.bottom)
 
   // Hide toolbar if the selection is scrolled completely out of the pane viewport
   if (maxBottom < paneRect.top || minTop > paneRect.bottom) {
@@ -1703,6 +1713,10 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
           height: startHandle.height + 'px',
         }"
         role="slider"
+        tabindex="0"
+        :aria-valuemin="0"
+        :aria-valuemax="text.length"
+        :aria-valuenow="selectionStart"
         aria-label="拖动调整选区起点"
         @pointerdown="onHandlePointerDown('start', $event)"
         @contextmenu.prevent
@@ -1718,6 +1732,10 @@ defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
           height: endHandle.height + 'px',
         }"
         role="slider"
+        tabindex="0"
+        :aria-valuemin="0"
+        :aria-valuemax="text.length"
+        :aria-valuenow="selectionEnd"
         aria-label="拖动调整选区终点"
         @pointerdown="onHandlePointerDown('end', $event)"
         @contextmenu.prevent

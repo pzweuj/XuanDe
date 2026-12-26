@@ -35,10 +35,23 @@ const ALLOWED_CHARACTER_KEYS = new Set([
  */
 const SPOILER_CLAUSE_PATTERNS: RegExp[] = [
   /[（(【\[](?:剧透|保密|幕后|秘密|绝密|后续反转|未来反转|隐藏真相|secret|spoiler)[^）)】\]]*[）)】\]]/gi,
-  /(?:注意|切记|记住)?[：:]?\s*(?:不要|切勿|严禁|不可|千万别|暂不|先不要|别)(?:提前)?(?:透露|泄露|揭晓|点破|写出|暴露|提及|明说)[^。！？；\n]*(?:身份|秘密|真相|反转|伏笔|幕后|卧底|凶手|结局|后续|以后|未来|其实|实为)[^。！？；\n]*[。！？；]?/g,
+  /(?:注意|切记|记住)?[：:]?\s*(?:不要|切勿|严禁|不可|千万别|暂不|先不要|别)(?:提前)?(?:透露|泄露|揭晓|点破|写出|暴露|明说)[^。！？；\n]*(?:真实身份|隐秘身份|卧底身份|幕后|卧底|真凶|结局|后续反转|以后|未来|其实|实为|伏笔|反转|读者)[^。！？；\n]*[。！？；]?/g,
   /(?:其实|实则|实际上)(?:他|她|此人|对方)?(?:是|乃|背后)[^。！？；\n]*(?:卧底|凶手|幕后|真凶|叛徒|皇子|遗孤)[^。！？；\n]*(?:但|不过|暂时)[^。！？；\n]*(?:不要|不能|不可|暂不)[^。！？；\n]*[。！？；]?/g,
+  /表面(?:上)?[^，。！？；\n]{2,40}(?:实则|其实是|暗中实为)[^。！？；\n]{4,80}[。！？；]?/g,
   /(?:为|以便)(?:后文|后续|将来|未来|第[一二三四五六七八九十百\d]+[卷章])[^。！？；\n]*(?:反转|揭晓|背叛|真相|伏笔)[^。！？；\n]*(?:做铺垫|埋线|埋下伏笔)[。！？；]?/g,
 ]
+
+function addSecretFragments(secrets: Set<string>, raw: string | undefined, minLen = 8) {
+  const trimmed = raw?.trim()
+  if (!trimmed) return
+  if (trimmed.length >= minLen) secrets.add(trimmed)
+  // Also split multi-sentence secret notes/backgrounds so partial paraphrased leakage is caught
+  const clauses = trimmed
+    .split(/[。！？；\n]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= Math.max(6, minLen))
+  for (const clause of clauses) secrets.add(clause)
+}
 
 export interface SanitizationResult<T> {
   value: T
@@ -56,31 +69,31 @@ export function collectBookSecrets(book: Book, cid?: string): string[] {
     try {
       const sb = book.storyboard(cid)
       for (const beat of sb.storyboards) {
-        const s = beat.secretNote?.trim()
-        if (s && s.length >= 6) secrets.add(s)
+        addSecretFragments(secrets, beat.secretNote, 6)
       }
     } catch {
       // chapter may not exist in synthetic tests
     }
   }
   for (const c of book.characters()) {
-    const bg = c.background?.trim()
-    if (bg && bg.length >= 8) secrets.add(bg)
+    addSecretFragments(secrets, c.background, 8)
     for (const cf of c.customFields ?? []) {
       if (cf.visibility === 'secret') {
-        const val = cf.value?.trim()
-        if (val && val.length >= 8) secrets.add(val)
+        addSecretFragments(secrets, cf.value, 8)
       }
     }
   }
   for (const l of book.lore()) {
     if (l.visibility === 'secret') {
       if (l.title.trim().length >= 4) secrets.add(l.title.trim())
-      if (l.summary.trim().length >= 8) secrets.add(l.summary.trim())
-      if (l.content.trim().length >= 12) secrets.add(l.content.trim())
+      for (const alias of l.aliases ?? []) {
+        if (alias.trim().length >= 4) secrets.add(alias.trim())
+      }
+      addSecretFragments(secrets, l.summary, 8)
+      addSecretFragments(secrets, l.content, 10)
     }
   }
-  return [...secrets]
+  return [...secrets].sort((a, b) => b.length - a.length)
 }
 
 export function sanitizeTextForWriter(
@@ -146,9 +159,18 @@ export function sanitizeSceneForWriter(
     if (res.value) visible.push(res.value)
   }
 
+  const topics: string[] = []
+  for (const item of scene.topics ?? []) {
+    const res = sanitizeTextForWriter(item, secretSnippets)
+    strippedCount += res.strippedCount
+    warnings.push(...res.warnings)
+    if (res.value) topics.push(res.value)
+  }
+
   const sanitized: Scene = {
     ...scene,
-    goal: goalRes.value || scene.goal.slice(0, 120),
+    goal: goalRes.value || '按本场人物与可见线索自然推进当前情节',
+    topics,
     visible,
     ...(toneRes.value ? { tone: toneRes.value } : {}),
   }

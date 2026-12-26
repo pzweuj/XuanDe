@@ -29,10 +29,14 @@ import {
   scenesSchema,
   storyboardBeatSchema,
 } from './story.js'
-import { atomic, fail, hash, id, label, prose, uid } from './util.js'
+import { APP_VERSION, atomic, fail, hash, id, label, prose, uid } from './util.js'
 import { taskSchema, type Jobs } from './workflows.js'
 
 const MCP_PROTOCOL_VERSION = '2025-03-26'
+const mcpDecisionContent = z.string().trim().min(1).max(2000)
+const mcpAnnotationIssue = z.string().trim().min(1).max(4000)
+const mcpChiefMessage = z.string().trim().min(1).max(12000)
+const MAX_JSONRPC_BATCH = 20
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2025-06-18', '2024-11-05'])
 
 export interface McpAppServices {
@@ -174,15 +178,15 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
       },
       handler: async (args) => {
         const b = getBook(args)
-        const onlyUnlock =
-          args.locked === false &&
-          args.title === undefined &&
-          args.synopsis === undefined &&
-          args.genre === undefined &&
-          args.targetWords === undefined &&
-          args.chapterTargetWords === undefined &&
-          args.chapterWordTolerance === undefined
-        if (!onlyUnlock && args.locked === undefined) assertUnlocked(b)
+        const hasOtherField =
+          args.title !== undefined ||
+          args.synopsis !== undefined ||
+          args.genre !== undefined ||
+          args.targetWords !== undefined ||
+          args.chapterTargetWords !== undefined ||
+          args.chapterWordTolerance !== undefined
+        const onlyUnlock = args.locked === false && !hasOtherField
+        if (!onlyUnlock && (hasOtherField || args.locked !== true)) assertUnlocked(b)
         if (args.title !== undefined) b.rename(label.parse(args.title))
         const meta = b.saveBookMeta({
           synopsis: typeof args.synopsis === 'string' ? args.synopsis : undefined,
@@ -987,7 +991,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             scope: z.enum(decisionScopes).parse(args.scope ?? 'book'),
             scopeId: typeof args.scopeId === 'string' ? args.scopeId : '',
             category: z.enum(decisionCategories).parse(args.category ?? 'constraint'),
-            content: label.parse(args.content),
+            content: mcpDecisionContent.parse(args.content),
           })
         }
         if (action === 'update') {
@@ -1173,7 +1177,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             endOffset,
             severity: (args.severity as 'critical' | 'major' | 'minor') ?? 'major',
             type: String(args.type ?? '作者批注'),
-            issue: label.parse(args.issue),
+            issue: mcpAnnotationIssue.parse(args.issue),
             suggestion: String(args.suggestion ?? ''),
             status: 'open',
           })
@@ -1374,7 +1378,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           const chId = g.chapter || uid.parse(args.chapterId)
           const ch = b.chapter(chId)
           const draft = b.draft(ch)
-          const revisedText = String(g.summary?.revisedText ?? '')
+          const revisedText = String(g.summary?.text ?? g.summary?.revisedText ?? '')
           if (!revisedText) fail(400, '该工作流没有可应用的修订正文')
           const appliedIds = Array.isArray(g.summary?.appliedAnnotationIds)
             ? g.summary.appliedAnnotationIds.map(String)
@@ -1416,7 +1420,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         const scopeId = scope === 'chapter' ? uid.parse(args.chapterId) : ''
         return orchestrator.chatWithChief(
           b,
-          { scope, scopeId, message: label.parse(args.message) },
+          { scope, scopeId, message: mcpChiefMessage.parse(args.message) },
           AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
         )
       },
@@ -1494,7 +1498,10 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
       handler: async (args, ctx) => {
         const claimedBy = `${ctx.keyInfo.name} (${ctx.sessionId.slice(0, 8)})`
         if (typeof args.taskId === 'string' && args.taskId.trim()) {
-          const claimed = externalHub.claimMcpTask(args.taskId.trim(), claimedBy)
+          const claimed = externalHub.claimMcpTask(args.taskId.trim(), claimedBy, {
+            keyId: ctx.keyInfo.id,
+            sessionId: ctx.sessionId,
+          })
           if (!claimed) return { hasTask: false, message: '未找到或无法认领该任务' }
           return { hasTask: true, task: claimed }
         }
@@ -1502,6 +1509,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         const task = await externalHub.waitForMcpTask({
           target: typeof args.target === 'string' ? args.target : 'default',
           claimedBy,
+          keyId: ctx.keyInfo.id,
           sessionId: ctx.sessionId,
           waitMs,
           signal: ctx.signal,
@@ -1525,12 +1533,16 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         },
         required: ['taskId'],
       },
-      handler: async (args) => {
-        const ok = externalHub.reportMcpTaskProgress(String(args.taskId), {
-          delta: typeof args.delta === 'string' ? args.delta : undefined,
-          thinkingDelta: typeof args.thinkingDelta === 'string' ? args.thinkingDelta : undefined,
-          status: typeof args.status === 'string' ? args.status : undefined,
-        })
+      handler: async (args, ctx) => {
+        const ok = externalHub.reportMcpTaskProgress(
+          String(args.taskId),
+          {
+            delta: typeof args.delta === 'string' ? args.delta : undefined,
+            thinkingDelta: typeof args.thinkingDelta === 'string' ? args.thinkingDelta : undefined,
+            status: typeof args.status === 'string' ? args.status : undefined,
+          },
+          { keyId: ctx.keyInfo.id, sessionId: ctx.sessionId },
+        )
         return { ok }
       },
     },
@@ -1559,7 +1571,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         },
         required: ['taskId'],
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const toolCalls = Array.isArray(args.toolCalls)
           ? args.toolCalls.map((c: any) => ({
               name: String(c?.name ?? ''),
@@ -1569,11 +1581,15 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
               >,
             }))
           : undefined
-        return externalHub.submitMcpTaskResult(String(args.taskId), {
-          text: typeof args.text === 'string' ? args.text : undefined,
-          toolCalls,
-          error: typeof args.error === 'string' ? args.error : undefined,
-        })
+        return externalHub.submitMcpTaskResult(
+          String(args.taskId),
+          {
+            text: typeof args.text === 'string' ? args.text : undefined,
+            toolCalls,
+            error: typeof args.error === 'string' ? args.error : undefined,
+          },
+          { keyId: ctx.keyInfo.id, sessionId: ctx.sessionId },
+        )
       },
     },
   ]
@@ -1597,9 +1613,10 @@ const MCP_PROMPTS = [
   },
 ] as const
 
-export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = '2.6.3') {
+export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = APP_VERSION) {
   const tools = buildTools(svc)
   const toolMap = new Map(tools.map((t) => [t.name, t]))
+  const authFailures = new Map<string, { count: number; until: number }>()
 
   const setCorsHeaders = (reply: FastifyReply) => {
     reply.header('Cache-Control', 'no-store')
@@ -1613,9 +1630,26 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
   }
 
   const authenticate = (req: FastifyRequest, reply: FastifyReply) => {
+    const ip = req.ip || 'unknown'
+    const now = Date.now()
+    const failed = authFailures.get(ip)
+    if (failed && failed.until > now) {
+      reply.code(429).send({
+        jsonrpc: '2.0',
+        error: { code: -32002, message: 'Too many failed authentication attempts, try again later' },
+        id: null,
+      })
+      return null
+    }
     const rawKey = extractMcpKey(req)
     const keyInfo = svc.settings.authenticateMcpKey(rawKey)
     if (!keyInfo) {
+      const nextCount = (failed && failed.until > now - 60_000 ? failed.count : 0) + 1
+      authFailures.set(ip, {
+        count: nextCount,
+        until: nextCount >= 20 ? now + 60_000 : now,
+      })
+      if (authFailures.size > 500) authFailures.clear()
       reply.code(401).send({
         jsonrpc: '2.0',
         error: { code: -32001, message: 'Unauthorized: invalid or missing XuanDe MCP Key' },
@@ -1623,6 +1657,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       })
       return null
     }
+    if (failed) authFailures.delete(ip)
     return keyInfo
   }
 
@@ -1863,11 +1898,18 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     const rawSession = req.headers['mcp-session-id']
     let sessionId = typeof rawSession === 'string' && rawSession.trim() ? rawSession.trim() : ''
     if (sessionId) {
-      svc.externalHub.registerMcpSession({
+      const owned = svc.externalHub.registerMcpSession({
         sessionId,
         keyId: keyInfo.id,
         keyName: keyInfo.name,
       })
+      if (!owned) {
+        return reply.code(403).send({
+          jsonrpc: '2.0',
+          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
+          id: null,
+        })
+      }
       svc.externalHub.touchMcpSession(sessionId)
     }
 
@@ -1880,12 +1922,20 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       })
     }
 
+    const messages = Array.isArray(body) ? body : [body]
+    if (messages.length > MAX_JSONRPC_BATCH) {
+      return reply.code(400).send({
+        jsonrpc: '2.0',
+        error: { code: -32600, message: `JSON-RPC batch size exceeds limit (${MAX_JSONRPC_BATCH})` },
+        id: null,
+      })
+    }
+
     const ac = new AbortController()
     req.raw.on('close', () => {
       if (!reply.sent) ac.abort()
     })
 
-    const messages = Array.isArray(body) ? body : [body]
     const responses: Record<string, unknown>[] = []
     for (const item of messages) {
       if (!item || typeof item !== 'object') continue
@@ -1918,11 +1968,18 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     const sessionId =
       (typeof rawSession === 'string' && rawSession.trim()) || q.sessionId?.trim() || id()
 
-    svc.externalHub.registerMcpSession({
+    const owned = svc.externalHub.registerMcpSession({
       sessionId,
       keyId: keyInfo.id,
       keyName: keyInfo.name,
     })
+    if (!owned) {
+      return reply.code(403).send({
+        jsonrpc: '2.0',
+        error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
+        id: null,
+      })
+    }
 
     reply.hijack()
     reply.raw.writeHead(200, {
@@ -1962,7 +2019,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       reply.raw.write(': ping\n\n')
     }, 15_000)
 
-    svc.externalHub.attachMcpSse(sessionId, sendSse, closeSse)
+    svc.externalHub.attachMcpSse(sessionId, sendSse, closeSse, keyInfo.id)
     req.raw.on('close', cleanup)
   })
 
@@ -1972,7 +2029,15 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     if (!keyInfo) return
     const rawSession = req.headers['mcp-session-id']
     if (typeof rawSession === 'string' && rawSession.trim()) {
-      svc.externalHub.removeMcpSession(rawSession.trim())
+      const sid = rawSession.trim()
+      if (!svc.externalHub.isMcpSessionOwnedBy(sid, keyInfo.id)) {
+        return reply.code(403).send({
+          jsonrpc: '2.0',
+          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
+          id: null,
+        })
+      }
+      svc.externalHub.removeMcpSession(sid, keyInfo.id)
     }
     return reply.code(204).send()
   })

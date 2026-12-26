@@ -331,6 +331,24 @@ export class Book {
        CREATE INDEX search_order ON search_docs(seq);`,
       `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(kind UNINDEXED, id UNINDEXED, folded, tokenize='trigram');
        INSERT INTO search_fts(kind, id, folded) SELECT kind, id, folded FROM search_docs;`,
+      `CREATE INDEX IF NOT EXISTS idx_facts_chapter_rev_status ON facts(chapter, revision, status);
+       CREATE INDEX IF NOT EXISTS idx_facts_rev ON facts(revision);
+       CREATE INDEX IF NOT EXISTS idx_scene_spans_chapter_rev ON scene_spans(chapter, revision, start);
+       CREATE INDEX IF NOT EXISTS idx_runs_chapter_status ON runs(chapter, status);
+       CREATE INDEX IF NOT EXISTS idx_wf_graphs_status_created ON workflow_graphs(status, created);
+       DROP TABLE IF EXISTS search_fts;
+       CREATE VIRTUAL TABLE search_fts USING fts5(folded, content='search_docs', content_rowid='rowid', tokenize='trigram');
+       INSERT INTO search_fts(search_fts) VALUES('rebuild');
+       CREATE TRIGGER IF NOT EXISTS trg_search_docs_ai AFTER INSERT ON search_docs BEGIN
+         INSERT INTO search_fts(rowid, folded) VALUES (new.rowid, new.folded);
+       END;
+       CREATE TRIGGER IF NOT EXISTS trg_search_docs_ad AFTER DELETE ON search_docs BEGIN
+         INSERT INTO search_fts(search_fts, rowid, folded) VALUES ('delete', old.rowid, old.folded);
+       END;
+       CREATE TRIGGER IF NOT EXISTS trg_search_docs_au AFTER UPDATE OF folded ON search_docs BEGIN
+         INSERT INTO search_fts(search_fts, rowid, folded) VALUES ('delete', old.rowid, old.folded);
+         INSERT INTO search_fts(rowid, folded) VALUES (new.rowid, new.folded);
+       END;`,
     ])
     if (title && !this.db.prepare('SELECT title FROM info').get()) {
       this.db.prepare('INSERT INTO info VALUES(?)').run(title)
@@ -649,12 +667,17 @@ export class Book {
     this.manifest()
     return this.chapter(cid)
   }
-  deleteChapter(cid: string) {
-    const ch = this.chapter(cid)
+  private assertChapterIdle(ch: Chapter, prefix = '该章节') {
     const activeRun = this.db
       .prepare("SELECT id FROM runs WHERE chapter=? AND status IN ('queued','running') LIMIT 1")
       .get(ch.id)
-    if (activeRun) fail(409, '该章节有正在进行的任务，请先取消后再删除')
+    if (activeRun) fail(409, `${prefix}有正在进行的任务，请先取消后再删除`)
+    const activeGraph = this.db
+      .prepare("SELECT id FROM workflow_graphs WHERE chapter=? AND status IN ('queued','running') LIMIT 1")
+      .get(ch.id)
+    if (activeGraph) fail(409, `${prefix}有正在执行的工作流，请先取消后再删除`)
+  }
+  private deleteChapterCore(ch: Chapter): string[] {
     const manuscriptPath = this.path(ch)
     const draftPath = this.draftPath(ch.id)
     const outlinePath = join(this.root, 'planning', 'chapter-outlines', ch.id + '.md')
@@ -662,37 +685,46 @@ export class Book {
     const revs = this.db
       .prepare('SELECT id FROM revisions WHERE chapter=?')
       .all(ch.id) as { id: string }[]
-    transaction(this.db, () => {
-      this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM runs WHERE chapter=?)').run(ch.id)
-      this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
-      this.db.prepare('DELETE FROM workflow_nodes WHERE graph_id IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
-      this.db.prepare('DELETE FROM workflow_graphs WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM runs WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM dependencies WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM asset_proposals WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM annotations WHERE chapter=?').run(ch.id)
-      this.db.prepare("DELETE FROM editorial_decisions WHERE scope='chapter' AND scope_id=?").run(ch.id)
-      this.db.prepare("DELETE FROM chief_messages WHERE scope='chapter' AND scope_id=?").run(ch.id)
-      this.db.prepare('DELETE FROM facts WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM scene_spans WHERE chapter=?').run(ch.id)
-      this.db
-        .prepare('DELETE FROM time_overrides WHERE revision IN (SELECT id FROM revisions WHERE chapter=?)')
-        .run(ch.id)
-      this.db.prepare('DELETE FROM pending WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM revisions WHERE chapter=?').run(ch.id)
-      this.db.prepare('DELETE FROM chapters WHERE id=?').run(ch.id)
-      this.db.prepare("DELETE FROM book_meta WHERE key='lastChapterId' AND value=?").run(ch.id)
-      const rest = this.chapters()
-      rest.forEach((c, i) => this.db.prepare('UPDATE chapters SET position=? WHERE id=?').run(i + 1, c.id))
-      if (ch.revision) this.invalidate(ch.position)
-    })
-    for (const p of [
+    this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM runs WHERE chapter=?)').run(ch.id)
+    this.db.prepare('DELETE FROM calls WHERE run IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
+    this.db.prepare('DELETE FROM workflow_nodes WHERE graph_id IN (SELECT id FROM workflow_graphs WHERE chapter=?)').run(ch.id)
+    this.db.prepare('DELETE FROM workflow_graphs WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM runs WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM dependencies WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM asset_proposals WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM asset_audit_log WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM search_docs WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM annotations WHERE chapter=?').run(ch.id)
+    this.db.prepare("DELETE FROM editorial_decisions WHERE scope='chapter' AND scope_id=?").run(ch.id)
+    this.db.prepare("DELETE FROM chief_messages WHERE scope='chapter' AND scope_id=?").run(ch.id)
+    this.db.prepare('DELETE FROM facts WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM scene_spans WHERE chapter=?').run(ch.id)
+    this.db
+      .prepare('DELETE FROM time_overrides WHERE revision IN (SELECT id FROM revisions WHERE chapter=?)')
+      .run(ch.id)
+    this.db.prepare('DELETE FROM pending WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM revisions WHERE chapter=?').run(ch.id)
+    this.db.prepare('DELETE FROM chapters WHERE id=?').run(ch.id)
+    this.db.prepare("DELETE FROM book_meta WHERE key='lastChapterId' AND value=?").run(ch.id)
+    return [
       manuscriptPath,
       draftPath,
       outlinePath,
       storyboardPath,
       ...revs.map((r) => join(this.meta, 'revisions', r.id + '.md')),
-    ]) {
+    ]
+  }
+  deleteChapter(cid: string) {
+    const ch = this.chapter(cid)
+    this.assertChapterIdle(ch)
+    let filesToRemove: string[] = []
+    transaction(this.db, () => {
+      filesToRemove = this.deleteChapterCore(ch)
+      const rest = this.chapters()
+      rest.forEach((c, i) => this.db.prepare('UPDATE chapters SET position=? WHERE id=?').run(i + 1, c.id))
+      if (ch.revision) this.invalidate(ch.position)
+    })
+    for (const p of filesToRemove) {
       if (existsSync(p)) unlinkSync(p)
     }
     this.checked.delete(ch.id)
@@ -703,15 +735,32 @@ export class Book {
   deleteChapters(cids: string[]) {
     const unique = [...new Set(cids.map((c) => uid.parse(c)))]
     if (!unique.length) return { deleted: 0 }
-    for (const id of unique) {
-      const ch = this.chapter(id)
-      const activeRun = this.db
-        .prepare("SELECT id FROM runs WHERE chapter=? AND status IN ('queued','running') LIMIT 1")
-        .get(ch.id)
-      if (activeRun) fail(409, `章节「${ch.title}」有正在进行的任务，请先取消后再删除`)
+    const targets = unique.map((cid) => this.chapter(cid))
+    for (const ch of targets) {
+      this.assertChapterIdle(ch, `章节「${ch.title}」`)
     }
-    for (const id of unique) this.deleteChapter(id)
-    return { deleted: unique.length }
+    let earliestFinalized = Infinity
+    const filesToRemove: string[] = []
+    transaction(this.db, () => {
+      for (const ch of targets) {
+        if (ch.revision) earliestFinalized = Math.min(earliestFinalized, ch.position)
+        filesToRemove.push(...this.deleteChapterCore(ch))
+      }
+      const rest = this.chapters()
+      const updPos = this.db.prepare('UPDATE chapters SET position=? WHERE id=?')
+      rest.forEach((c, i) => updPos.run(i + 1, c.id))
+      if (Number.isFinite(earliestFinalized)) this.invalidate(earliestFinalized)
+    })
+    for (const p of filesToRemove) {
+      if (existsSync(p)) unlinkSync(p)
+    }
+    for (const ch of targets) {
+      this.checked.delete(ch.id)
+      this.draftWordCountCache.delete(ch.id)
+      this.outlinePresenceCache.delete(ch.id)
+    }
+    this.manifest()
+    return { deleted: targets.length }
   }
   deleteVolume(
     name: string,
@@ -737,10 +786,7 @@ export class Book {
     }
     const affected = this.chapters().filter((c) => c.volume === clean)
     for (const ch of affected) {
-      const activeRun = this.db
-        .prepare("SELECT id FROM runs WHERE chapter=? AND status IN ('queued','running') LIMIT 1")
-        .get(ch.id)
-      if (activeRun) fail(409, `该分卷下章节「${ch.title}」有正在进行的任务，请先取消后再删除`)
+      this.assertChapterIdle(ch, `该分卷下章节「${ch.title}」`)
     }
     let movedChapters = 0
     let deletedChapters = 0
@@ -759,10 +805,8 @@ export class Book {
           )
           .run(target, '')
       } else if (options.mode === 'delete_chapters') {
-        for (const ch of affected) {
-          this.deleteChapter(ch.id)
-          deletedChapters++
-        }
+        const res = this.deleteChapters(affected.map((c) => c.id))
+        deletedChapters = res.deleted
       } else {
         fail(409, `分卷「${clean}」下仍有 ${affected.length} 章，请选择转移章节或连带删除`)
       }
@@ -1595,8 +1639,8 @@ export class Book {
       const entry = { id: ch.id, chapter: ch.id, title: ch.title }
       index(
         { ...entry, kind: 'chapter', subtitle: ch.volume + ' · 正文' },
-        signature(this.draftPath(ch.id)) + '/' + ch.revision,
-        () => this.draft(ch).text,
+        signature(this.draftPath(ch.id)) + '/' + ch.revision + '/' + ch.volume + '/' + ch.title,
+        () => `${ch.volume} ${ch.title}\n${this.draft(ch).text}`,
       )
       const outline = join(this.root, 'planning', 'chapter-outlines', ch.id + '.md')
       index({ ...entry, kind: 'outline', subtitle: ch.volume + ' · 章节小纲' }, signature(outline), () => read(outline))
@@ -1665,8 +1709,6 @@ export class Book {
         section=excluded.section,body=excluded.body,folded=excluded.folded`)
       const move = this.db.prepare('UPDATE search_docs SET seq=?,title=?,subtitle=? WHERE kind=? AND id=?')
       const remove = this.db.prepare('DELETE FROM search_docs WHERE kind=? AND id=?')
-      const ftsDel = this.db.prepare('DELETE FROM search_fts WHERE kind=? AND id=?')
-      const ftsIns = this.db.prepare('INSERT INTO search_fts(kind,id,folded) VALUES(?,?,?)')
       transaction(this.db, () => {
         for (const item of toUpsert) {
           const { entry, signature: sig, seq: itemSeq, body, folded } = item
@@ -1682,48 +1724,57 @@ export class Book {
             body,
             folded,
           )
-          ftsDel.run(entry.kind, entry.id)
-          ftsIns.run(entry.kind, entry.id, folded)
         }
         for (const m of toMove) {
           move.run(m.seq, m.title, m.subtitle, m.kind, m.id)
         }
         for (const row of previous.values()) {
           remove.run(row.kind, row.id)
-          ftsDel.run(row.kind, row.id)
         }
       })
     }
 
+    // Support multi-term queries (space-separated AND) with FTS5 external-content BM25 ranking
+    const terms = needle.split(/\s+/).filter(Boolean)
+    const allFtsReady = terms.length > 0 && terms.every((t) => Array.from(t).length >= 3)
     let matchedRows: Record<string, unknown>[]
-    if (Array.from(needle).length >= 3) {
+    if (allFtsReady) {
       try {
-        const ftsExpr = '"' + needle.replaceAll('"', '""') + '"'
+        const ftsExpr = terms.map((t) => '"' + t.replaceAll('"', '""') + '"').join(' AND ')
         matchedRows = this.db
           .prepare(
             `SELECT d.* FROM search_fts f
-             JOIN search_docs d ON d.kind=f.kind AND d.id=f.id
+             JOIN search_docs d ON d.rowid=f.rowid
              WHERE f.folded MATCH ?
-             ORDER BY d.seq LIMIT 80`,
+             ORDER BY bm25(search_fts), d.seq LIMIT 80`,
           )
           .all(ftsExpr) as Record<string, unknown>[]
       } catch {
+        const where = terms.map(() => 'instr(folded,?)>0').join(' AND ')
         matchedRows = this.db
-          .prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80')
-          .all(needle) as Record<string, unknown>[]
+          .prepare(`SELECT * FROM search_docs WHERE ${where} ORDER BY seq LIMIT 80`)
+          .all(...terms) as Record<string, unknown>[]
       }
     } else {
+      const where = terms.map(() => 'instr(folded,?)>0').join(' AND ')
       matchedRows = this.db
-        .prepare('SELECT * FROM search_docs WHERE instr(folded,?)>0 ORDER BY seq LIMIT 80')
-        .all(needle) as Record<string, unknown>[]
+        .prepare(`SELECT * FROM search_docs WHERE ${where} ORDER BY seq LIMIT 80`)
+        .all(...terms) as Record<string, unknown>[]
     }
 
+    const firstTerm = terms[0] ?? needle
     return matchedRows.map((row) => {
       const body = String(row.body)
-      const idx = String(row.folded).indexOf(needle)
+      const folded = String(row.folded)
+      let idx = folded.indexOf(needle)
+      let matchLen = q.length
+      if (idx < 0) {
+        idx = folded.indexOf(firstTerm)
+        matchLen = firstTerm.length
+      }
       const safeIdx = idx >= 0 ? idx : 0
       const start = Math.max(0, safeIdx - 36)
-      const end = Math.min(body.length, safeIdx + q.length + 54)
+      const end = Math.min(body.length, safeIdx + matchLen + 54)
       return {
         type: row.kind as Kind,
         id: String(row.id),
@@ -1732,7 +1783,7 @@ export class Book {
         chapterId: row.chapter === null ? undefined : String(row.chapter),
         section: row.section === null ? undefined : String(row.section),
         snippet: (start ? '…' : '') + body.slice(start, end).replace(/\s+/g, ' ') + (end < body.length ? '…' : ''),
-        matchText: idx >= 0 ? body.slice(idx, idx + q.length) : q,
+        matchText: idx >= 0 ? body.slice(idx, idx + matchLen) : q,
       }
     })
   }
@@ -2262,6 +2313,23 @@ export class Book {
         (d.scope === 'chapter' && d.scopeId === ch.id),
     )
   }
+  getDecision(did: string): EditorialDecision | null {
+    const r = this.db
+      .prepare('SELECT * FROM editorial_decisions WHERE id=?')
+      .get(uid.parse(did)) as Record<string, unknown> | undefined
+    if (!r) return null
+    return {
+      id: String(r.id),
+      scope: String(r.scope) as EditorialDecision['scope'],
+      scopeId: String(r.scope_id),
+      category: String(r.category) as EditorialDecision['category'],
+      content: String(r.content),
+      status: String(r.status) as EditorialDecision['status'],
+      sourceRun: String(r.source_run),
+      created: Number(r.created),
+      updated: Number(r.updated),
+    }
+  }
   upsertDecision(input: {
     id?: string
     scope: 'book' | 'volume' | 'chapter'
@@ -2289,7 +2357,7 @@ export class Book {
         )
         .run(did, input.scope, scopeId, input.category, input.content, status, input.sourceRun ?? '', now, now)
     }
-    return this.decisions().find((d) => d.id === did)!
+    return this.getDecision(did)!
   }
   updateDecision(
     did: string,
@@ -2301,7 +2369,7 @@ export class Book {
       status: 'active' | 'superseded'
     }>,
   ): EditorialDecision {
-    const cur = this.decisions().find((d) => d.id === uid.parse(did))
+    const cur = this.getDecision(did)
     if (!cur) fail(404, '决议条目不存在')
     return this.upsertDecision({
       id: cur.id,
@@ -2646,6 +2714,7 @@ export class Book {
 export class Library {
   cache = new Map<string, Book>()
   private shelfCache = new Map<string, { sig: string; summary: Record<string, unknown> }>()
+  private pinned = new Map<string, number>()
   isBusy: (bid: string) => boolean = () => false
   constructor(
     readonly path: string,
@@ -2653,24 +2722,56 @@ export class Library {
   ) {
     mkdirSync(path, { recursive: true })
   }
+  pinBook(bid: string): () => void {
+    this.pinned.set(bid, (this.pinned.get(bid) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (this.pinned.get(bid) ?? 1) - 1
+      if (next <= 0) this.pinned.delete(bid)
+      else this.pinned.set(bid, next)
+    }
+  }
+  isPinned(bid: string): boolean {
+    return (this.pinned.get(bid) ?? 0) > 0
+  }
   private dirSig(p: string): string {
     const st = statSync(p, { bigint: true, throwIfNoEntry: false })
     return st ? `${st.mtimeNs}:${st.size}` : ''
+  }
+  private filesSig(dir: string): string {
+    if (!existsSync(dir)) return ''
+    try {
+      let maxMtime = 0n
+      let totalSize = 0n
+      let count = 0
+      for (const f of readdirSync(dir)) {
+        const st = statSync(join(dir, f), { bigint: true, throwIfNoEntry: false })
+        if (!st || !st.isFile()) continue
+        count++
+        totalSize += st.size
+        if (st.mtimeNs > maxMtime) maxMtime = st.mtimeNs
+      }
+      return `${count}:${totalSize}:${maxMtime}`
+    } catch {
+      return ''
+    }
   }
   private bookShelfSig(bookDir: string): string {
     return [
       this.dirSig(join(bookDir, '.xuande', 'story.sqlite')),
       this.dirSig(join(bookDir, '.xuande', 'story.sqlite-wal')),
-      this.dirSig(join(bookDir, '.xuande', 'drafts')),
-      this.dirSig(join(bookDir, 'planning', 'characters')),
-      this.dirSig(join(bookDir, 'planning', 'lore')),
+      this.filesSig(join(bookDir, '.xuande', 'drafts')),
+      this.filesSig(join(bookDir, 'planning', 'characters')),
+      this.filesSig(join(bookDir, 'planning', 'lore')),
     ].join('|')
   }
   private evictIfNeeded(protect?: string) {
     if (this.cache.size <= this.maxOpen) return
     for (const [bid, book] of this.cache) {
       if (this.cache.size <= this.maxOpen) break
-      if (bid === protect || this.isBusy(bid)) continue
+      if (bid === protect || this.isBusy(bid) || this.isPinned(bid)) continue
       closeDb(book.db)
       this.cache.delete(bid)
     }

@@ -14,6 +14,8 @@ const reply = z.discriminatedUnion('type', [
 ])
 type Frame = z.infer<typeof reply>
 const disconnected = '客户端网关连接已断开，请保持发起任务的标签页打开并重试'
+const MAX_TABS_PER_SESSION = 16
+const MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024
 
 function connect(socket: WebSocket, valid: () => boolean) {
   const pending = new Map<string, (frame: Frame) => void>()
@@ -82,7 +84,12 @@ function connect(socket: WebSocket, valid: () => boolean) {
             headers: { 'Content-Type': status < 300 ? 'text/event-stream' : 'application/json' },
           }))
         } else if (frame.type === 'chunk' && stream) {
-          stream.enqueue(Buffer.from(frame.text))
+          const chunkBuf = Buffer.from(frame.text)
+          if (stream.desiredSize !== null && stream.desiredSize < -MAX_STREAM_BUFFER_BYTES) {
+            receive({ id: rid, type: 'error', message: '客户端网关响应流积压超限，已中止' })
+            return
+          }
+          stream.enqueue(chunkBuf)
         } else if (frame.type === 'end' && stream) {
           cleanup()
           stream.close()
@@ -119,6 +126,13 @@ export function installBrowserGateway(
       return
     }
     server.handleUpgrade(req, socket, head, ws => {
+      // Bound max concurrent tabs per session token to prevent unbounded socket accumulation
+      const sessionTabs = [...tabs.entries()].filter(([, v]) => v.token === token)
+      if (sessionTabs.length >= MAX_TABS_PER_SESSION) {
+        const [oldestKey, oldest] = sessionTabs[0]
+        tabs.delete(oldestKey)
+        try { oldest.socket.terminate() } catch {}
+      }
       const tab = id()
       const transport = connect(ws, () => settings.authenticated(token))
       tabs.set(tab, { token, transport, socket: ws })

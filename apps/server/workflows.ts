@@ -56,6 +56,7 @@ import {
   describeToolCall,
 } from './pi-tools.js'
 import {
+  buildAliasMap,
   factFormat,
   parseArchiveAnswer,
   parseArchiveFacts,
@@ -134,7 +135,7 @@ const reports = z
       issue: label,
       severity: z.enum(['critical', 'major', 'minor']).optional(),
       type: label.optional(),
-      evidence: z.string().trim().min(1).max(1000).optional(),
+      evidence: z.string().trim().max(1000).default(''),
       suggestion: label,
       edit: z.enum(editActions).default('调整句式与叙事节奏'),
     }),
@@ -442,80 +443,101 @@ export class Jobs {
     const lockKey =
       input.kind === 'archive'
         ? `book:archive:${book.bookId}`
-        : `chapter:job:${book.bookId}:${cid}`
+        : `chapter:write:${book.bookId}:${cid}`
 
-    const jobPromise = this.scheduler.locks.withLock(lockKey, async () => {
-      const notify = () => this.events.emit(rid)
+    const notify = () => this.events.emit(rid)
+    const cleanupJob = () => {
+      this.controller.delete(rid)
+      this.runUsage.delete(rid)
+      notify()
+      this.liveStreams.delete(rid)
+      const count = (this.activeBooks.get(book.bookId) ?? 1) - 1
+      if (count <= 0) this.activeBooks.delete(book.bookId)
+      else this.activeBooks.set(book.bookId, count)
       try {
-        controller.signal.throwIfAborted()
-        streamState.status = 'running'
-        streamState.activity.startedAt = Date.now()
-        streamState.activity.phase = 'connecting'
-        pushEvent({ at: Date.now(), kind: 'start', text: '开始执行工作流' })
-        book.db.prepare("UPDATE runs SET status='running' WHERE id=?").run(rid)
-        notify()
-        if (['write', 'rewrite', 'archive'].includes(input.kind)) {
-          await this.scheduler.waitForEarlierArchives(book, cid, controller.signal, (titles) => {
-            streamState.stage = `等待前章正史归档完成（${titles.join('、')}）…`
-            notify()
-          })
-        }
-        const result = await this.execute(
-          book,
-          cid,
-          rid,
-          input,
-          chapter.revision,
-          controller.signal,
-        )
-        controller.signal.throwIfAborted()
-        flushStreamToDb()
-        const totalUsage = this.runUsage.get(rid)
-        streamState.activity.phase = 'done'
-        streamState.activity.finishedAt = Date.now()
-        pushEvent({ at: Date.now(), kind: 'done', text: '工作流执行完成' })
-        const finalResult = {
-          ...(result ?? {}),
-          ...(totalUsage && (totalUsage.totalTokens > 0 || totalUsage.input > 0)
-            ? { usage: totalUsage }
-            : {}),
-          activity: streamState.activity,
-        }
-        streamState.status = 'done'
-        book.db
-          .prepare("UPDATE runs SET status='done',result=? WHERE id=?")
-          .run(JSON.stringify(finalResult), rid)
-        this.registry?.completeLegacyJob(book, cid, rid, input.kind, 'done')
-      } catch (e) {
-        flushStreamToDb()
-        const status = controller.signal.aborted ? 'cancelled' : 'failed'
-        const errMsg = e instanceof Error ? e.message : '任务失败'
-        streamState.status = status
-        streamState.error = errMsg
-        streamState.activity.phase = status
-        streamState.activity.finishedAt = Date.now()
-        pushEvent({ at: Date.now(), kind: 'error', text: errMsg.slice(0, 120) })
+        book.pruneRuns(cid)
+      } catch {
+        // best-effort retention cleanup
+      }
+    }
+    const failJob = (e: unknown) => {
+      flushStreamToDb()
+      const status = controller.signal.aborted ? 'cancelled' : 'failed'
+      const errMsg = e instanceof Error ? e.message : '任务失败'
+      streamState.status = status
+      streamState.error = errMsg
+      streamState.activity.phase = status
+      streamState.activity.finishedAt = Date.now()
+      pushEvent({ at: Date.now(), kind: 'error', text: errMsg.slice(0, 120) })
+      try {
         book.db
           .prepare('UPDATE runs SET status=?,error=?,result=? WHERE id=?')
           .run(status, errMsg, JSON.stringify({ activity: streamState.activity }), rid)
-        this.registry?.completeLegacyJob(book, cid, rid, input.kind, status, errMsg)
-      } finally {
-        this.controller.delete(rid)
-        this.runUsage.delete(rid)
-        notify()
-        this.liveStreams.delete(rid)
-        const count = (this.activeBooks.get(book.bookId) ?? 1) - 1
-        if (count <= 0) this.activeBooks.delete(book.bookId)
-        else this.activeBooks.set(book.bookId, count)
-        try {
-          book.pruneRuns(cid)
-        } catch {
-          // best-effort retention cleanup
-        }
+      } catch {
+        // ignore if book db already closed
       }
-    }).finally(() => {
-      this.activePromises.delete(jobPromise)
-    })
+      this.registry?.completeLegacyJob(book, cid, rid, input.kind, status, errMsg)
+    }
+
+    const jobPromise = this.scheduler.locks
+      .withLock(
+        lockKey,
+        async () => {
+          controller.signal.throwIfAborted()
+          streamState.status = 'running'
+          streamState.activity.startedAt = Date.now()
+          streamState.activity.phase = 'connecting'
+          pushEvent({ at: Date.now(), kind: 'start', text: '开始执行工作流' })
+          book.db.prepare("UPDATE runs SET status='running' WHERE id=?").run(rid)
+          notify()
+          if (['write', 'rewrite', 'archive'].includes(input.kind)) {
+            await this.scheduler.waitForEarlierArchives(
+              book,
+              cid,
+              controller.signal,
+              (titles) => {
+                streamState.stage = `等待前章正史归档完成（${titles.join('、')}）…`
+                notify()
+              },
+              { throwOnFailedEarlier: input.kind === 'archive' },
+            )
+          }
+          const result = await this.execute(
+            book,
+            cid,
+            rid,
+            input,
+            chapter.revision,
+            controller.signal,
+          )
+          controller.signal.throwIfAborted()
+          flushStreamToDb()
+          const totalUsage = this.runUsage.get(rid)
+          streamState.activity.phase = 'done'
+          streamState.activity.finishedAt = Date.now()
+          pushEvent({ at: Date.now(), kind: 'done', text: '工作流执行完成' })
+          const finalResult = {
+            ...(result ?? {}),
+            ...(totalUsage && (totalUsage.totalTokens > 0 || totalUsage.input > 0)
+              ? { usage: totalUsage }
+              : {}),
+            activity: streamState.activity,
+          }
+          streamState.status = 'done'
+          book.db
+            .prepare("UPDATE runs SET status='done',result=? WHERE id=?")
+            .run(JSON.stringify(finalResult), rid)
+          this.registry?.completeLegacyJob(book, cid, rid, input.kind, 'done')
+        },
+        controller.signal,
+      )
+      .catch((e) => {
+        failJob(e)
+      })
+      .finally(() => {
+        cleanupJob()
+        this.activePromises.delete(jobPromise)
+      })
     this.activePromises.add(jobPromise)
     if (input.kind === 'archive') {
       this.scheduler.registerArchive(book.bookId, cid, jobPromise)
@@ -1408,7 +1430,13 @@ export class Jobs {
         60,
       )
       const priorDependencies = book.deps(cid)
+      const activeDecisions = book.activeDecisionsForChapter(cid).map((d) => ({
+        scope: d.scope,
+        category: d.category,
+        content: d.content,
+      }))
       const actualWords = wordCount(text)
+      const sharedContinuityAssets = buildContinuityAssets(book, cid, text, scenes)
 
       type ReportItem = z.infer<typeof reports>[number]
       const alignReportQuotes = (items: ReportItem[], scopeText: string): ReportItem[] => {
@@ -1438,23 +1466,19 @@ export class Jobs {
           scenes,
           facts: role === 'continuity' ? continuityFacts : editorFacts,
           priorDependencies,
+          ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
         }
         if (role === 'continuity') {
           const worldNote = getNotes().world
           if (worldNote.trim()) payload.world = worldNote.slice(0, 6000)
-          const { characterCards: cards, lore: loreEntries, compacted } = buildContinuityAssets(
-            book,
-            cid,
-            chunk.text,
-            scenes,
-          )
+          const { characterCards: cards, lore: loreEntries, compacted } = sharedContinuityAssets
           if (cards.length) payload.characterCards = cards
           if (loreEntries.length) payload.lore = loreEntries
           if (compacted)
             payload.assetHint =
               '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
         }
-        if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
+        if (role === 'editor' && chapterWordBudget) {
           payload.chapterWordBudget = chapterWordBudget
           payload.actualWords = actualWords
         }
@@ -1696,6 +1720,15 @@ export class Jobs {
     const temp: RecordFact[] = []
     const used: { source: string; excerpt: string }[] = []
     const outputs: string[] = []
+    const preloadedCards = book.characters()
+    const preloadedMaterial = {
+      records: book.facts(cid),
+      cards: preloadedCards,
+      loreEntries: book.lore(),
+      canonical: buildAliasMap(preloadedCards),
+      chapterBudget: resolveChapterWordBudget(book, cid),
+      tolerancePct: book.bookMeta().chapterWordTolerance ?? 20,
+    }
     for (const [i, scene] of scenes.entries()) {
       check()
       stage('执笔 · ' + (i + 1) + ' / ' + scenes.length)
@@ -1704,7 +1737,7 @@ export class Jobs {
         i > 0 && days[i] !== null && days[i - 1] !== null && days[i] === days[i - 1]
           ? outputs[i - 1].slice(-360)
           : ''
-      const pack = material(book, cid, scene, days[i], temp, sameDayPrev, scenes.length)
+      const pack = material(book, cid, scene, days[i], temp, sameDayPrev, scenes.length, preloadedMaterial)
       const { text } = await call('writer', pack, { stream: true, maxTokens: roleMaxTokens.writer })
       outputs.push(text)
       for (const fact of pack.facts) used.push({ source: fact.source, excerpt: text.slice(0, 120) })

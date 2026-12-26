@@ -35,12 +35,12 @@ test('主编资产深度盘点、去重合并、引用联动与一键回滚，�
     const last = messages.at(-1)
     const textOf = (c: any) =>
       Array.isArray(c) ? c.map((x: any) => x.text ?? '').join('') : String(c ?? '')
-    const userFirst = textOf(messages.find((m: any) => m.role === 'user')?.content)
+    const userLatest = textOf(messages.filter((m: any) => m.role === 'user').at(-1)?.content)
     let authorMsg = ''
     try {
-      authorMsg = String(JSON.parse(userFirst)?.authorMessage ?? '')
+      authorMsg = String(JSON.parse(userLatest)?.authorMessage ?? '')
     } catch {
-      authorMsg = userFirst
+      authorMsg = userLatest
     }
 
     const sendToolCalls = (calls: Array<{ name: string; args: Record<string, unknown> }>) => {

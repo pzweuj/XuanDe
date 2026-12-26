@@ -11,23 +11,36 @@ export async function api<T = any>(
   path: string,
   method = 'GET',
   body?: unknown,
-  opts?: { keepalive?: boolean },
+  opts?: { keepalive?: boolean; signal?: AbortSignal },
 ): Promise<T> {
   const useGateway = method === 'POST' && !path.endsWith('/cancel') &&
     (path.startsWith('/books/') || path.endsWith('/test') || path.endsWith('/retry'))
   const r = await fetch('/api' + path, {
     method,
     keepalive: opts?.keepalive,
+    signal: opts?.signal,
     headers: {
       ...(useGateway ? await browserHeaders() : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  const data = await r.json()
+  const rawText = await r.text()
+  let data: any = {}
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText)
+    } catch {
+      if (!r.ok) {
+        if (r.status === 401 && path !== '/login') window.dispatchEvent(new Event('signed-out'))
+        throw new ApiError(r.status, `服务响应异常（HTTP ${r.status}）`)
+      }
+      throw new ApiError(r.status, '服务端返回了非 JSON 响应')
+    }
+  }
   if (!r.ok) {
     if (r.status === 401 && path !== '/login') window.dispatchEvent(new Event('signed-out'))
-    throw new ApiError(r.status, data.error || '操作失败')
+    throw new ApiError(r.status, data?.error || `操作失败（HTTP ${r.status}）`)
   }
   return data
 }
@@ -1013,6 +1026,138 @@ export interface AgentRuntimeSnapshot {
   recent: AgentRuntimeItem[]
 }
 
+type RuntimeSubscriber = {
+  mode: 'full' | 'summary'
+  onData: (data: any) => void
+  onStatus?: (connected: boolean) => void
+  onCompletion?: (item: AgentTaskNotification) => void
+}
+
+// Singleton shared EventSource for /api/runtime/agents/stream across App + AgentStatus
+// Prevents opening redundant SSE connections and avoids exhausting HTTP/1.1's 6-connection pool.
+const runtimeHub = {
+  es: null as EventSource | null,
+  activeMode: null as 'full' | 'summary' | null,
+  connected: false,
+  retryTimer: null as ReturnType<typeof setTimeout> | null,
+  backoffMs: 1000,
+  hasConnectedOnce: false,
+  lastSeq: -1,
+  lastFull: null as AgentRuntimeSnapshot | null,
+  lastSummary: null as AgentRuntimeSummary | null,
+  subscribers: new Set<RuntimeSubscriber>(),
+}
+
+function desiredRuntimeMode(): 'full' | 'summary' | null {
+  if (runtimeHub.subscribers.size === 0) return null
+  for (const sub of runtimeHub.subscribers) {
+    if (sub.mode === 'full') return 'full'
+  }
+  return 'summary'
+}
+
+function disconnectRuntimeHub() {
+  if (runtimeHub.retryTimer) {
+    clearTimeout(runtimeHub.retryTimer)
+    runtimeHub.retryTimer = null
+  }
+  if (runtimeHub.es) {
+    runtimeHub.es.close()
+    runtimeHub.es = null
+  }
+  runtimeHub.activeMode = null
+  runtimeHub.connected = false
+}
+
+function syncRuntimeHubConnection() {
+  const want = desiredRuntimeMode()
+  if (!want) {
+    disconnectRuntimeHub()
+    return
+  }
+  if (runtimeHub.es && runtimeHub.activeMode === want) return
+
+  disconnectRuntimeHub()
+  runtimeHub.activeMode = want
+
+  const qs = new URLSearchParams()
+  if (want === 'summary') qs.set('mode', 'summary')
+  if (runtimeHub.hasConnectedOnce && runtimeHub.lastSeq >= 0) {
+    qs.set('afterSeq', String(runtimeHub.lastSeq))
+  }
+  const suffix = qs.toString()
+  const url = suffix ? `/api/runtime/agents/stream?${suffix}` : '/api/runtime/agents/stream'
+  const es = new EventSource(url)
+  runtimeHub.es = es
+
+  es.onopen = () => {
+    if (runtimeHub.es !== es) return
+    runtimeHub.hasConnectedOnce = true
+    runtimeHub.backoffMs = 1000
+    runtimeHub.connected = true
+    for (const sub of runtimeHub.subscribers) sub.onStatus?.(true)
+  }
+
+  es.onmessage = (evt) => {
+    if (runtimeHub.es !== es) return
+    try {
+      const parsed = JSON.parse(evt.data)
+      if (want === 'full') {
+        const snap = parsed as AgentRuntimeSnapshot
+        const seq = snap?.summary?.completionSeq
+        if (typeof seq === 'number' && Number.isFinite(seq) && seq > runtimeHub.lastSeq) {
+          runtimeHub.lastSeq = seq
+        }
+        runtimeHub.lastFull = snap
+        runtimeHub.lastSummary = snap.summary
+        for (const sub of runtimeHub.subscribers) {
+          sub.onData(sub.mode === 'full' ? snap : snap.summary)
+        }
+      } else {
+        const sum = parsed as AgentRuntimeSummary
+        const seq = sum?.completionSeq
+        if (typeof seq === 'number' && Number.isFinite(seq) && seq > runtimeHub.lastSeq) {
+          runtimeHub.lastSeq = seq
+        }
+        runtimeHub.lastSummary = sum
+        for (const sub of runtimeHub.subscribers) {
+          if (sub.mode === 'summary') sub.onData(sum)
+        }
+      }
+    } catch {
+      // ignore keepalive comments
+    }
+  }
+
+  es.addEventListener('completion', (evt) => {
+    if (runtimeHub.es !== es) return
+    try {
+      const notif = JSON.parse((evt as MessageEvent).data) as AgentTaskNotification
+      if (typeof notif.seq === 'number' && Number.isFinite(notif.seq) && notif.seq > runtimeHub.lastSeq) {
+        runtimeHub.lastSeq = notif.seq
+      }
+      for (const sub of runtimeHub.subscribers) sub.onCompletion?.(notif)
+    } catch {
+      // ignore malformed completion payload
+    }
+  })
+
+  es.onerror = () => {
+    if (runtimeHub.es !== es) return
+    runtimeHub.connected = false
+    for (const sub of runtimeHub.subscribers) sub.onStatus?.(false)
+    es.close()
+    runtimeHub.es = null
+    runtimeHub.activeMode = null
+    if (runtimeHub.subscribers.size === 0) return
+    runtimeHub.retryTimer = setTimeout(() => {
+      runtimeHub.retryTimer = null
+      runtimeHub.backoffMs = Math.min(runtimeHub.backoffMs * 2, 10000)
+      syncRuntimeHubConnection()
+    }, runtimeHub.backoffMs)
+  }
+}
+
 export function subscribeAgentRuntime(
   mode: 'full',
   onData: (data: AgentRuntimeSnapshot) => void,
@@ -1031,77 +1176,17 @@ export function subscribeAgentRuntime(
   onStatus?: (connected: boolean) => void,
   onCompletion?: (item: AgentTaskNotification) => void,
 ): () => void {
-  let closed = false
-  let es: EventSource | null = null
-  let retryTimer: ReturnType<typeof setTimeout> | undefined
-  let backoffMs = 1000
-  let hasConnectedOnce = false
-  let lastSeq = -1
-
-  const buildUrl = () => {
-    const qs = new URLSearchParams()
-    if (mode === 'summary') qs.set('mode', 'summary')
-    if (hasConnectedOnce && lastSeq >= 0) qs.set('afterSeq', String(lastSeq))
-    const suffix = qs.toString()
-    return suffix ? `/api/runtime/agents/stream?${suffix}` : '/api/runtime/agents/stream'
-  }
-
-  const connect = () => {
-    if (closed) return
-    es = new EventSource(buildUrl())
-    es.onopen = () => {
-      hasConnectedOnce = true
-      backoffMs = 1000
-      onStatus?.(true)
-    }
-    es.onmessage = (evt) => {
-      try {
-        const parsed = JSON.parse(evt.data)
-        const seq =
-          mode === 'summary'
-            ? parsed?.completionSeq
-            : parsed?.summary?.completionSeq
-        if (typeof seq === 'number' && Number.isFinite(seq)) {
-          lastSeq = seq
-        }
-        onData(parsed)
-      } catch {
-        // ignore keepalive comments
-      }
-    }
-    if (onCompletion) {
-      es.addEventListener('completion', (evt) => {
-        try {
-          const notif = JSON.parse((evt as MessageEvent).data) as AgentTaskNotification
-          if (typeof notif.seq === 'number' && Number.isFinite(notif.seq) && notif.seq > lastSeq) {
-            lastSeq = notif.seq
-          }
-          onCompletion(notif)
-        } catch {
-          // ignore malformed completion payload
-        }
-      })
-    }
-    es.onerror = () => {
-      onStatus?.(false)
-      es?.close()
-      es = null
-      if (closed) return
-      retryTimer = setTimeout(() => {
-        backoffMs = Math.min(backoffMs * 2, 10000)
-        connect()
-      }, backoffMs)
-    }
-  }
-
-  connect()
+  const sub: RuntimeSubscriber = { mode, onData, onStatus, onCompletion }
+  runtimeHub.subscribers.add(sub)
+  if (runtimeHub.connected) onStatus?.(true)
+  if (mode === 'full' && runtimeHub.lastFull) onData(runtimeHub.lastFull)
+  else if (mode === 'summary' && runtimeHub.lastSummary) onData(runtimeHub.lastSummary)
+  syncRuntimeHubConnection()
 
   return () => {
-    closed = true
-    if (retryTimer) clearTimeout(retryTimer)
-    es?.close()
-    es = null
+    runtimeHub.subscribers.delete(sub)
     onStatus?.(false)
+    syncRuntimeHubConnection()
   }
 }
 

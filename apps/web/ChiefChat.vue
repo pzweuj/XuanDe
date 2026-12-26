@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { browserHeaders } from './browserGateway'
 import {
   api,
@@ -195,9 +195,28 @@ function handleWorkflowRetried(gid: string) {
   void loadRecentGraphs(true)
 }
 
+let chatAbortController: AbortController | null = null
+
+function abortActiveChat() {
+  if (chatAbortController) {
+    chatAbortController.abort()
+    chatAbortController = null
+  }
+}
+
+onBeforeUnmount(() => {
+  abortActiveChat()
+})
+
 async function sendMessage() {
   const msg = input.value.trim()
   if (!msg || sending.value || !props.bookId) return
+  const reqBookId = props.bookId
+  const reqScope = scope.value
+  const reqScopeId = scopeId.value
+  const reqSessionKey = `${reqBookId}:${reqScope}:${reqScopeId}`
+  const isSameSession = () => `${props.bookId}:${scope.value}:${scopeId.value}` === reqSessionKey
+
   errorMsg.value = ''
   sending.value = true
   input.value = ''
@@ -205,12 +224,16 @@ async function sendMessage() {
   streamingText.value = ''
   liveTools.value = []
 
+  abortActiveChat()
+  const ac = new AbortController()
+  chatAbortController = ac
+
   // Optimistic local author bubble
   const tempId = 'temp_' + Date.now()
   messages.value.push({
     id: tempId,
-    scope: scope.value,
-    scopeId: scopeId.value,
+    scope: reqScope,
+    scopeId: reqScopeId,
     role: 'author',
     content: msg,
     workflowId: '',
@@ -220,23 +243,28 @@ async function sendMessage() {
   await scrollBottom()
 
   try {
-    const resp = await fetch(`/api/books/${props.bookId}/chief/chat`, {
+    const resp = await fetch(`/api/books/${reqBookId}/chief/chat`, {
       method: 'POST',
+      signal: ac.signal,
       headers: {
         ...await browserHeaders(),
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
       body: JSON.stringify({
-        scope: scope.value,
-        scopeId: scopeId.value,
+        scope: reqScope,
+        scopeId: reqScopeId,
         message: msg,
         stream: true,
       }),
     })
+    if (resp.status === 401) {
+      window.dispatchEvent(new Event('signed-out'))
+      throw new Error('登录状态已失效，请重新登录')
+    }
     if (!resp.ok || !resp.body) {
       const errData = await resp.json().catch(() => ({}))
-      throw new Error(errData.error || '主编对话请求失败')
+      throw new Error(errData.error || `主编对话请求失败（HTTP ${resp.status}）`)
     }
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
@@ -252,7 +280,13 @@ async function sendMessage() {
           .split('\n')
           .find((l) => l.startsWith('data: '))
         if (!dataLine) continue
-        const evt = JSON.parse(dataLine.slice(6))
+        let evt: any
+        try {
+          evt = JSON.parse(dataLine.slice(6))
+        } catch {
+          continue
+        }
+        if (!isSameSession()) continue
         if (evt.type === 'delta') {
           streamingText.value += evt.delta
           void scrollBottom()
@@ -275,8 +309,13 @@ async function sendMessage() {
       }
     }
   } catch (e: any) {
-    errorMsg.value = e?.message || '主编回复失败'
+    if (e?.name === 'AbortError' || ac.signal.aborted) {
+      if (isSameSession()) errorMsg.value = '已中止本次主编回复'
+    } else if (isSameSession()) {
+      errorMsg.value = e?.message || '主编回复失败'
+    }
   } finally {
+    if (chatAbortController === ac) chatAbortController = null
     sending.value = false
     streamingText.value = ''
     liveTools.value = []
@@ -518,7 +557,15 @@ defineExpose({ prefillPrompt, sendPrompt, refresh })
         @keydown.ctrl.enter.prevent="!readonly && sendMessage()"
         @keydown.meta.enter.prevent="!readonly && sendMessage()"
       />
-      <button type="submit" class="primary v2-chat-send-btn" :disabled="readonly || sending || !input.trim()">
+      <button
+        v-if="sending"
+        type="button"
+        class="v2-chat-send-btn"
+        @click="abortActiveChat"
+      >
+        <UiIcon name="stop" />停止
+      </button>
+      <button v-else type="submit" class="primary v2-chat-send-btn" :disabled="readonly || !input.trim()">
         <UiIcon name="send" />发送
       </button>
     </form>

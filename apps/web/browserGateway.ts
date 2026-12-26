@@ -129,7 +129,12 @@ function openChannel(ws: WebSocket): Promise<string> {
       ws.close()
     }, 5000)
     ws.onmessage = ({ data }) => {
-      const frame = JSON.parse(data)
+      let frame: any
+      try {
+        frame = JSON.parse(String(data))
+      } catch {
+        return
+      }
       if (frame.type === 'ready') {
         clearTimeout(timer)
         resolve(frame.tab)

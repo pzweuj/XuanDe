@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
@@ -20,8 +21,36 @@ import {
   type Settings,
   type ThinkingLevel,
 } from './settings.js'
-import { closeDb, fail, id, uid } from './util.js'
-import { createZip, listZipNames, readZip, type ZipInputEntry } from './zip.js'
+import { APP_VERSION, closeDb, fail, id, transaction, uid } from './util.js'
+import {
+  extractZipFileEntries,
+  listZipNames,
+  readZip,
+  writeZipToFile,
+  type ZipFileSourceEntry,
+} from './zip.js'
+
+export function cleanupStaleMigrationTmp(root: string, maxAgeMs = 3600_000) {
+  const dirs = [join(root, '.migration-tmp'), join(root, 'books', '.migration-tmp')]
+  const cutoff = Date.now() - maxAgeMs
+  for (const base of dirs) {
+    if (!existsSync(base)) continue
+    try {
+      for (const entry of readdirSync(base, { withFileTypes: true })) {
+        const full = join(base, entry.name)
+        try {
+          if (statSync(full).mtimeMs < cutoff) {
+            rmSync(full, { recursive: true, force: true })
+          }
+        } catch {
+          // ignore concurrent cleanup
+        }
+      }
+    } catch {
+      // ignore scan errors
+    }
+  }
+}
 
 export const MIGRATION_FORMAT = 'xuande-migration' as const
 export const MIGRATION_FORMAT_VERSION = 1
@@ -143,18 +172,7 @@ export interface ImportMigrationResult {
 }
 
 function readAppVersion(): string {
-  try {
-    const pkgPath = join(process.cwd(), 'package.json')
-    if (existsSync(pkgPath)) {
-      const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'))
-      if (typeof parsed?.version === 'string' && parsed.version.trim()) {
-        return parsed.version.trim()
-      }
-    }
-  } catch {
-    // fallback below
-  }
-  return '2.6.3'
+  return APP_VERSION
 }
 
 function isTransientSqliteSidecar(relPosix: string): boolean {
@@ -167,8 +185,8 @@ function isTransientSqliteSidecar(relPosix: string): boolean {
   )
 }
 
-function collectBookFiles(bookDir: string): Array<{ rel: string; data: Buffer; mtime: Date }> {
-  const results: Array<{ rel: string; data: Buffer; mtime: Date }> = []
+function collectBookFilePaths(bookDir: string): Array<{ rel: string; fullPath: string; mtime: Date }> {
+  const results: Array<{ rel: string; fullPath: string; mtime: Date }> = []
   const walk = (dir: string) => {
     const items = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
       a.name.localeCompare(b.name),
@@ -182,7 +200,7 @@ function collectBookFiles(bookDir: string): Array<{ rel: string; data: Buffer; m
       } else if (st.isFile()) {
         const rel = relative(bookDir, full).replaceAll('\\', '/')
         if (isTransientSqliteSidecar(rel)) continue
-        results.push({ rel, data: readFileSync(full), mtime: st.mtime })
+        results.push({ rel, fullPath: full, mtime: st.mtime })
       }
     }
   }
@@ -215,12 +233,12 @@ function vacuumSqliteSnapshot(db: Book['db'], outPath: string) {
   db.exec(`VACUUM INTO '${escaped}'`)
 }
 
-export function exportMigrationZip(
+export function exportMigrationToFile(
   root: string,
   library: Library,
   settings: Settings,
   input: ExportMigrationInput,
-): { buffer: Buffer; filename: string; manifest: MigrationManifest } {
+): { zipPath: string; filename: string; manifest: MigrationManifest; cleanup: () => void } {
   const allBooks = library.list() as Array<{ id: string; title: string }>
   const allById = new Map(allBooks.map((b) => [b.id, b]))
 
@@ -248,9 +266,15 @@ export function exportMigrationZip(
 
   const tmpDir = join(root, '.migration-tmp', 'export-' + id())
   mkdirSync(tmpDir, { recursive: true })
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
 
   try {
-    const zipEntries: ZipInputEntry[] = []
+    const zipEntries: ZipFileSourceEntry[] = []
     const bookMetas: MigrationManifest['books'] = []
 
     for (const bid of targetIds) {
@@ -258,9 +282,8 @@ export function exportMigrationZip(
       const cached = library.cache.get(bid)
       const book = cached ?? new Book(bookDir, bid, undefined, { lightOpen: true })
       try {
-        if (cached) {
-          cached.sync()
-        }
+        // Always sync before snapshot so even cold books export consistent DB + manuscript files
+        book.sync()
         const meta = book.bookMeta()
         const stats = book.stats()
         const archiveCounts = archiveCountsFromBook(book)
@@ -283,25 +306,24 @@ export function exportMigrationZip(
 
         const snapPath = join(tmpDir, bid, 'story.sqlite')
         vacuumSqliteSnapshot(book.db, snapPath)
-        const snapBuf = readFileSync(snapPath)
 
         zipEntries.push({
           name: `books/${bid}/.xuande/story.sqlite`,
-          data: snapBuf,
+          filePath: snapPath,
           mtime: new Date(),
         })
 
-        const files = collectBookFiles(bookDir)
+        const files = collectBookFilePaths(bookDir)
         for (const f of files) {
           zipEntries.push({
             name: `books/${bid}/${f.rel}`,
-            data: f.data,
+            filePath: f.fullPath,
             mtime: f.mtime,
           })
         }
       } finally {
         if (!cached) {
-          book.db.close()
+          closeDb(book.db)
         }
       }
     }
@@ -347,7 +369,7 @@ export function exportMigrationZip(
         if (typeof mid === 'string' && mid) bindings[role] = mid
       }
       manifest.gatewayConfig = {
-        hasSecrets: gateways.some(g => Boolean(g.key)),
+        hasSecrets: gateways.some((g) => Boolean(g.key)),
         gateways,
         models,
         bindings,
@@ -360,7 +382,9 @@ export function exportMigrationZip(
       mtime: new Date(),
     })
 
-    const buffer = createZip(zipEntries)
+    const zipPath = join(tmpDir, 'archive.zip')
+    writeZipToFile(zipPath, zipEntries)
+
     const stamp = new Date().toISOString().slice(0, 10)
     const safePrefix =
       bookMetas.length === 1 && !input.includeAgentSettings && !input.includeGateways
@@ -368,9 +392,28 @@ export function exportMigrationZip(
         : 'xuande-migration'
     const filename = `${safePrefix}-${stamp}.zip`
 
-    return { buffer, filename, manifest }
+    return { zipPath, filename, manifest, cleanup }
+  } catch (err) {
+    cleanup()
+    throw err
+  }
+}
+
+export function exportMigrationZip(
+  root: string,
+  library: Library,
+  settings: Settings,
+  input: ExportMigrationInput,
+): { buffer: Buffer; filename: string; manifest: MigrationManifest } {
+  const res = exportMigrationToFile(root, library, settings, input)
+  try {
+    return {
+      buffer: readFileSync(res.zipPath),
+      filename: res.filename,
+      manifest: res.manifest,
+    }
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true })
+    res.cleanup()
   }
 }
 
@@ -495,41 +538,55 @@ export function importMigrationZip(
     plan.filter((p) => p.action !== 'skipped').map((p) => p.meta.id),
   )
 
-  const entriesBySourceId = new Map<string, Array<{ rel: string; data: Buffer }>>()
-  if (activeSourceIds.size > 0) {
-    const entries = readZip(zipBuffer, {
-      filter: (name) => {
-        if (!name.startsWith('books/')) return false
-        const rest = name.slice('books/'.length)
-        const slash = rest.indexOf('/')
-        if (slash <= 0) return false
-        const bid = rest.slice(0, slash)
-        return activeSourceIds.has(bid)
-      },
-    })
-    for (const entry of entries) {
-      const rest = entry.name.slice('books/'.length)
-      const slash = rest.indexOf('/')
-      const bid = rest.slice(0, slash)
-      const rel = rest.slice(slash + 1)
-      if (!rel || rel.endsWith('-wal') || rel.endsWith('-shm') || rel.endsWith('-journal')) continue
-      let list = entriesBySourceId.get(bid)
-      if (!list) {
-        list = []
-        entriesBySourceId.set(bid, list)
-      }
-      list.push({ rel, data: entry.data })
-    }
-  }
-
-  const batchTmp = join(root, '.migration-tmp', 'import-' + id())
+  // Place staging directory under library.path so renameSync never crosses filesystems (avoids EXDEV)
+  const batchTmp = join(library.path, '.migration-tmp', 'import-' + id())
   mkdirSync(batchTmp, { recursive: true })
 
   const importedBooks: ImportedBookSummary[] = []
   const skippedBooks: Array<{ sourceId: string; title: string; reason: string }> = []
 
   try {
-    // Phase 1: Stage and integrity-check every book before committing any to library.path
+    const targetBySourceId = new Map<string, string>()
+    for (const item of plan) {
+      if (item.action !== 'skipped') targetBySourceId.set(item.meta.id, item.targetId)
+    }
+
+    // Stream-extract directly from disk one entry at a time so 384MB of uncompressed files never sit in heap
+    const dbFound = new Set<string>()
+    if (activeSourceIds.size > 0) {
+      const uploadZipPath = join(batchTmp, 'upload.zip')
+      writeFileSync(uploadZipPath, zipBuffer)
+      extractZipFileEntries(
+        uploadZipPath,
+        (entryName, data) => {
+          const rest = entryName.slice('books/'.length)
+          const slash = rest.indexOf('/')
+          if (slash <= 0) return
+          const bid = rest.slice(0, slash)
+          const rel = rest.slice(slash + 1)
+          const targetId = targetBySourceId.get(bid)
+          if (!targetId || !rel || rel.endsWith('-wal') || rel.endsWith('-shm') || rel.endsWith('-journal')) {
+            return
+          }
+          if (rel === '.xuande/story.sqlite') dbFound.add(bid)
+          const outPath = join(batchTmp, 'stage', targetId, rel)
+          mkdirSync(dirname(outPath), { recursive: true })
+          writeFileSync(outPath, data)
+        },
+        {
+          filter: (name) => {
+            if (!name.startsWith('books/')) return false
+            const rest = name.slice('books/'.length)
+            const slash = rest.indexOf('/')
+            if (slash <= 0) return false
+            return activeSourceIds.has(rest.slice(0, slash))
+          },
+        },
+      )
+      rmSync(uploadZipPath, { force: true })
+    }
+
+    // Phase 1: Integrity-check every staged book before committing any to library.path
     const stagedCommits: Array<{
       meta: MigrationManifest['books'][number]
       targetId: string
@@ -546,19 +603,11 @@ export function importMigrationZip(
         })
         continue
       }
-      const files = entriesBySourceId.get(item.meta.id) ?? []
-      const hasDb = files.some((f) => f.rel === '.xuande/story.sqlite')
-      if (!hasDb) {
+      if (!dbFound.has(item.meta.id)) {
         fail(400, `迁移包中作品《${item.meta.title}》缺少 story.sqlite`)
       }
 
       const stagedDir = join(batchTmp, 'stage', item.targetId)
-      mkdirSync(stagedDir, { recursive: true })
-      for (const f of files) {
-        const outPath = join(stagedDir, f.rel)
-        mkdirSync(dirname(outPath), { recursive: true })
-        writeFileSync(outPath, f.data)
-      }
 
       // Verify SQLite integrity & rewrite book_id when importing as a new copy
       let verifyBook: Book | null = null
@@ -586,7 +635,6 @@ export function importMigrationZip(
       }
       closeDb(verifyBook.db)
 
-      // Clean any WAL/SHM generated during quick_check/update so committed dir is spotless
       for (const sidecar of ['.xuande/story.sqlite-wal', '.xuande/story.sqlite-shm']) {
         const sp = join(stagedDir, sidecar)
         if (existsSync(sp)) rmSync(sp, { force: true })
@@ -600,24 +648,25 @@ export function importMigrationZip(
       })
     }
 
-    // Phase 2: Commit staged books into library.path with safe backup-and-swap on overwrite
-    for (const commit of stagedCommits) {
-      const destDir = join(library.path, commit.targetId)
-      const backupDir = join(batchTmp, 'backup', commit.targetId)
-      let backedUp = false
+    // Phase 2: Commit all staged books into library.path with full-batch rollback on any failure
+    const committedEntries: Array<{ targetId: string; destDir: string; backupDir: string; backedUp: boolean }> = []
+    try {
+      for (const commit of stagedCommits) {
+        const destDir = join(library.path, commit.targetId)
+        const backupDir = join(batchTmp, 'backup', commit.targetId)
+        let backedUp = false
 
-      if (commit.action === 'overwritten') {
-        library.evictBook(commit.targetId)
-        if (existsSync(destDir)) {
-          mkdirSync(dirname(backupDir), { recursive: true })
-          renameSync(destDir, backupDir)
-          backedUp = true
+        if (commit.action === 'overwritten') {
+          library.evictBook(commit.targetId)
+          if (existsSync(destDir)) {
+            mkdirSync(dirname(backupDir), { recursive: true })
+            renameSync(destDir, backupDir)
+            backedUp = true
+          }
         }
-      }
+        committedEntries.push({ targetId: commit.targetId, destDir, backupDir, backedUp })
 
-      try {
         renameSync(commit.stagedDir, destDir)
-        // Open through Library so sync(), manifest(), and schema migrations run cleanly
         const liveBook = library.get(commit.targetId)
         const stats = liveBook.stats()
         const archiveCounts = archiveCountsFromBook(liveBook)
@@ -635,70 +684,80 @@ export function importMigrationZip(
           totalWords: stats.totalWords,
           locked: Boolean(meta.locked),
         })
-      } catch (err) {
-        library.evictBook(commit.targetId)
-        if (existsSync(destDir)) rmSync(destDir, { recursive: true, force: true })
-        if (backedUp && existsSync(backupDir)) {
-          renameSync(backupDir, destDir)
-        }
-        throw err
       }
+    } catch (err) {
+      for (const entry of committedEntries.reverse()) {
+        try {
+          library.evictBook(entry.targetId)
+          if (existsSync(entry.destDir)) rmSync(entry.destDir, { recursive: true, force: true })
+          if (entry.backedUp && existsSync(entry.backupDir)) {
+            renameSync(entry.backupDir, entry.destDir)
+          }
+        } catch {
+          // best-effort batch rollback
+        }
+      }
+      throw err
     }
 
-    // Phase 3: Optional settings import (never touches author password or sessions)
+    // Phase 3: Optional settings import inside a single SQLite transaction (all-or-nothing)
     let agentSettingsImported = false
-    if (wantsAgentSettings && manifest.agentSettings) {
-      for (const role of roles) {
-        if (role in manifest.agentSettings.rolePrompts) {
-          const prompt = manifest.agentSettings.rolePrompts[role]
-          settings.setRolePrompt(role, prompt === null || !prompt.trim() ? null : prompt)
-        }
-        const level = manifest.agentSettings.roleThinking[role]
-        if (level && (thinkingLevels as readonly string[]).includes(level)) {
-          settings.setRoleThinking(role, level)
-        }
-      }
-      agentSettingsImported = true
-    }
-
     let gatewaysImported = 0
     let modelsImported = 0
     let bindingsImported = 0
-    if (wantsGateways && manifest.gatewayConfig) {
-      for (const gw of manifest.gatewayConfig.gateways) {
-        settings.gateway({
-          id: gw.id,
-          name: gw.name,
-          url: gw.url,
-          protocol: gw.protocol,
-          requestFrom: gw.requestFrom ?? 'server',
-          key: gw.key,
-          maxConcurrency: gw.maxConcurrency,
-        })
-        gatewaysImported++
-      }
-      const importedModelIds = new Set<string>()
-      for (const m of manifest.gatewayConfig.models) {
-        settings.model({
-          id: m.id,
-          gateway: m.gateway,
-          name: m.name,
-          model: m.model,
-          prompt: m.prompt,
-          protocol: m.protocol,
-          timeoutSec: m.timeoutSec,
-          maxTokens: m.maxTokens,
-        })
-        importedModelIds.add(m.id)
-        modelsImported++
-      }
-      for (const role of roles) {
-        const mid = manifest.gatewayConfig.bindings[role]
-        if (mid && importedModelIds.has(mid)) {
-          settings.bind(role as Role, mid)
-          bindingsImported++
+    if ((wantsAgentSettings && manifest.agentSettings) || (wantsGateways && manifest.gatewayConfig)) {
+      transaction(settings.db, () => {
+        if (wantsAgentSettings && manifest.agentSettings) {
+          for (const role of roles) {
+            if (role in manifest.agentSettings.rolePrompts) {
+              const prompt = manifest.agentSettings.rolePrompts[role]
+              settings.setRolePrompt(role, prompt === null || !prompt.trim() ? null : prompt)
+            }
+            const level = manifest.agentSettings.roleThinking[role]
+            if (level && (thinkingLevels as readonly string[]).includes(level)) {
+              settings.setRoleThinking(role, level)
+            }
+          }
+          agentSettingsImported = true
         }
-      }
+
+        if (wantsGateways && manifest.gatewayConfig) {
+          for (const gw of manifest.gatewayConfig.gateways) {
+            settings.gateway({
+              id: gw.id,
+              name: gw.name,
+              url: gw.url,
+              protocol: gw.protocol,
+              requestFrom: gw.requestFrom ?? 'server',
+              key: gw.key,
+              maxConcurrency: gw.maxConcurrency,
+            })
+            gatewaysImported++
+          }
+          const importedModelIds = new Set<string>()
+          for (const m of manifest.gatewayConfig.models) {
+            settings.model({
+              id: m.id,
+              gateway: m.gateway,
+              name: m.name,
+              model: m.model,
+              prompt: m.prompt,
+              protocol: m.protocol,
+              timeoutSec: m.timeoutSec,
+              maxTokens: m.maxTokens,
+            })
+            importedModelIds.add(m.id)
+            modelsImported++
+          }
+          for (const role of roles) {
+            const mid = manifest.gatewayConfig.bindings[role]
+            if (mid && importedModelIds.has(mid)) {
+              settings.bind(role as Role, mid)
+              bindingsImported++
+            }
+          }
+        }
+      })
     }
 
     return {

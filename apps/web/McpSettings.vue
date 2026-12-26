@@ -178,6 +178,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   void refresh()
   pollTimer = setInterval(() => {
+    if (document.hidden || loading.value) return
     void refresh()
   }, 8000)
 })

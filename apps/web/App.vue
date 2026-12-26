@@ -37,8 +37,6 @@ import UiIcon from './UiIcon.vue'
 import Assistant from './Assistant.vue'
 import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
-import ReviewSelectPane from './ReviewSelectPane.vue'
-import ReadingView from './ReadingView.vue'
 import AgentNotificationToast from './AgentNotificationToast.vue'
 import {
   clearAllNotifications,
@@ -51,6 +49,8 @@ import {
   type SelectionPosition,
 } from './textarea-caret'
 
+const ReviewSelectPane = defineAsyncComponent(() => import('./ReviewSelectPane.vue'))
+const ReadingView = defineAsyncComponent(() => import('./ReadingView.vue'))
 const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
 
 const Settings = defineAsyncComponent(() => import('./Settings.vue'))
@@ -94,12 +94,12 @@ const detail = ref<Detail>()
 const text = ref('')
 const editor = ref<HTMLTextAreaElement>()
 const backdrop = ref<HTMLDivElement>()
-const reviewPaneRef = ref<InstanceType<typeof ReviewSelectPane> | null>(null)
+const reviewPaneRef = ref<any>(null)
 const panel = ref<InstanceType<typeof Assistant>>()
 const assetChiefOpen = ref(false)
 const assetChiefRef = ref<InstanceType<typeof ChiefChat>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
-const storyboardEditorRef = ref<{ reload: () => Promise<void> } | null>(null)
+const storyboardEditorRef = ref<{ reload: () => Promise<void>; flush?: () => void; hasUnsaved?: () => boolean } | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const reviewSelectMode = ref(false)
 const reviewSelectionRange = ref<{ start: number; end: number }>({ start: 0, end: 0 })
@@ -116,8 +116,30 @@ const aiReviewSubmitting = ref(false)
 const showMoreMenu = ref(false)
 const showTocMenu = ref(false)
 const mobileAssetsOpen = ref(false)
-const desktopAssetsOpen = ref(localStorage.getItem('xuande.desktopAssetsOpen') !== '0')
-watch(desktopAssetsOpen, (v) => localStorage.setItem('xuande.desktopAssetsOpen', v ? '1' : '0'))
+function safeGetItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+function safeSetItem(key: string, val: string) {
+  try {
+    localStorage.setItem(key, val)
+  } catch {
+    // ignore storage quota or private-mode restriction
+  }
+}
+function safeRemoveItem(key: string) {
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    // ignore
+  }
+}
+
+const desktopAssetsOpen = ref(safeGetItem('xuande.desktopAssetsOpen') !== '0')
+watch(desktopAssetsOpen, (v) => safeSetItem('xuande.desktopAssetsOpen', v ? '1' : '0'))
 const activeV2GraphByChapter = ref<Record<string, string>>({})
 const activeV2GraphId = computed(() =>
   detail.value ? (activeV2GraphByChapter.value[detail.value.id] ?? '') : '',
@@ -161,13 +183,20 @@ const noteTab = ref<AssetTab>('characters')
 const canonInitialStatus = ref<'all' | 'pending'>('all')
 
 // Global light / dark theme & editorial writing appearance preferences
-const storedColorTheme = localStorage.getItem('xuande.colorTheme')
-const colorTheme = ref<'light' | 'dark'>(storedColorTheme === 'dark' ? 'dark' : 'light')
-const storedLightPaper = localStorage.getItem('xuande.lastLightPaperTheme')
+const storedColorTheme = safeGetItem('xuande.colorTheme')
+const colorTheme = ref<'light' | 'dark'>(
+  storedColorTheme === 'dark' ||
+    (!storedColorTheme &&
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+    ? 'dark'
+    : 'light',
+)
+const storedLightPaper = safeGetItem('xuande.lastLightPaperTheme')
 const lastLightPaperTheme = ref<'paper' | 'sepia'>(
   storedLightPaper === 'sepia' ? 'sepia' : 'paper',
 )
-const storedPaperTheme = localStorage.getItem('xuande.theme')
+const storedPaperTheme = safeGetItem('xuande.theme')
 const paperTheme = ref<'paper' | 'sepia' | 'night'>(
   storedPaperTheme === 'paper' || storedPaperTheme === 'sepia' || storedPaperTheme === 'night'
     ? storedPaperTheme
@@ -175,7 +204,7 @@ const paperTheme = ref<'paper' | 'sepia' | 'night'>(
       ? 'night'
       : 'paper',
 )
-const fontSize = ref<number>(Number(localStorage.getItem('xuande.fontSize') || 18))
+const fontSize = ref<number>(Number(safeGetItem('xuande.fontSize') || 18))
 const showAppearance = ref(false)
 const showWordTarget = ref(false)
 const chapterTargetInput = ref('')
@@ -781,6 +810,17 @@ function handleShortcut(e: KeyboardEvent) {
     return
   }
   if (!authed.value) return
+  if (e.key === 'Escape' && revisionModalGraph.value && !applyingRevision.value && !discardingRevision.value) {
+    e.preventDefault()
+    revisionModalGraph.value = null
+    return
+  }
+  if (e.key === 'Escape' && (showMoreMenu.value || showTocMenu.value)) {
+    e.preventDefault()
+    showMoreMenu.value = false
+    showTocMenu.value = false
+    return
+  }
   if (e.key === 'Escape' && confirmReArchiveOpen.value && !completingChapter.value) {
     e.preventDefault()
     confirmReArchiveOpen.value = false
@@ -919,6 +959,29 @@ function handleVisibilityChange() {
     void api<BookSummary[]>('/books')
       .then((list) => {
         books.value = list
+      })
+      .catch(() => {})
+  } else if (
+    !workPage.value &&
+    !settingsPage.value &&
+    !agentsPage.value &&
+    book.value &&
+    detail.value &&
+    !saving &&
+    text.value === detail.value.draft.text
+  ) {
+    const curBookId = book.value.id
+    const curChId = detail.value.id
+    const prevVer = detail.value.draft.version
+    const prevRev = detail.value.revision
+    void api<Detail>(`/books/${curBookId}/chapters/${curChId}`)
+      .then((latest) => {
+        if (book.value?.id !== curBookId || detail.value?.id !== curChId) return
+        if (text.value !== detail.value.draft.text) return
+        if (latest.draft.version !== prevVer || latest.revision !== prevRev) {
+          setDetail(latest)
+          notice('已自动同步另一设备的最新稿件')
+        }
       })
       .catch(() => {})
   }
@@ -1223,9 +1286,107 @@ function closeMenus() {
   showTocMenu.value = false
 }
 
+const isOnline = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
+const pendingLocalBackup = ref<{ bookId: string; chapterId: string; text: string; updatedAt: number } | null>(null)
+let backupTimer: ReturnType<typeof setTimeout> | undefined
+
+function backupStorageKey(bookId: string, chapterId: string) {
+  return `xuande.draftBackup.${bookId}.${chapterId}`
+}
+function saveLocalDraftBackup(bookId: string, chapterId: string, content: string, version: string) {
+  safeSetItem(
+    backupStorageKey(bookId, chapterId),
+    JSON.stringify({ text: content, version, updatedAt: Date.now() }),
+  )
+}
+function clearLocalDraftBackup(bookId?: string, chapterId?: string) {
+  if (!bookId || !chapterId) return
+  safeRemoveItem(backupStorageKey(bookId, chapterId))
+  if (
+    pendingLocalBackup.value?.bookId === bookId &&
+    pendingLocalBackup.value?.chapterId === chapterId
+  ) {
+    pendingLocalBackup.value = null
+  }
+}
+function checkLocalDraftBackup(bookId: string, d: Detail) {
+  pendingLocalBackup.value = null
+  const raw = safeGetItem(backupStorageKey(bookId, d.id))
+  if (!raw) return
+  try {
+    const parsed = JSON.parse(raw) as { text?: string; version?: string; updatedAt?: number }
+    if (typeof parsed.text === 'string' && parsed.text !== d.draft.text && parsed.text.trim()) {
+      pendingLocalBackup.value = {
+        bookId,
+        chapterId: d.id,
+        text: parsed.text,
+        updatedAt: Number(parsed.updatedAt || Date.now()),
+      }
+    } else {
+      safeRemoveItem(backupStorageKey(bookId, d.id))
+    }
+  } catch {
+    safeRemoveItem(backupStorageKey(bookId, d.id))
+  }
+}
+function restoreLocalBackup() {
+  if (!pendingLocalBackup.value || !detail.value) return
+  text.value = pendingLocalBackup.value.text
+  pendingLocalBackup.value = null
+  changed()
+  notice('已恢复本地暂存草稿，正在同步至服务器…')
+}
+function dismissLocalBackup() {
+  if (pendingLocalBackup.value) {
+    clearLocalDraftBackup(pendingLocalBackup.value.bookId, pendingLocalBackup.value.chapterId)
+  }
+}
+function hasAnyUnsavedChanges(): boolean {
+  if (detail.value && text.value !== detail.value.draft.text && !bookLocked.value) return true
+  if (notesChanged.value && !bookLocked.value) return true
+  if (storyboardEditorRef.value?.hasUnsaved?.()) return true
+  return false
+}
+function handleBeforeUnload(e: BeforeUnloadEvent) {
+  if (!authed.value || !hasAnyUnsavedChanges()) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+function handlePageHide() {
+  if (!authed.value || bookLocked.value) return
+  const d = detail.value
+  const b = book.value
+  if (b && d && text.value !== d.draft.text && d.draft.base === d.revision) {
+    saveLocalDraftBackup(b.id, d.id, text.value, d.draft.version)
+    void api<Draft>(
+      `/books/${b.id}/chapters/${d.id}/draft`,
+      'PUT',
+      { text: text.value, base: d.revision, version: d.draft.version },
+      { keepalive: true },
+    ).catch(() => {})
+  }
+}
+function handleOnline() {
+  isOnline.value = true
+  if (authed.value && detail.value && text.value !== detail.value.draft.text && !bookLocked.value) {
+    notice('网络已恢复，正在自动保存本地暂存稿…')
+    void flush().catch(caught)
+  }
+}
+function handleOffline() {
+  isOnline.value = false
+  if (detail.value && !bookLocked.value) {
+    saveState.value = '已离线 · 已暂存本地'
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('signed-out', signedOut)
   window.addEventListener('click', closeMenus)
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  window.addEventListener('pagehide', handlePageHide)
+  window.addEventListener('online', handleOnline)
+  window.addEventListener('offline', handleOffline)
   try {
     await init()
   } catch (e) {
@@ -1236,9 +1397,14 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   clearTimeout(timer)
+  clearTimeout(backupTimer)
   clearTimeout(toast)
   window.removeEventListener('signed-out', signedOut)
   window.removeEventListener('click', closeMenus)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  window.removeEventListener('pagehide', handlePageHide)
+  window.removeEventListener('online', handleOnline)
+  window.removeEventListener('offline', handleOffline)
 })
 async function openBook(id: string, chapter?: string, loadChapter = true) {
   await flushIfNeeded()
@@ -1341,6 +1507,7 @@ function setDetail(d: Detail) {
     showPage('稿件变更')
   }
   if (switchedChapter && book.value) {
+    checkLocalDraftBackup(book.value.id, d)
     void loadChapterAnnotations(book.value.id, d.id)
     void loadChapterPendingRevision(book.value.id, d.id)
   }
@@ -1453,6 +1620,7 @@ async function flush(): Promise<Draft> {
   try {
     const result = await saving
     d.draft = result
+    clearLocalDraftBackup(book.value?.id, d.id)
     saveState.value = '工作稿已保存'
     if (book.value) {
       book.value.meta = { ...book.value.meta, lastChapterId: d.id }
@@ -1464,6 +1632,9 @@ async function flush(): Promise<Draft> {
     if (e instanceof ApiError && e.status === 409) {
       remote.value = await api(path)
       showPage('稿件变更')
+    } else if (book.value && detail.value) {
+      saveLocalDraftBackup(book.value.id, detail.value.id, value, d.draft.version)
+      saveState.value = isOnline.value ? '保存失败 · 已暂存本地' : '已离线 · 已暂存本地'
     }
     throw e
   } finally {
@@ -1475,9 +1646,18 @@ async function flushIfNeeded() {
 }
 function changed() {
   if (bookLocked.value) return
-  saveState.value = '等待保存'
+  saveState.value = isOnline.value ? '等待保存' : '已离线 · 已暂存本地'
+  clearTimeout(backupTimer)
+  backupTimer = setTimeout(() => {
+    if (book.value && detail.value) {
+      saveLocalDraftBackup(book.value.id, detail.value.id, text.value, detail.value.draft.version)
+    }
+  }, 300)
   clearTimeout(timer)
-  timer = setTimeout(() => flush().catch(caught), 650)
+  timer = setTimeout(() => {
+    if (!isOnline.value) return
+    flush().catch(caught)
+  }, 650)
 }
 function nameItem(name: string) {
   if (name !== '新建作品' && bookLocked.value) {
@@ -1575,6 +1755,27 @@ watch(showAnnotationRail, (open) => {
   if (!open) annotationFilter.value = 'all'
 })
 
+type StrippedBodyCache = {
+  body: string
+  stripped: string
+  rawIndices: number[]
+}
+let strippedBodyCache: StrippedBodyCache | null = null
+function getStrippedBody(body: string): StrippedBodyCache {
+  if (strippedBodyCache && strippedBodyCache.body === body) return strippedBodyCache
+  let stripped = ''
+  const rawIndices: number[] = []
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]
+    if (!/\s/.test(ch)) {
+      stripped += ch
+      rawIndices.push(i)
+    }
+  }
+  strippedBodyCache = { body, stripped, rawIndices }
+  return strippedBodyCache
+}
+
 function resolveQuoteSpan(
   body: string,
   quote: string,
@@ -1611,15 +1812,7 @@ function resolveQuoteSpan(
 
   const strippedQuote = trimmed.replace(/\s+/g, '')
   if (!strippedQuote) return null
-  let strippedBody = ''
-  const rawIndices: number[] = []
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i]
-    if (!/\s/.test(ch)) {
-      strippedBody += ch
-      rawIndices.push(i)
-    }
-  }
+  const { stripped: strippedBody, rawIndices } = getStrippedBody(body)
   const fuzzyPositions: Array<{ start: number; end: number }> = []
   let fIdx = strippedBody.indexOf(strippedQuote)
   while (fIdx >= 0) {
@@ -1739,6 +1932,15 @@ const highlightedSegments = computed<HighlightSegment[]>(() => {
   return out
 })
 
+let scrollSelectionRaf = 0
+function handleEditorScroll() {
+  syncBackdropScroll()
+  if (!selectionPos.value || scrollSelectionRaf) return
+  scrollSelectionRaf = requestAnimationFrame(() => {
+    scrollSelectionRaf = 0
+    if (selectionPos.value) syncSelection()
+  })
+}
 function syncBackdropScroll() {
   if (!editor.value || !backdrop.value) return
   backdrop.value.scrollTop = editor.value.scrollTop
@@ -2350,20 +2552,18 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
       const oldest = handledReverseSyncGraphIds.values().next().value
       if (oldest) handledReverseSyncGraphIds.delete(oldest)
     }
-    await refresh()
+    await refresh().catch(() => {})
     if (detail.value?.id === graph.chapter && chapterMode.value === 'storyboard') {
       void storyboardEditorRef.value?.reload?.()
     }
-    if (graph.summary?.skipped) {
-      notice(String(graph.summary.reason || '章节状态已变化，已跳过写入'))
-    } else if (graph.kind === 'archive_outline') {
-      notice('策划已根据归档结果重新概括本章小纲')
-    } else if (graph.kind === 'archive_storyboard') {
-      const count = Number(graph.summary?.beatCount ?? 0)
-      notice(count ? `策划已根据归档结果自动拆分 ${count} 条分镜卡片` : '策划已根据归档结果重新拆分分镜')
-    } else {
-      notice('策划已根据归档结果同步更新本章小纲与分镜')
-    }
+    const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
+    const kindLabel =
+      graph.kind === 'archive_outline'
+        ? '反推本章小纲'
+        : graph.kind === 'archive_storyboard'
+          ? '拆分分镜卡片'
+          : '归档反推同步'
+    notice(`${kindLabel}失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
     return
   }
   await refresh()
@@ -2416,20 +2616,18 @@ async function onV2WorkflowFailed(graph: WorkflowGraph) {
       const oldest = handledReverseSyncGraphIds.values().next().value
       if (oldest) handledReverseSyncGraphIds.delete(oldest)
     }
-    await refresh()
+    await refresh().catch(() => {})
     if (detail.value?.id === graph.chapter && chapterMode.value === 'storyboard') {
       void storyboardEditorRef.value?.reload?.()
     }
-    if (graph.summary?.skipped) {
-      notice(String(graph.summary.reason || '章节状态已变化，已跳过写入'))
-    } else if (graph.kind === 'archive_outline') {
-      notice('策划已根据归档结果重新概括本章小纲')
-    } else if (graph.kind === 'archive_storyboard') {
-      const count = Number(graph.summary?.beatCount ?? 0)
-      notice(count ? `策划已根据归档结果自动拆分 ${count} 条分镜卡片` : '策划已根据归档结果重新拆分分镜')
-    } else {
-      notice('策划已根据归档结果同步更新本章小纲与分镜')
-    }
+    const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
+    const kindLabel =
+      graph.kind === 'archive_outline'
+        ? '反推本章小纲'
+        : graph.kind === 'archive_storyboard'
+          ? '拆分分镜卡片'
+          : '归档反推同步'
+    notice(`${kindLabel}失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
     return
   }
   await refresh().catch(() => {})
@@ -3565,6 +3763,7 @@ function archiveRange() {
               <button :class="{ active: fontSize === 16 }" @click="fontSize = 16">小</button>
               <button :class="{ active: fontSize === 18 }" @click="fontSize = 18">中</button>
               <button :class="{ active: fontSize === 20 }" @click="fontSize = 20">大</button>
+              <button :class="{ active: fontSize === 22 }" @click="fontSize = 22">特大</button>
             </div>
           </div>
 
@@ -3755,6 +3954,17 @@ function archiveRange() {
                 />
                 <div v-else class="manuscript-editor-wrap">
                   <div
+                    v-if="pendingLocalBackup && detail && pendingLocalBackup.chapterId === detail.id"
+                    class="v2-local-backup-banner"
+                    role="status"
+                  >
+                    <span>检测到本机未上传的暂存草稿（{{ new Date(pendingLocalBackup.updatedAt).toLocaleString() }}）</span>
+                    <div class="actions">
+                      <button type="button" class="primary" @click="restoreLocalBackup">恢复暂存稿</button>
+                      <button type="button" @click="dismissLocalBackup">忽略</button>
+                    </div>
+                  </div>
+                  <div
                     v-if="resolvedAnnotationRanges.length"
                     ref="backdrop"
                     class="manuscript-backdrop"
@@ -3781,7 +3991,7 @@ function archiveRange() {
                     @keyup="syncSelection"
                     @mouseup="syncSelection"
                     @click="syncActiveAnnotationFromCaret"
-                    @scroll="syncBackdropScroll(); if (selectionPos) syncSelection()"
+                    @scroll="handleEditorScroll"
                     :placeholder="bookLocked ? '当前作品已锁定（只读模式）' : '从这一句开始……（也可切至上方「分镜与小纲」撰写细节分镜并让编辑部起草初稿）'"
                     spellcheck="false"
                   ></textarea>
@@ -4222,11 +4432,19 @@ function archiveRange() {
         </div>
 
         <template v-if="workPage === '稿件变更' && remote">
-          <p>发现其他版本。请比较后选择要继续编辑的稿件。</p>
-          <label>当前编辑器<textarea v-model="text" rows="7"></textarea></label>
-          <label>磁盘正式正文<textarea :value="remote.text" readonly rows="7"></textarea></label>
-          <label>服务器工作稿<textarea :value="remote.draft.text" readonly rows="5"></textarea></label>
-          <div class="actions">
+          <p>发现其他版本（本地编辑器 {{ countWords(text).toLocaleString() }} 字 · 服务器工作稿 {{ countWords(remote.draft.text).toLocaleString() }} 字 · 正式正文 {{ countWords(remote.text).toLocaleString() }} 字）。请对比差异后选择继续编辑的版本。</p>
+          <DiffView
+            :old-text="remote.draft.text || remote.text"
+            :new-text="text"
+            :old-label="remote.draft.text ? '服务器工作稿' : '磁盘正式正文'"
+            new-label="当前编辑器"
+            default-mode="inline"
+          />
+          <details style="margin-top: 12px">
+            <summary style="cursor: pointer; font-size: 13px; color: var(--muted)">展开手动融合编辑</summary>
+            <label style="margin-top: 8px">当前编辑器（可直接微调后保存）<textarea v-model="text" rows="8"></textarea></label>
+          </details>
+          <div class="actions" style="margin-top: 12px">
             <button @click="chooseConflict('formal')">采用磁盘正文</button>
             <button @click="chooseConflict('server')">采用服务器工作稿</button>
             <button class="primary" @click="chooseConflict('draft')">保存编辑器内容</button>
@@ -4257,11 +4475,7 @@ function archiveRange() {
                 new-label="当前工作稿"
                 default-mode="inline"
               />
-              <div class="pair" style="margin-top: 14px">
-                <label>历史正文<textarea readonly rows="10" :value="historyText"></textarea></label>
-                <label>当前工作稿<textarea readonly rows="10" :value="text"></textarea></label>
-              </div>
-              <button v-if="!bookLocked" @click="restoreHistory">取回到工作稿</button>
+              <button v-if="!bookLocked" style="margin-top: 12px" @click="restoreHistory">取回到工作稿</button>
             </template>
           </template>
         </template>

@@ -24,6 +24,7 @@ export function stripEmpty<T extends Record<string, unknown>>(obj: T): Record<st
 export function compactFacts(
   records: (RecordFact & { chapterTitle?: string })[],
   maxCount = 80,
+  focusText = '',
 ) {
   const latest = new Map<string, RecordFact & { chapterTitle?: string }>()
   const events: (RecordFact & { chapterTitle?: string })[] = []
@@ -37,7 +38,40 @@ export function compactFacts(
     latest.set(JSON.stringify([f.kind, owner, f.key]), f)
   }
   const active = [...latest.values()].filter((f) => f.action !== 'end')
-  const merged = [...active, ...events].slice(-maxCount)
+
+  // Bucketed quota: never let accumulated historical events/disclosures push active character states,
+  // possessions, or open_actions out of the context window in long novels (50+ chapters).
+  let merged: (RecordFact & { chapterTitle?: string })[]
+  if (active.length + events.length <= maxCount) {
+    merged = [...active, ...events]
+  } else {
+    const activeBudget = Math.min(active.length, Math.max(1, Math.ceil(maxCount * 0.65)))
+    const eventBudget = Math.max(0, maxCount - activeBudget)
+    let pickedActive: (RecordFact & { chapterTitle?: string })[]
+    if (active.length <= activeBudget) {
+      pickedActive = active
+    } else {
+      const scored = active.map((f, idx) => {
+        let score = 0
+        if (f.kind === 'open_action') score += 100
+        if (f.kind === 'possession' || f.kind === 'condition') score += 20
+        if (focusText) {
+          if (f.subject && focusText.includes(f.subject)) score += 40
+          if (f.key && focusText.includes(f.key)) score += 30
+        }
+        return { f, idx, score }
+      })
+      const top = scored
+        .sort((a, b) => b.score - a.score || b.idx - a.idx)
+        .slice(0, activeBudget)
+        .sort((a, b) => a.idx - b.idx)
+        .map((x) => x.f)
+      pickedActive = top
+    }
+    const pickedEvents = eventBudget > 0 ? events.slice(-eventBudget) : []
+    merged = [...pickedActive, ...pickedEvents]
+  }
+
   return merged.map((f) =>
     stripEmpty({
       id: f.id,
@@ -54,6 +88,43 @@ export function compactFacts(
   )
 }
 
+function excerptOutlineForVolume(outline: string, volumeName: string, maxChars: number): string {
+  const text = outline.trim()
+  if (!text || text.length <= maxChars) return text
+  if (volumeName) {
+    const idx = text.indexOf(volumeName)
+    if (idx >= 0) {
+      const headBudget = Math.min(1200, Math.floor(maxChars * 0.28))
+      const windowBudget = maxChars - headBudget - 40
+      const head = text.slice(0, headBudget)
+      const start = Math.max(headBudget, idx - Math.floor(windowBudget * 0.25))
+      const slice = text.slice(start, start + windowBudget)
+      if (start <= headBudget) return text.slice(0, maxChars) + '…'
+      return `${head}\n…（前文略，可用 search_book 检索完整总纲）…\n${slice}${start + windowBudget < text.length ? '…' : ''}`
+    }
+  }
+  return text.slice(0, maxChars) + '…（总纲较长已截断，可用 search_book 按需检索）'
+}
+
+function buildRecentChapterDigests(book: Book, cid: string, limit = 5) {
+  const earlier = book.earlier(cid)
+  if (!earlier.length) return []
+  const recent = earlier.slice(-limit)
+  return recent
+    .map((c) => {
+      const outline = book.chapterOutline(c.id).trim()
+      const summary = outline
+        ? outline.slice(0, 180) + (outline.length > 180 ? '…' : '')
+        : ''
+      return stripEmpty({
+        volume: c.volume,
+        title: c.title,
+        summary: summary || undefined,
+      })
+    })
+    .filter((x) => Object.keys(x).length > 1)
+}
+
 export function buildPlannerPayload(
   book: Book,
   cid: string,
@@ -68,18 +139,18 @@ export function buildPlannerPayload(
 ) {
   const ch = book.chapter(cid)
   const rawNotes = book.notes()
-  // Omit writer-only style and empty notes fields to avoid wasting planner tokens.
+  // Omit writer-only style and empty notes fields; apply sane per-slot budgets for long novels
+  // so 50k+ char master outlines never blow up prompt token limits.
   const notes = stripEmpty({
-    world: rawNotes.world,
-    outline: rawNotes.outline,
-    characters: rawNotes.characters,
-    notes: rawNotes.notes,
+    world: rawNotes.world ? rawNotes.world.slice(0, 4000) : '',
+    outline: rawNotes.outline ? excerptOutlineForVolume(rawNotes.outline, ch.volume, 5000) : '',
+    characters: rawNotes.characters ? rawNotes.characters.slice(0, 3000) : '',
+    notes: rawNotes.notes ? rawNotes.notes.slice(0, 2500) : '',
   })
   const volumeSummary = book.volumes().find((v) => v.name === ch.volume)?.summary ?? ''
   const chapterOutline = book.chapterOutline(cid)
   const allCharacters = book.characters().map(({ id: _id, version: _v, ...profile }) => profile)
   const allLore = book.lore().map(({ id: _id, version: _v, ...entry }) => entry)
-  const priorFacts = compactFacts(book.facts(cid))
 
   const focusText = [
     volumeSummary,
@@ -88,6 +159,8 @@ export function buildPlannerPayload(
     params.previous.slice(-1200),
     ...params.scenes.flatMap((s) => [s.pov, s.goal, ...s.characters, ...s.topics, ...s.visible]),
   ].join(' ')
+  const priorFacts = compactFacts(book.facts(cid), 80, focusText)
+  const recentChapters = buildRecentChapterDigests(book, cid, 5)
 
   const budget = params.compactBudget ?? 14_000
   const rawSize =
@@ -152,6 +225,7 @@ export function buildPlannerPayload(
     }
   }
   payload.priorFacts = priorFacts
+  if (recentChapters.length) payload.recentChapters = recentChapters
   if (params.scenes.length) payload.scenes = params.scenes
   if (params.previous) payload.previous = params.previous.slice(-1800)
   if (trimmedHistory.length) payload.history = trimmedHistory
@@ -325,7 +399,7 @@ export function buildChiefPayload(
       title: book.title,
       genre: meta.genre,
       synopsis: meta.synopsis,
-      outline: rawNotes.outline ? rawNotes.outline.slice(0, 4000) : undefined,
+      outline: rawNotes.outline ? excerptOutlineForVolume(rawNotes.outline, ch.volume, 4000) : undefined,
       worldSummary: rawNotes.world ? rawNotes.world.slice(0, 1500) : undefined,
     }),
     chapterIndex,
@@ -387,14 +461,15 @@ export function material(
     })
     .filter((entry) => Object.keys(entry).length > 1)
 
-  // Strictly expose ONLY public lore entries explicitly relevant to the scene's goal, topics, or visible clues.
+  // Strictly expose ONLY public lore entries explicitly relevant to the scene's goal, topics, visible clues, or present characters.
   const terms = [scene.goal, ...scene.topics, ...scene.visible].join(' ')
   const allLore = preloaded?.loreEntries ?? book.lore()
   const lore = allLore
     .filter(
       (l) =>
         l.visibility === 'public' &&
-        [l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && terms.includes(k.trim())),
+        ([l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && terms.includes(k.trim())) ||
+          (l.relatedCharacters ?? []).some((rc) => rc.trim() && present.has(norm(rc)))),
     )
     .map((l) => ({
       title: l.title,
@@ -601,13 +676,14 @@ export function buildRevisionPayload(
     ? `请以本章现有${ch.revision ? '定稿' : '工作稿'}正文为底本，严格落实作者的修订要求（authorInstruction），输出修订后的完整章节正文。保留未被要求改动的情节顺序、人物状态、事实依据与视角边界；不要只输出局部修改片段，也不要附带任何说明或回复，直接输出可直接替换正文的完整章节文本。`
     : '根据审稿确认的问题清单，对本章全文进行一次性完整重写。逐条落实所有已勾选的修订问题，通盘理顺段落顺序、场景衔接、视角边界与叙事节奏；保留原稿未被质疑的有效情节，不要只输出局部片段，也不要附带说明或审稿回复，只输出可直接替换工作稿的完整章节正文。'
 
+  // Static chapter/world context FIRST for prefix-cache friendliness; dynamic task & review issues LAST.
   const payload: Record<string, unknown> = {
-    task: wordDirective ? `${baseTask}\n\n${wordDirective}` : baseTask,
     chapter: ch.title,
-    draft: sourceText,
   }
-  if (reviewIssues.length) payload.reviewIssues = reviewIssues
-  if (instruction.trim()) payload.authorInstruction = instruction.trim()
+  if (sceneMaterials.length) payload.scenes = sceneMaterials
+  if (charMap.size) payload.characters = [...charMap.values()]
+  if (loreMap.size) payload.lore = [...loreMap.values()]
+  payload.draft = sourceText
   if (chapterWordBudget) {
     payload.chapterWordBudget = {
       ...chapterWordBudget,
@@ -621,9 +697,9 @@ export function buildRevisionPayload(
       guide: wordDirective,
     }
   }
-  if (sceneMaterials.length) payload.scenes = sceneMaterials
-  if (charMap.size) payload.characters = [...charMap.values()]
-  if (loreMap.size) payload.lore = [...loreMap.values()]
+  if (reviewIssues.length) payload.reviewIssues = reviewIssues
+  if (instruction.trim()) payload.authorInstruction = instruction.trim()
+  payload.task = wordDirective ? `${baseTask}\n\n${wordDirective}` : baseTask
 
   return { payload, usedSources: [...usedSources] }
 }
@@ -657,28 +733,29 @@ export function buildLengthAdjustPayload(
       ? `请将本章现有正文（当前约 ${actualWords} 字）自然扩写至目标字数区间 ${budget.min}–${budget.max} 字（基准目标约 ${budget.target} 字，约需净增 ${deltaWords} 字）。通过充实动作细节、环境感官、人物对白交锋、停顿留白与场景张力来丰满篇幅，严禁空洞比喻、同义反复或 AI 腔注水，也不得违背原有情节脉络、人物设定与视角边界。直接输出完整章节正文，不附任何解释、标题或字数说明。`
       : `请将本章现有正文（当前约 ${actualWords} 字）精准精简至目标字数区间 ${budget.min}–${budget.max} 字（基准目标约 ${budget.target} 字，约需净减 ${deltaWords} 字）。通过删减重复解释、冗长心理铺垫、无效修饰与拖沓过渡来收紧节奏、提高叙事密度，完整保留所有核心事件、伏笔线索、物品交接、视角信息差与人物神韵，切忌写成大纲提要。直接输出完整章节正文，不附任何解释、标题或字数说明。`
 
+  // Static chapter/world context FIRST for prefix-cache friendliness; volatile adjustment directive LAST.
   const payload: Record<string, unknown> = {
-    task,
     chapter: ch.title,
-    draft: sourceText,
-    lengthAdjust: {
-      mode,
-      actualWords,
-      target: budget.target,
-      min: budget.min,
-      max: budget.max,
-      tolerancePct: budget.tolerancePct,
-      suggestedDelta: mode === 'expand' ? deltaWords : -deltaWords,
-    },
-    chapterWordBudget: {
-      ...budget,
-      guide: `最终成品字数请务必落在 ${budget.min}–${budget.max} 字之间，并尽量贴近基准 ${budget.target} 字。`,
-    },
   }
-  if (instruction.trim()) payload.authorInstruction = instruction.trim()
   if (sceneMaterials.length) payload.scenes = sceneMaterials
   if (charMap.size) payload.characters = [...charMap.values()]
   if (loreMap.size) payload.lore = [...loreMap.values()]
+  payload.draft = sourceText
+  payload.lengthAdjust = {
+    mode,
+    actualWords,
+    target: budget.target,
+    min: budget.min,
+    max: budget.max,
+    tolerancePct: budget.tolerancePct,
+    suggestedDelta: mode === 'expand' ? deltaWords : -deltaWords,
+  }
+  payload.chapterWordBudget = {
+    ...budget,
+    guide: `最终成品字数请务必落在 ${budget.min}–${budget.max} 字之间，并尽量贴近基准 ${budget.target} 字。`,
+  }
+  if (instruction.trim()) payload.authorInstruction = instruction.trim()
+  payload.task = task
 
   return { payload, usedSources: [...usedSources] }
 }
@@ -770,7 +847,7 @@ const PUNCT_MAP: Record<string, string> = {
   '、': ',',
 }
 
-interface NormalizedTextIndex {
+export interface NormalizedTextIndex {
   norm: string
   map: number[]
 }

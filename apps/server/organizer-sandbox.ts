@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -130,8 +131,10 @@ export function createOrganizerSandbox(
   signal: AbortSignal,
   validatePlanRaw: (raw: string) => PlanValidationSummary,
 ): OrganizerSandbox {
-  const pythonBin = findPythonBinary()
+  const pythonDisabled = process.env.XUANDE_SANDBOX_PYTHON === 'false'
+  const pythonBin = pythonDisabled ? null : findPythonBinary()
   const workDir = mkdtempSync(join(tmpdir(), SANDBOX_PREFIX))
+  const realWorkDir = realpathSync(workDir)
   const inboxDir = join(workDir, 'inbox')
   mkdirSync(inboxDir, { recursive: true })
 
@@ -166,6 +169,13 @@ export function createOrganizerSandbox(
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
       throw new Error('禁止访问临时沙箱目录之外的路径')
     }
+    if (existsSync(full)) {
+      const realFull = realpathSync(full)
+      const realRel = relative(realWorkDir, realFull)
+      if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) {
+        throw new Error('禁止通过符号链接访问临时沙箱目录之外的路径')
+      }
+    }
     return full
   }
 
@@ -180,13 +190,34 @@ export function createOrganizerSandbox(
     return readFileSync(planPath, 'utf8')
   }
 
+  const killProcessTree = (child: ChildProcess) => {
+    try {
+      if (process.platform === 'win32') {
+        if (child.pid) {
+          spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            timeout: 3000,
+          })
+        } else {
+          child.kill('SIGKILL')
+        }
+      } else if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      } else {
+        child.kill('SIGKILL')
+      }
+    } catch {
+      // already exited
+    }
+  }
+
   const killAllChildren = () => {
     for (const child of children) {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // already exited
-      }
+      killProcessTree(child)
     }
     children.clear()
   }
@@ -279,7 +310,20 @@ export function createOrganizerSandbox(
       if (!code.trim()) return textResult({ error: 'Python 代码不能为空' })
       const timeoutMs = Math.max(3, Math.min(60, Math.round(Number(params.timeoutSec || 30)))) * 1000
       const scriptName = `_step_${++stepCounter}.py`
-      writeFileSync(join(workDir, scriptName), code, 'utf8')
+      const prelude =
+        process.platform === 'linux'
+          ? [
+              'try:',
+              '    import resource as _r',
+              '    _r.setrlimit(_r.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))',
+              '    _r.setrlimit(_r.RLIMIT_NOFILE, (64, 64))',
+              '    _r.setrlimit(_r.RLIMIT_CPU, (60, 60))',
+              'except Exception:',
+              '    pass',
+              '',
+            ].join('\n')
+          : ''
+      writeFileSync(join(workDir, scriptName), prelude + code, 'utf8')
 
       const env: Record<string, string> = {
         PATH: process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
@@ -305,6 +349,7 @@ export function createOrganizerSandbox(
         const child = spawn(pythonBin, ['-I', '-X', 'utf8', scriptName], {
           cwd: workDir,
           env,
+          detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         children.add(child)
@@ -318,21 +363,13 @@ export function createOrganizerSandbox(
         let timedOut = false
 
         const onAbort = () => {
-          try {
-            child.kill('SIGKILL')
-          } catch {
-            // ignore
-          }
+          killProcessTree(child)
         }
         signal.addEventListener('abort', onAbort, { once: true })
 
         const timer = setTimeout(() => {
           timedOut = true
-          try {
-            child.kill('SIGKILL')
-          } catch {
-            // ignore
-          }
+          killProcessTree(child)
         }, timeoutMs)
 
         child.stdout?.on('data', (chunk: Buffer) => {

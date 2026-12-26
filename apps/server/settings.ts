@@ -48,16 +48,52 @@ export type RequestFrom = (typeof requestFromModes)[number]
 export const EXTERNAL_HUB = Symbol('xuande.externalHub')
 export const DEFAULT_GATEWAY_CONCURRENCY = 3
 
-function isValidHttpApiUrl(v: string) {
+function isBlockedServerHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host) return true
+  // Always block cloud instance metadata & link-local / unspecified addresses (SSRF defense)
+  if (
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata'
+  ) {
+    return true
+  }
+  if (process.env.XUANDE_ALLOW_PRIVATE_GATEWAYS === 'false') {
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.startsWith('fc') ||
+      host.startsWith('fd')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isValidHttpApiUrl(v: string, forServer = false) {
   try {
     const parsed = new URL(v)
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      !parsed.search &&
-      !parsed.hash &&
-      !parsed.username &&
-      !parsed.password
-    )
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false
+    }
+    if (forServer && isBlockedServerHost(parsed.hostname)) return false
+    return true
   } catch {
     return false
   }
@@ -302,10 +338,19 @@ export class Settings {
     return [iv, cipher.getAuthTag(), value].map((b) => b.toString('base64')).join('.')
   }
   private decrypt(value: string) {
-    const [iv, tag, data] = value.split('.').map((s) => Buffer.from(s, 'base64'))
-    const cipher = createDecipheriv('aes-256-gcm', this.secret, iv)
-    cipher.setAuthTag(tag)
-    return Buffer.concat([cipher.update(data), cipher.final()]).toString()
+    const parts = value.split('.')
+    if (parts.length !== 3) fail(500, '网关密钥密文格式已损坏，请重新保存 API Key')
+    const [iv, tag, data] = parts.map((s) => Buffer.from(s, 'base64'))
+    if (iv.byteLength !== 12 || tag.byteLength !== 16) {
+      fail(500, '网关密钥密文校验失败，请重新保存 API Key')
+    }
+    try {
+      const cipher = createDecipheriv('aes-256-gcm', this.secret, iv)
+      cipher.setAuthTag(tag)
+      return Buffer.concat([cipher.update(data), cipher.final()]).toString()
+    } catch {
+      fail(500, '无法解密已保存的网关 API Key，请检查 secrets/gateway.key 或重新填写')
+    }
   }
   gateway(input: Omit<z.infer<typeof gatewaySchema>, 'maxConcurrency'> & { maxConcurrency?: number }) {
     const gid = input.id ?? id()
@@ -321,7 +366,10 @@ export class Settings {
     if (requestFrom === 'bridge' && !isValidVirtualTargetUrl(url, 'bridge:') && !isValidHttpApiUrl(url)) {
       fail(400, '本地桥接地址请使用 bridge://<worker标识> 或本机 HTTP(S) API 前缀')
     }
-    if ((requestFrom === 'server' || requestFrom === 'client') && !isValidHttpApiUrl(url)) {
+    if (requestFrom === 'server' && !isValidHttpApiUrl(url, true)) {
+      fail(400, '请填写合法且允许访问的 HTTP(S) API 前缀（禁止云元数据或受限内网地址）')
+    }
+    if (requestFrom === 'client' && !isValidHttpApiUrl(url, false)) {
       fail(400, '请填写 HTTP(S) API 前缀')
     }
     if (requestFrom === 'client' && input.key) fail(400, '客户端密钥请仅保存在浏览器中')

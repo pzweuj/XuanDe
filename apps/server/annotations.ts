@@ -1,7 +1,12 @@
-import { findVerbatimEvidence } from './context.js'
+import { findVerbatimEvidence, type NormalizedTextIndex } from './context.js'
 import type { Book } from './storage.js'
 import type { AnnotationRecord, AnnotationSource } from './story.js'
 import { hash, transaction } from './util.js'
+
+export interface VerbatimIndexCache {
+  raw?: NormalizedTextIndex
+  punct?: NormalizedTextIndex
+}
 
 export interface ReviewReportLike {
   source: Exclude<AnnotationSource, 'author'>
@@ -39,6 +44,7 @@ export function locateQuoteOffset(
   text: string,
   quote: string,
   hintOffset = -1,
+  indexCache?: VerbatimIndexCache,
 ): { startOffset: number; endOffset: number; matchedQuote: string } | null {
   if (!quote || !text) return null
 
@@ -51,27 +57,30 @@ export function locateQuoteOffset(
     return { startOffset: hintOffset, endOffset: hintOffset + quote.length, matchedQuote: quote }
   }
 
-  // 2. Find all exact occurrences and pick the closest to hintOffset
-  const exactPositions: number[] = []
-  let idx = text.indexOf(quote)
-  while (idx >= 0) {
-    exactPositions.push(idx)
-    idx = text.indexOf(quote, idx + Math.max(1, quote.length))
-  }
-  if (exactPositions.length > 0) {
-    const best =
-      hintOffset >= 0
-        ? exactPositions.reduce((a, b) =>
-            Math.abs(a - hintOffset) <= Math.abs(b - hintOffset) ? a : b,
-          )
-        : exactPositions[0]
-    return { startOffset: best, endOffset: best + quote.length, matchedQuote: quote }
+  const pickClosest = (needle: string): number => {
+    const positions: number[] = []
+    let idx = text.indexOf(needle)
+    while (idx >= 0) {
+      positions.push(idx)
+      idx = text.indexOf(needle, idx + Math.max(1, needle.length))
+    }
+    if (!positions.length) return -1
+    if (hintOffset < 0 || positions.length === 1) return positions[0]
+    return positions.reduce((a, b) =>
+      Math.abs(a - hintOffset) <= Math.abs(b - hintOffset) ? a : b,
+    )
   }
 
-  // 3. Fallback to punctuation/whitespace-tolerant verbatim alignment
-  const fuzzy = findVerbatimEvidence(text, quote)
+  // 2. Find all exact occurrences and pick the closest to hintOffset
+  const exactPos = pickClosest(quote)
+  if (exactPos >= 0) {
+    return { startOffset: exactPos, endOffset: exactPos + quote.length, matchedQuote: quote }
+  }
+
+  // 3. Fallback to punctuation/whitespace-tolerant verbatim alignment, still preferring hintOffset proximity
+  const fuzzy = findVerbatimEvidence(text, quote, indexCache)
   if (fuzzy) {
-    const pos = text.indexOf(fuzzy)
+    const pos = pickClosest(fuzzy)
     if (pos >= 0) {
       return { startOffset: pos, endOffset: pos + fuzzy.length, matchedQuote: fuzzy }
     }
@@ -98,6 +107,7 @@ export function listReconciledAnnotations(book: Book, cid: string): AnnotationRe
     updated: number
   }> = []
   const now = Date.now()
+  const indexCache: VerbatimIndexCache = {}
 
   const reconciled = list.map((ann) => {
     if (!ann.quote) {
@@ -111,7 +121,7 @@ export function listReconciledAnnotations(book: Book, cid: string): AnnotationRe
     ) {
       return { ...ann, stale: false }
     }
-    const located = locateQuoteOffset(text, ann.quote, ann.startOffset)
+    const located = locateQuoteOffset(text, ann.quote, ann.startOffset, indexCache)
     if (located) {
       if (
         located.startOffset !== ann.startOffset ||
@@ -171,44 +181,52 @@ export function mountReviewAnnotations(
   const text = book.draft(ch).text
   const currentHash = hash(text)
 
-  // Check dismissed annotations to avoid re-flagging identical dismissed issues
-  const dismissedKeys = new Set(
-    book
-      .annotations(cid)
-      .filter((a) => a.status === 'dismissed')
-      .map((a) => `${a.source}\0${a.quote}\0${a.issue}`),
+  // Check dismissed annotations to avoid re-flagging identical or semantically equivalent dismissed issues
+  const normKey = (s: string) => s.replace(/[\s，。！？；：、“”‘’"'（）()《》【】\[\]…—\-]+/g, '')
+  const dismissedList = book.annotations(cid).filter((a) => a.status === 'dismissed')
+  const dismissedKeys = new Set(dismissedList.map((a) => `${a.source}\0${a.quote}\0${a.issue}`))
+  const dismissedSoftKeys = new Set(
+    dismissedList
+      .filter((a) => a.quote && a.type)
+      .map((a) => `${a.source}\0${normKey(a.quote)}\0${a.type}`),
   )
 
-  book.clearAiAnnotations(cid, sourcesToReplace)
-
+  const indexCache: VerbatimIndexCache = {}
   const created: AnnotationRecord[] = []
   const seen = new Set<string>()
-  for (const item of items) {
-    const dedupKey = `${item.source}\0${item.quote}\0${item.issue}`
-    if (seen.has(dedupKey) || dismissedKeys.has(dedupKey)) continue
-    seen.add(dedupKey)
+  transaction(book.db, () => {
+    book.clearAiAnnotations(cid, sourcesToReplace)
 
-    const located = item.quote ? locateQuoteOffset(text, item.quote) : null
-    // Skip unanchored continuity/editor issues that don't exist in text; allow chapter-level storyboard notes
-    if (!located && item.source !== 'storyboard') continue
+    for (const item of items) {
+      const dedupKey = `${item.source}\0${item.quote}\0${item.issue}`
+      const softKey = item.quote && item.type ? `${item.source}\0${normKey(item.quote)}\0${item.type}` : ''
+      if (seen.has(dedupKey) || dismissedKeys.has(dedupKey) || (softKey && dismissedSoftKeys.has(softKey))) {
+        continue
+      }
+      seen.add(dedupKey)
 
-    const record = book.addAnnotation({
-      chapter: cid,
-      draftHash: currentHash,
-      source: item.source,
-      quote: located?.matchedQuote ?? item.quote ?? '',
-      startOffset: located?.startOffset ?? -1,
-      endOffset: located?.endOffset ?? -1,
-      severity: item.severity ?? 'minor',
-      type: item.type ?? '',
-      issue: item.issue,
-      evidence: item.evidence ?? '',
-      suggestion: item.suggestion ?? '',
-      status: 'open',
-      runId,
-    })
-    created.push(record)
-  }
+      const located = item.quote ? locateQuoteOffset(text, item.quote, -1, indexCache) : null
+      // Skip unanchored continuity/editor issues that don't exist in text; allow chapter-level storyboard notes
+      if (!located && item.source !== 'storyboard') continue
+
+      const record = book.addAnnotation({
+        chapter: cid,
+        draftHash: currentHash,
+        source: item.source,
+        quote: located?.matchedQuote ?? item.quote ?? '',
+        startOffset: located?.startOffset ?? -1,
+        endOffset: located?.endOffset ?? -1,
+        severity: item.severity ?? 'minor',
+        type: item.type ?? '',
+        issue: item.issue,
+        evidence: item.evidence ?? '',
+        suggestion: item.suggestion ?? '',
+        status: 'open',
+        runId,
+      })
+      created.push(record)
+    }
+  })
   return created
 }
 
@@ -234,12 +252,13 @@ export function mergeAnnotationSpans(
   }> = []
   const unanchored: AnnotationRecord[] = []
 
+  const indexCache: VerbatimIndexCache = {}
   for (const ann of annotations) {
     if (!ann.quote) {
       unanchored.push(ann)
       continue
     }
-    const located = locateQuoteOffset(text, ann.quote, ann.startOffset)
+    const located = locateQuoteOffset(text, ann.quote, ann.startOffset, indexCache)
     if (!located) {
       unanchored.push(ann)
       continue
@@ -317,6 +336,42 @@ export function mergeAnnotationSpans(
   })
 
   return { blocks, unanchored }
+}
+
+/**
+ * Trim accidental leading/trailing context echo produced by an LLM during local rewrite
+ * and preserve original leading/trailing newlines so paragraph boundaries stay intact.
+ */
+export function sanitizeLocalReplacement(
+  rawReplacement: string,
+  originalText: string,
+  contextBefore: string,
+  contextAfter: string,
+): string {
+  let out = rawReplacement.trim()
+  if (!out) return originalText
+
+  // Strip prefix overlap with contextBefore tail (>= 6 chars)
+  const maxBefore = Math.min(out.length, contextBefore.length, 120)
+  for (let len = maxBefore; len >= 6; len--) {
+    if (out.startsWith(contextBefore.slice(-len))) {
+      out = out.slice(len).trimStart()
+      break
+    }
+  }
+  // Strip suffix overlap with contextAfter head (>= 6 chars)
+  const maxAfter = Math.min(out.length, contextAfter.length, 120)
+  for (let len = maxAfter; len >= 6; len--) {
+    if (out.endsWith(contextAfter.slice(0, len))) {
+      out = out.slice(0, -len).trimEnd()
+      break
+    }
+  }
+  if (!out) return originalText
+
+  const leadingNl = originalText.match(/^\n+/)?.[0] ?? ''
+  const trailingNl = originalText.match(/\n+$/)?.[0] ?? ''
+  return leadingNl + out.replace(/^\n+|\n+$/g, '') + trailingNl
 }
 
 /**

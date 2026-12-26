@@ -101,8 +101,26 @@ export function buildResearchTools(
       required: ['query'],
     },
     execute: async (_id, params: { query: string; limit?: number }) => {
-      const limit = Math.min(20, Math.max(1, Number(params.limit || 8)))
-      let hits = book.search(String(params.query ?? ''))
+      const limit = Math.min(25, Math.max(1, Number(params.limit || 12)))
+      const q = String(params.query ?? '').trim()
+      const queries = new Set<string>([q])
+      const cards = book.characters()
+      const matchedCard = cards.find((c) => c.name === q || c.aliases.includes(q))
+      if (matchedCard) {
+        queries.add(matchedCard.name)
+        for (const a of matchedCard.aliases.slice(0, 4)) queries.add(a)
+      }
+      const seen = new Set<string>()
+      let hits = [] as ReturnType<typeof book.search>
+      for (const term of queries) {
+        if (!term) continue
+        for (const h of book.search(term)) {
+          const key = `${h.type}\0${h.id}\0${h.snippet}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          hits.push(h)
+        }
+      }
       if (scope === 'earlier') {
         hits = hits.filter(
           (h) =>
@@ -198,7 +216,7 @@ export function buildResearchTools(
       const ch = chapters.find((c) => c.title === q) ?? chapters.find((c) => c.title.includes(q))
       if (!ch) return textResult({ found: false, message: `未找到章节「${q}」` })
       const full = ch.revision ? book.revision(ch.revision) : book.draft(ch).text
-      const len = Math.min(2500, Math.max(100, Number(params.length || 1500)))
+      const len = Math.min(3000, Math.max(100, Number(params.length || 2000)))
       const rawOffset = Number(params.offset ?? 0)
       const start = rawOffset < 0 ? Math.max(0, full.length + rawOffset) : Math.min(full.length, rawOffset)
       return textResult({
@@ -236,7 +254,7 @@ export function buildResearchTools(
           if (params.kind && f.kind !== params.kind) return false
           return true
         })
-        .slice(0, 25)
+        .slice(-25)
         .map((f) => ({
           id: f.id,
           chapter: f.chapterTitle,
@@ -845,16 +863,20 @@ export function buildChiefTools(
         },
       },
       execute: async (_id, params: { chapterId?: string; chapterTitle?: string }) => {
-        const ch = resolveChapter(params.chapterId, params.chapterTitle)
-        if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
-        const res = await callbacks.dispatchReview!(ch.id)
-        callbacks.onAction({
-          type: 'dispatch_review',
-          chapterId: ch.id,
-          chapterTitle: ch.title,
-          graphId: res.graphId,
-        })
-        return textResult({ ok: true, chapter: ch.title, ...res })
+        try {
+          const ch = resolveChapter(params.chapterId, params.chapterTitle)
+          if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+          const res = await callbacks.dispatchReview!(ch.id)
+          callbacks.onAction({
+            type: 'dispatch_review',
+            chapterId: ch.id,
+            chapterTitle: ch.title,
+            graphId: res.graphId,
+          })
+          return textResult({ ok: true, chapter: ch.title, ...res })
+        } catch (err) {
+          return textResult({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        }
       },
     })
   }
@@ -873,16 +895,20 @@ export function buildChiefTools(
         },
       },
       execute: async (_id, params: Record<string, unknown>) => {
-        const res = await callbacks.dispatchBlueprintOutlines!({
-          volumeName: params.volumeName as string | undefined,
-          instruction: params.instruction as string | undefined,
-          overwriteExisting: Boolean(params.overwriteExisting),
-        })
-        callbacks.onAction({
-          type: 'dispatch_blueprint',
-          graphId: res.graphId,
-        })
-        return textResult({ ok: true, ...res })
+        try {
+          const res = await callbacks.dispatchBlueprintOutlines!({
+            volumeName: params.volumeName as string | undefined,
+            instruction: params.instruction as string | undefined,
+            overwriteExisting: Boolean(params.overwriteExisting),
+          })
+          callbacks.onAction({
+            type: 'dispatch_blueprint',
+            graphId: res.graphId,
+          })
+          return textResult({ ok: true, ...res })
+        } catch (err) {
+          return textResult({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        }
       },
     })
   }
@@ -901,16 +927,20 @@ export function buildChiefTools(
         },
       },
       execute: async (_id, params: { chapterId?: string; chapterTitle?: string }) => {
-        const ch = resolveChapter(params.chapterId, params.chapterTitle)
-        if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
-        const res = await callbacks.dispatchDraft!(ch.id)
-        callbacks.onAction({
-          type: 'dispatch_draft',
-          chapterId: ch.id,
-          chapterTitle: ch.title,
-          graphId: res.graphId,
-        })
-        return textResult({ ok: true, chapter: ch.title, ...res })
+        try {
+          const ch = resolveChapter(params.chapterId, params.chapterTitle)
+          if (!ch) return textResult({ ok: false, message: '未找到目标章节' })
+          const res = await callbacks.dispatchDraft!(ch.id)
+          callbacks.onAction({
+            type: 'dispatch_draft',
+            chapterId: ch.id,
+            chapterTitle: ch.title,
+            graphId: res.graphId,
+          })
+          return textResult({ ok: true, chapter: ch.title, ...res })
+        } catch (err) {
+          return textResult({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        }
       },
     })
   }

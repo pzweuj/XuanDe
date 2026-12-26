@@ -12,7 +12,7 @@
  *   node xuande-bridge.mjs --url http://127.0.0.1:3000 --key xd_mcp_xxx --mode codex --worker codex
  *   node xuande-bridge.mjs --url http://127.0.0.1:3000 --key xd_mcp_xxx --mode openai --upstream http://127.0.0.1:11434/v1
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 
 function parseArgs(argv) {
@@ -46,6 +46,7 @@ Options:
   --upstream-key <key>    For --mode openai: optional Bearer key for local upstream
   --cmd <command>         For --mode custom: shell command reading JSON task on stdin
   --cwd <dir>             Working directory for CLI subprocesses (default: OS tmpdir)
+  --max-concurrency <n>   Max concurrent tasks executed by this bridge (default: 4)
   --allow-tools           For --mode claude: keep Claude Code default tools enabled
 `)
   process.exit(0)
@@ -60,6 +61,7 @@ const upstreamOverride = (args.upstream || process.env.XUANDE_BRIDGE_UPSTREAM ||
 const upstreamKey = args['upstream-key'] || process.env.XUANDE_BRIDGE_UPSTREAM_KEY || ''
 const customCmd = args.cmd || process.env.XUANDE_BRIDGE_CMD || ''
 const workDir = args.cwd || tmpdir()
+const maxConcurrency = Math.max(1, Math.min(32, Number(args['max-concurrency'] || process.env.XUANDE_BRIDGE_CONCURRENCY || 4) || 4))
 const allowTools = args['allow-tools'] === 'true'
 
 if (!mcpKey) {
@@ -78,7 +80,7 @@ if (typeof WebSocket !== 'function') {
 function buildWsUrl() {
   const u = new URL('/api/mcp/bridge', serverUrl + '/')
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'
-  u.searchParams.set('key', mcpKey)
+  // Authenticate via the first `hello` frame instead of URL query string so keys never leak into proxy access logs.
   return u.toString()
 }
 
@@ -114,9 +116,30 @@ function spawnShellSafe(bin, cliArgs, cwd) {
   return spawn(bin, cliArgs, {
     cwd,
     shell: isWin,
+    detached: !isWin,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: process.env,
   })
+}
+
+function killChildTree(child) {
+  try {
+    if (process.platform === 'win32') {
+      if (child.pid) {
+        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 3000 })
+      } else {
+        child.kill('SIGKILL')
+      }
+    } else if (child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGTERM')
+      } catch {
+        child.kill('SIGTERM')
+      }
+    } else {
+      child.kill('SIGTERM')
+    }
+  } catch {}
 }
 
 async function runClaudeTask(ws, task, signal) {
@@ -129,13 +152,14 @@ async function runClaudeTask(ws, task, signal) {
   const cliArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence']
   if (!allowTools) cliArgs.push('--tools', '')
   if (model) cliArgs.push('--model', model)
-  if (task.system) cliArgs.push('--system-prompt', task.system)
+  // On Windows, avoid passing multi-line/untrusted system prompts through cmd.exe CLI args
+  // (prevents command injection & 8191-char command-line truncation); pass via stdin instead.
+  const passSystemInStdin = process.platform === 'win32'
+  if (task.system && !passSystemInStdin) cliArgs.push('--system-prompt', task.system)
 
-  const prompt = composeConversationPrompt(task, false)
+  const prompt = composeConversationPrompt(task, passSystemInStdin)
   const child = spawnShellSafe('claude', cliArgs, workDir)
-  const onAbort = () => {
-    try { child.kill('SIGTERM') } catch {}
-  }
+  const onAbort = () => killChildTree(child)
   signal.addEventListener('abort', onAbort, { once: true })
 
   let buffer = ''
@@ -214,9 +238,7 @@ async function runCodexTask(ws, task, signal) {
 
   const prompt = composeConversationPrompt(task, true)
   const child = spawnShellSafe('codex', cliArgs, workDir)
-  const onAbort = () => {
-    try { child.kill('SIGTERM') } catch {}
-  }
+  const onAbort = () => killChildTree(child)
   signal.addEventListener('abort', onAbort, { once: true })
 
   let buffer = ''
@@ -284,12 +306,11 @@ async function runCustomTask(ws, task, signal) {
   const child = spawn(customCmd, {
     cwd: workDir,
     shell: true,
+    detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
     env: process.env,
   })
-  const onAbort = () => {
-    try { child.kill('SIGTERM') } catch {}
-  }
+  const onAbort = () => killChildTree(child)
   signal.addEventListener('abort', onAbort, { once: true })
 
   let out = ''
@@ -380,6 +401,7 @@ function connect() {
     ws.send(
       JSON.stringify({
         type: 'hello',
+        key: mcpKey,
         workerId,
         mode,
         label: `${mode} (${workerId})`,
@@ -405,13 +427,28 @@ function connect() {
       return
     }
     if (frame.type === 'http_request') {
+      if (activeTasks.size >= maxConcurrency) {
+        ws.send(JSON.stringify({ id: frame.id, type: 'error', message: `本地桥接并发已达上限（${maxConcurrency}），请稍后重试` }))
+        return
+      }
       const ac = new AbortController()
+      const timeoutMs = Math.max(30, Math.min(3600, Number(frame.timeoutSec || 1200))) * 1000
+      const timer = setTimeout(() => ac.abort(new Error('本地桥接任务超时')), timeoutMs)
       activeTasks.set(frame.id, ac)
-      void forwardHttp(ws, frame, ac.signal).finally(() => activeTasks.delete(frame.id))
+      void forwardHttp(ws, frame, ac.signal).finally(() => {
+        clearTimeout(timer)
+        activeTasks.delete(frame.id)
+      })
       return
     }
     if (frame.type === 'agent_task') {
+      if (activeTasks.size >= maxConcurrency) {
+        ws.send(JSON.stringify({ id: frame.id, type: 'error', message: `本地桥接并发已达上限（${maxConcurrency}），请稍后重试` }))
+        return
+      }
       const ac = new AbortController()
+      const timeoutMs = Math.max(30, Math.min(3600, Number(frame.timeoutSec || 1200))) * 1000
+      const timer = setTimeout(() => ac.abort(new Error('本地桥接任务超时')), timeoutMs)
       activeTasks.set(frame.id, ac)
       const runner =
         mode === 'claude'
@@ -423,7 +460,10 @@ function connect() {
               : async () => {
                   ws.send(JSON.stringify({ id: frame.id, type: 'error', message: '当前桥接运行在 openai 模式，不支持 CLI 任务；请将网关地址设为本地 HTTP(S) URL 或以 --mode claude/codex 启动桥接' }))
                 }
-      void runner(ws, frame, ac.signal).finally(() => activeTasks.delete(frame.id))
+      void runner(ws, frame, ac.signal).finally(() => {
+        clearTimeout(timer)
+        activeTasks.delete(frame.id)
+      })
     }
   })
 

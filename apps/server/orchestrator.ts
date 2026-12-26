@@ -4,6 +4,7 @@ import {
   listReconciledAnnotations,
   mergeAnnotationSpans,
   mountReviewAnnotations,
+  sanitizeLocalReplacement,
   type ReviewReportLike,
 } from './annotations.js'
 import { autoMergeChapterAssets, type AutoMergeReport } from './asset-merger.js'
@@ -29,6 +30,7 @@ import {
   stripEmpty,
   verifyFacts,
   type ArchivePart,
+  type PreloadedMaterialContext,
 } from './context.js'
 import {
   buildArchiveBundleTool,
@@ -38,7 +40,12 @@ import {
   buildResearchTools,
   describeToolCall,
 } from './pi-tools.js'
-import { promptVersion, storyboardCheckSystemPrompt } from './role-prompts.js'
+import {
+  promptVersion,
+  resolveWriterRolePrompt,
+  storyboardCheckSystemPrompt,
+  type WriterMode,
+} from './role-prompts.js'
 import {
   emptyUsage,
   mergeUsage,
@@ -62,6 +69,7 @@ import type { NodeContext, WorkflowGraphSpec, WorkflowNodeSpec, WorkflowSchedule
 import { capThinkingLevel, DEFAULT_TIMEOUT_SEC, type Role, type Settings, type ThinkingLevel } from './settings.js'
 import { wordCount, type Book } from './storage.js'
 import {
+  buildAliasMap,
   factFormat,
   parseArchiveAnswer,
   parseArchiveFacts,
@@ -246,29 +254,33 @@ export class Orchestrator {
       delta?: (chunk: string) => void
       onToolDesc?: (desc: string) => void
       onRegistered?: (entryId: string) => void
+      writerMode?: WriterMode
+      historyMessages?: Array<{ role: 'user' | 'assistant'; content: string }>
     } = {},
   ): Promise<{ text: string; data: T; usage: TokenUsage }> {
     signal.throwIfAborted()
     const cfg = this.settings.profile(role)
     const isEphemeralWriter = role === 'writer'
     const style = role === 'writer' || role === 'editor' ? book.style() : ''
-    const sys =
-      opts.systemOverride ??
-      systemText(
-        role,
-        cfg,
-        style,
-        this.settings.rolePrompt(role),
-      )
+    const baseRolePrompt =
+      isEphemeralWriter && opts.writerMode
+        ? resolveWriterRolePrompt(this.settings.rolePrompt(role), opts.writerMode)
+        : this.settings.rolePrompt(role)
+    const sys = opts.systemOverride ?? systemText(role, cfg, style, baseRolePrompt)
 
     // Hard-isolation sanitizer firewall on EVERY writer invocation
-    const effectivePayload =
-      isEphemeralWriter && !opts.alreadySanitized && payload && typeof payload === 'object'
-        ? sanitizeWriterPayload(
-            payload as Record<string, unknown>,
-            collectBookSecrets(book, cid),
-          ).value
-        : payload
+    let sanitizeMeta: { strippedCount: number; warnings: string[] } | undefined
+    let effectivePayload: unknown = payload
+    if (isEphemeralWriter && !opts.alreadySanitized && payload && typeof payload === 'object') {
+      const san = sanitizeWriterPayload(
+        payload as Record<string, unknown>,
+        collectBookSecrets(book, cid),
+      )
+      effectivePayload = san.value
+      if (san.strippedCount > 0) {
+        sanitizeMeta = { strippedCount: san.strippedCount, warnings: san.warnings }
+      }
+    }
     const msg = JSON.stringify(effectivePayload)
 
     const rawThinking = this.settings.roleThinking(role)
@@ -293,6 +305,7 @@ export class Orchestrator {
       timeoutSec,
       inputChars: msg.length,
       systemChars: sys.length,
+      ...(sanitizeMeta ? { sanitizer: sanitizeMeta } : {}),
       ...(opts.ctx ? { nodeKey: opts.ctx.nodeKey } : {}),
       ...(opts.stepLabel ? { stepLabel: opts.stepLabel } : {}),
       ...(cid ? { chapterId: cid } : {}),
@@ -387,6 +400,7 @@ export class Orchestrator {
         allowEmptyWithTools: opts.allowEmptyWithTools,
         allowRetryWithTools: opts.allowRetryWithTools,
         shouldStopAfterTools: opts.shouldStopAfterTools,
+        historyMessages: isEphemeralWriter ? undefined : opts.historyMessages,
         validate: opts.validate,
         onActivity: (evt) => {
           lastPhase = evt.phase
@@ -546,6 +560,8 @@ export class Orchestrator {
     const chapterWordBudget = resolveChapterWordBudget(book, cid)
     const actualWords = wordCount(text)
     const notes = book.notes()
+    const sharedContinuityAssets =
+      role === 'continuity' ? buildContinuityAssets(book, cid, text, scenes) : null
 
     const runChunk = async (chunk: (typeof chunks)[number], chunkSignal: AbortSignal) => {
       // Static chapter-level fields come FIRST to maximize LLM prompt-prefix cache hit rate across chunks;
@@ -559,12 +575,11 @@ export class Orchestrator {
         priorDependencies,
         ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
       }
-      if (role === 'continuity') {
-        const { characterCards, lore } = buildContinuityAssets(book, cid, chunk.text, scenes)
-        payload.characterCards = characterCards
-        if (lore.length) payload.lore = lore
+      if (role === 'continuity' && sharedContinuityAssets) {
+        payload.characterCards = sharedContinuityAssets.characterCards
+        if (sharedContinuityAssets.lore.length) payload.lore = sharedContinuityAssets.lore
       }
-      if (role === 'editor' && chapterWordBudget && (!isChunked || chunk.index === 0)) {
+      if (role === 'editor' && chapterWordBudget) {
         payload.chapterWordBudget = chapterWordBudget
         payload.actualWords = actualWords
       }
@@ -676,11 +691,20 @@ export class Orchestrator {
    *     -> (review_final_continuity || review_final_editor || review_final_storyboard) [Mode B: skipped if no repair]
    *     -> deliver_draft (saves working draft / candidate + mounts 100%-anchored AI annotations)
    */
-  startDraftPipeline(
+  private assertNoRunningChapterGraph(book: Book, cid: string, kinds: string[]) {
+    const running = this.scheduler
+      .listGraphs(book, cid, 20, true)
+      .find((g) => ['queued', 'running'].includes(g.status) && kinds.includes(g.kind))
+    if (running) {
+      fail(409, '本章已有同类型工作流正在运行中，请等待其完成或取消后再试')
+    }
+  }
+
+  private buildDraftPipelineSpec(
     book: Book,
     cid: string,
     opts: { instruction?: string; reuseExistingScenes?: boolean; applyToDraft?: boolean } = {},
-  ): { graphId: string; done: Promise<void> } {
+  ): WorkflowGraphSpec {
     book.sync()
     const ch = book.chapter(cid)
     const storyboard = book.storyboard(cid)
@@ -690,21 +714,16 @@ export class Orchestrator {
     const applyToDraft = opts.applyToDraft ?? true
     const initialDraft = book.draft(ch)
 
-    let compiledScenes: Scene[] = existingScenes
-    let currentDraft = ''
-    let usedSources: { source: string; excerpt: string }[] = []
-    let writerMaterialsPreview: Record<string, unknown>[] = []
-    let repairTriggered = false
-    let repairRounds = 0
-    let repairSummary = ''
-
-    let initialContinuity: z.infer<typeof reviewReportSchema> = []
-    let initialEditor: z.infer<typeof reviewReportSchema> = []
-    let initialStoryboard: StoryboardCheckItem[] = []
-
-    let finalContinuity: z.infer<typeof reviewReportSchema> = []
-    let finalEditor: z.infer<typeof reviewReportSchema> = []
-    let finalStoryboard: StoryboardCheckItem[] = []
+    const resolveScenesFromCtx = (results: ReadonlyMap<string, Record<string, unknown>>): Scene[] => {
+      const planned = results.get('plan_scenes')?.scenes
+      return Array.isArray(planned) && planned.length ? (planned as Scene[]) : existingScenes
+    }
+    const resolveDraftFromCtx = (results: ReadonlyMap<string, Record<string, unknown>>): string => {
+      const repaired = results.get('auto_repair')?.draftText
+      if (typeof repaired === 'string' && repaired) return repaired
+      const drafted = results.get('draft_scenes')?.draftText
+      return typeof drafted === 'string' ? drafted : ''
+    }
 
     const nodes: WorkflowNodeSpec[] = [
       {
@@ -777,8 +796,8 @@ export class Orchestrator {
         dependsOn: ['intel_canon', 'intel_assets'],
         run: async (ctx) => {
           if (opts.reuseExistingScenes && existingScenes.length > 0) {
-            compiledScenes = existingScenes.map((s) => sanitizeSceneForWriter(s, secrets).value)
-            return { reused: true, sceneCount: compiledScenes.length, scenes: compiledScenes }
+            const compiled = existingScenes.map((s) => sanitizeSceneForWriter(s, secrets).value)
+            return { reused: true, sceneCount: compiled.length, scenes: compiled }
           }
           ctx.setActivity('策划正在结合本章小纲、分镜卡片与生效决议编译脱敏分场单…')
           const intelCanon = ctx.results.get('intel_canon') ?? {}
@@ -817,16 +836,16 @@ export class Orchestrator {
           })
 
           let strippedTotal = 0
-          compiledScenes = rawPlan.map((s) => {
+          const compiled = rawPlan.map((s) => {
             const res = sanitizeSceneForWriter(s, secrets)
             strippedTotal += res.strippedCount
             return res.value
           })
 
           return {
-            sceneCount: compiledScenes.length,
+            sceneCount: compiled.length,
             sanitizedStripped: strippedTotal,
-            scenes: compiledScenes,
+            scenes: compiled,
           }
         },
       },
@@ -836,21 +855,29 @@ export class Orchestrator {
         label: '执笔群 · 按拓扑执行起草（无状态隔离）',
         dependsOn: ['plan_scenes'],
         run: async (ctx) => {
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
           const days = book.sceneDays(cid, compiledScenes)
           const tempFacts: RecordFact[] = []
           const outputs: string[] = new Array(compiledScenes.length).fill('')
           const localUsed: { source: string; excerpt: string }[] = []
           const materialsLog: Record<string, unknown>[] = []
 
-          // Check whether planner explicitly declared independent parallel tracks (dependsOn: [])
-          // Group scenes into waves respecting explicit dependsOn, or default sequential chain
+          const cards = book.characters()
+          const preloaded: PreloadedMaterialContext = {
+            records: book.facts(cid),
+            cards,
+            loreEntries: book.lore(),
+            canonical: buildAliasMap(cards),
+            chapterBudget: resolveChapterWordBudget(book, cid),
+            tolerancePct: book.bookMeta().chapterWordTolerance ?? 20,
+          }
+
           const sceneIds = new Set(compiledScenes.map((s) => s.id))
           const hasExplicitParallel = compiledScenes.some(
             (s, idx) => idx > 0 && Array.isArray(s.dependsOn) && s.dependsOn.length === 0,
           )
 
           if (hasExplicitParallel && compiledScenes.length > 1) {
-            // Execute topological waves so independent parallel tracks draft concurrently!
             const completed = new Set<string>()
             const pendingIndices = new Set(compiledScenes.map((_, i) => i))
             let waveNum = 0
@@ -867,7 +894,6 @@ export class Orchestrator {
                       : []
                 if (deps.every((d) => completed.has(d))) ready.push(idx)
               }
-              // Fallback deadlock guard: run earliest remaining scene
               if (!ready.length) ready.push(Math.min(...pendingIndices))
               waveNum++
               ctx.setActivity(
@@ -887,13 +913,23 @@ export class Orchestrator {
                     days[idx] === days[prevIdx]
                       ? outputs[prevIdx].slice(-360)
                       : ''
-                  const pack = material(book, cid, sc, days[idx], [...tempFacts], sameDayPrev, compiledScenes.length)
+                  const pack = material(
+                    book,
+                    cid,
+                    sc,
+                    days[idx],
+                    [...tempFacts],
+                    sameDayPrev,
+                    compiledScenes.length,
+                    preloaded,
+                  )
                   const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
                   materialsLog[idx] = sanitizedPack
                   const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, sceneSignal, {
                     ctx,
                     maxTokens: roleMaxTokens.writer,
                     alreadySanitized: true,
+                    writerMode: 'scene',
                   })
                   outputs[idx] = text
                   for (const f of pack.facts) {
@@ -908,67 +944,19 @@ export class Orchestrator {
                 completed.add(compiledScenes[idx].id)
               }
 
-              // Extract lightweight inter-scene temp state concurrently if more waves remain
+              // Batch-extract inter-scene temp state for the whole wave in ONE archivist call instead of N calls.
               if (pendingIndices.size > 0) {
-                const waveExtracted = await Promise.all(
-                  ready.map(async (idx) => {
-                    const part = { scene: compiledScenes[idx].id, day: days[idx], text: outputs[idx] }
-                    try {
-                      const { data: proposed } = await this.invokeRole(
-                        book,
-                        cid,
-                        'archivist',
-                        { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
-                        ctx.signal,
-                        {
-                          ctx,
-                          maxThinkingLevel: 'low',
-                          maxThinkingChars: 3500,
-                          maxTokens: 4096,
-                          validate: (t) =>
-                            verifyFacts(parseArchiveFacts(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
-                        },
-                      )
-                      return proposed
-                    } catch {
-                      return [] as RecordFact[]
-                    }
-                  }),
-                )
-                for (const list of waveExtracted) tempFacts.push(...list)
-              }
-            }
-          } else {
-            // Sequential causal scenes
-            for (let i = 0; i < compiledScenes.length; i++) {
-              ctx.signal.throwIfAborted()
-              ctx.setActivity(`执笔起草第 ${i + 1} / ${compiledScenes.length} 场…`)
-              const sc = compiledScenes[i]
-              const sameDayPrev =
-                i > 0 && days[i] !== null && days[i - 1] !== null && days[i] === days[i - 1]
-                  ? outputs[i - 1].slice(-360)
-                  : ''
-              const pack = material(book, cid, sc, days[i], tempFacts, sameDayPrev, compiledScenes.length)
-              const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
-              materialsLog.push(sanitizedPack)
-              const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
-                ctx,
-                maxTokens: roleMaxTokens.writer,
-                alreadySanitized: true,
-              })
-              outputs[i] = text
-              for (const f of pack.facts) {
-                localUsed.push({ source: f.source, excerpt: text.slice(0, 120) })
-              }
-              if (i < compiledScenes.length - 1) {
-                ctx.setActivity(`提取第 ${i + 1} 场临时状态衔接…`)
-                const part = { scene: sc.id, day: days[i], text }
+                const waveParts = ready.map((idx) => ({
+                  scene: compiledScenes[idx].id,
+                  day: days[idx],
+                  text: outputs[idx],
+                }))
                 try {
                   const { data: proposed } = await this.invokeRole(
                     book,
                     cid,
                     'archivist',
-                    { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
+                    { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: waveParts },
                     ctx.signal,
                     {
                       ctx,
@@ -976,7 +964,7 @@ export class Orchestrator {
                       maxThinkingChars: 3500,
                       maxTokens: 4096,
                       validate: (t) =>
-                        verifyFacts(parseArchiveFacts(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                        verifyFacts(parseArchiveFacts(jsonResult(t)), waveParts, cid, 'draft:' + ctx.graphId),
                     },
                   )
                   tempFacts.push(...proposed)
@@ -985,16 +973,79 @@ export class Orchestrator {
                 }
               }
             }
+          } else {
+            for (let i = 0; i < compiledScenes.length; i++) {
+              ctx.signal.throwIfAborted()
+              ctx.setActivity(`执笔起草第 ${i + 1} / ${compiledScenes.length} 场…`)
+              const sc = compiledScenes[i]
+              const sameDayPrev =
+                i > 0 && days[i] !== null && days[i - 1] !== null && days[i] === days[i - 1]
+                  ? outputs[i - 1].slice(-360)
+                  : ''
+              const pack = material(
+                book,
+                cid,
+                sc,
+                days[i],
+                tempFacts,
+                sameDayPrev,
+                compiledScenes.length,
+                preloaded,
+              )
+              const sanitizedPack = sanitizeWriterPayload(pack as unknown as Record<string, unknown>, secrets).value
+              materialsLog.push(sanitizedPack)
+              const { text } = await this.invokeRole(book, cid, 'writer', sanitizedPack, ctx.signal, {
+                ctx,
+                maxTokens: roleMaxTokens.writer,
+                alreadySanitized: true,
+                writerMode: 'scene',
+              })
+              outputs[i] = text
+              for (const f of pack.facts) {
+                localUsed.push({ source: f.source, excerpt: text.slice(0, 120) })
+              }
+              if (i < compiledScenes.length - 1) {
+                const nextSc = compiledScenes[i + 1]
+                const sameDayNext = days[i] !== null && days[i + 1] !== null && days[i] === days[i + 1]
+                const curChars = new Set([sc.pov, ...sc.characters].map((n) => preloaded.canonical?.get(n) ?? n))
+                const nextChars = [nextSc.pov, ...nextSc.characters].map((n) => preloaded.canonical?.get(n) ?? n)
+                const sharesChar = nextChars.some((n) => curChars.has(n))
+                if (sameDayNext || sharesChar) {
+                  ctx.setActivity(`提取第 ${i + 1} 场临时状态衔接…`)
+                  const part = { scene: sc.id, day: days[i], text }
+                  try {
+                    const { data: proposed } = await this.invokeRole(
+                      book,
+                      cid,
+                      'archivist',
+                      { task: '以下是候选稿，仅提取临时状态。' + factFormat, parts: [part] },
+                      ctx.signal,
+                      {
+                        ctx,
+                        maxThinkingLevel: 'low',
+                        maxThinkingChars: 3500,
+                        maxTokens: 4096,
+                        validate: (t) =>
+                          verifyFacts(parseArchiveFacts(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                      },
+                    )
+                    tempFacts.push(...proposed)
+                  } catch {
+                    // Best-effort temporary state extraction
+                  }
+                }
+              }
+            }
           }
 
-          currentDraft = outputs.filter(Boolean).join('\n\n')
-          usedSources = localUsed
-          writerMaterialsPreview = materialsLog
+          const draftText = outputs.filter(Boolean).join('\n\n')
           return {
             sceneCount: compiledScenes.length,
-            wordCount: wordCount(currentDraft),
+            wordCount: wordCount(draftText),
             parallelTracksUsed: hasExplicitParallel,
-            writerMaterials: writerMaterialsPreview,
+            writerMaterials: materialsLog,
+            draftText,
+            usedSources: localUsed,
           }
         },
       },
@@ -1005,19 +1056,21 @@ export class Orchestrator {
         dependsOn: ['draft_scenes'],
         run: async (ctx) => {
           ctx.setActivity('连续性审稿正在核查前文正史与设定…')
-          initialContinuity = await this.runReviewPass(
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const issues = await this.runReviewPass(
             book,
             cid,
             'continuity',
-            currentDraft,
+            draftText,
             compiledScenes,
             ctx.signal,
             ctx,
           )
           return {
-            count: initialContinuity.length,
-            criticalCount: initialContinuity.filter((i) => i.severity === 'critical').length,
-            issues: initialContinuity,
+            count: issues.length,
+            criticalCount: issues.filter((i) => i.severity === 'critical').length,
+            issues,
           }
         },
       },
@@ -1028,19 +1081,21 @@ export class Orchestrator {
         dependsOn: ['draft_scenes'],
         run: async (ctx) => {
           ctx.setActivity('文学审稿正在核查视角、重复与 AI 腔…')
-          initialEditor = await this.runReviewPass(
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const issues = await this.runReviewPass(
             book,
             cid,
             'editor',
-            currentDraft,
+            draftText,
             compiledScenes,
             ctx.signal,
             ctx,
           )
           return {
-            count: initialEditor.length,
-            criticalCount: initialEditor.filter((i) => i.severity === 'critical').length,
-            issues: initialEditor,
+            count: issues.length,
+            criticalCount: issues.filter((i) => i.severity === 'critical').length,
+            issues,
           }
         },
       },
@@ -1051,25 +1106,25 @@ export class Orchestrator {
         dependsOn: ['draft_scenes'],
         run: async (ctx) => {
           if (!storyboard.storyboards.length) {
-            initialStoryboard = []
             return { count: 0, missedMustHit: 0, checks: [] }
           }
           ctx.setActivity('正在逐条核对作者细节分镜落地情况…')
-          initialStoryboard = await this.runStoryboardCheck(
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const checks = await this.runStoryboardCheck(
             book,
             cid,
-            currentDraft,
+            draftText,
             storyboard,
             ctx.signal,
             ctx,
           )
-          const missedMustHit = initialStoryboard.filter(
+          const missedMustHit = checks.filter(
             (b) => b.priority === 'must_hit' && b.status === 'missed',
           )
           return {
-            count: initialStoryboard.length,
+            count: checks.length,
             missedMustHit: missedMustHit.length,
-            checks: initialStoryboard,
+            checks,
           }
         },
       },
@@ -1079,13 +1134,22 @@ export class Orchestrator {
         label: '主编裁决门 · 硬伤判定与脱敏修订单（最多自修 1 轮）',
         dependsOn: ['review_continuity', 'review_editor', 'review_storyboard'],
         run: async (ctx) => {
+          const initialContinuity = (ctx.results.get('review_continuity')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const initialEditor = (ctx.results.get('review_editor')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const initialStoryboard = (ctx.results.get('review_storyboard')?.checks ?? []) as StoryboardCheckItem[]
+          const draftText = resolveDraftFromCtx(ctx.results)
+
           const criticalContinuity = initialContinuity.filter((i) => i.severity === 'critical')
           const criticalEditor = initialEditor.filter((i) => i.severity === 'critical')
           const missedMustHit = initialStoryboard.filter(
             (b) => b.priority === 'must_hit' && b.status === 'missed',
           )
           const budget = resolveChapterWordBudget(book, cid)
-          const actual = wordCount(currentDraft)
+          const actual = wordCount(draftText)
           const severeWordMismatch =
             budget !== null &&
             (actual < Math.round(budget.min * 0.7) || actual > Math.round(budget.max * 1.35))
@@ -1098,27 +1162,24 @@ export class Orchestrator {
             reasons.push(`字数（${actual}）严重偏离目标区间（${budget.min}–${budget.max}）`)
 
           if (!reasons.length) {
-            repairTriggered = false
-            repairSummary = '第一轮内审未发现硬伤，直接跳过自修与终审进入交付'
+            const summary = '第一轮内审未发现硬伤，直接跳过自修与终审进入交付'
             ctx.skipNode('auto_repair', '初审无硬伤，跳过自动自修')
             ctx.skipNode('review_final_continuity', '未触发自修，直接复用初审连续性批注')
             ctx.skipNode('review_final_editor', '未触发自修，直接复用初审文学批注')
             ctx.skipNode('review_final_storyboard', '未触发自修，直接复用初审分镜核对')
             return {
               needsRepair: false,
-              reason: repairSummary,
+              reason: summary,
               directives: [],
               preserveBeats: [],
             }
           }
 
-          repairTriggered = true
-          repairSummary = `触发第 1 轮（上限 ${MAX_AUTO_REPAIR_ROUNDS} 轮）脱敏自修：${reasons.join('、')}`
+          const repairSummary = `触发第 1 轮（上限 ${MAX_AUTO_REPAIR_ROUNDS} 轮）脱敏自修：${reasons.join('、')}`
           const passedMustHit = initialStoryboard
             .filter((b) => b.priority === 'must_hit' && b.status === 'hit')
             .map((b) => b.title)
 
-          // Build sanitized surface-level directives (never pass secretNote or future twist reasons!)
           const rawDirectives: string[] = [
             ...criticalContinuity.map((c) => `针对「${c.quote}」：${c.issue} → ${c.suggestion}`),
             ...criticalEditor.map((e) => `针对「${e.quote}」：${e.issue} → ${e.suggestion}`),
@@ -1134,17 +1195,29 @@ export class Orchestrator {
             )
           }
 
-          // Sanitize every directive through sanitizer.ts
           const sanitizedDirectives = rawDirectives
             .map((d) => sanitizeRevisionDirective(d, secrets).value)
             .filter(Boolean)
 
+          const taggedCritical = [
+            ...criticalContinuity.map((i) => ({ ...i, _source: 'continuity' as const })),
+            ...criticalEditor.map((i) => ({ ...i, _source: 'editor' as const })),
+          ]
+          const canUseLocalRepair =
+            draftText.length >= 1200 &&
+            !severeWordMismatch &&
+            missedMustHit.length === 0 &&
+            taggedCritical.length > 0 &&
+            taggedCritical.length <= 3 &&
+            taggedCritical.every((i) => Boolean(i.quote && draftText.includes(i.quote)))
+
           return {
             needsRepair: true,
+            repairMode: canUseLocalRepair ? 'local' : 'chapter',
             reason: repairSummary,
             directives: sanitizedDirectives,
             preserveBeats: passedMustHit,
-            criticalIssues: [...criticalContinuity, ...criticalEditor],
+            criticalIssues: taggedCritical,
           }
         },
       },
@@ -1156,17 +1229,86 @@ export class Orchestrator {
         shouldRun: ({ results }) =>
           results.get('adjudicate_repair')?.needsRepair === true ? true : '无需自修',
         run: async (ctx) => {
-          if (repairRounds >= MAX_AUTO_REPAIR_ROUNDS) {
-            return { skipped: true, reason: `已达自动自修上限（${MAX_AUTO_REPAIR_ROUNDS} 轮）` }
-          }
-          repairRounds++
-          ctx.setActivity('执笔正在按脱敏修订单执行唯一一轮自修…')
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const draftText = String(ctx.results.get('draft_scenes')?.draftText ?? '')
           const adj = ctx.results.get('adjudicate_repair') ?? {}
           const directives = (adj.directives as string[]) ?? []
           const preserveBeats = (adj.preserveBeats as string[]) ?? []
-          const criticalIssues = (adj.criticalIssues as z.infer<typeof reviewReportSchema>) ?? []
-          const days = book.sceneDays(cid, compiledScenes)
+          const criticalIssues = (adj.criticalIssues ?? []) as Array<
+            z.infer<typeof reviewReportSchema>[number] & { _source?: 'continuity' | 'editor' }
+          >
 
+          if (adj.repairMode === 'local') {
+            ctx.setActivity(`执笔正在对 ${criticalIssues.length} 处局部硬伤执行外科自修…`)
+            const syntheticAnns = criticalIssues.map((item, idx) => ({
+              id: `auto_${idx}`,
+              chapter: cid,
+              draftHash: '',
+              source: (item._source ?? 'continuity') as 'continuity' | 'editor',
+              quote: item.quote,
+              startOffset: draftText.indexOf(item.quote),
+              endOffset: draftText.indexOf(item.quote) + item.quote.length,
+              severity: item.severity,
+              type: item.type,
+              issue: item.issue,
+              evidence: item.evidence,
+              suggestion: item.suggestion,
+              authorNote: '',
+              status: 'accepted' as const,
+              runId: ctx.graphId,
+              created: Date.now(),
+              updated: Date.now(),
+            }))
+            const { blocks } = mergeAnnotationSpans(draftText, syntheticAnns)
+            if (blocks.length > 0) {
+              const reps = await runParallelFailFast(
+                ctx.signal,
+                blocks.map((blk) => async (blkSignal) => {
+                  const cleanDirective = sanitizeRevisionDirective(blk.consolidatedDirective, secrets).value
+                  const { text } = await this.invokeRole(
+                    book,
+                    cid,
+                    'writer',
+                    {
+                      selection: blk.originalText,
+                      contextBefore: blk.contextBefore,
+                      contextAfter: blk.contextAfter,
+                      revisionDirective: cleanDirective,
+                      task: '仅改写 selection 中的文字以修复硬伤，严禁复述 contextBefore/contextAfter，只输出替换 selection 的正文片段。',
+                    },
+                    blkSignal,
+                    {
+                      ctx,
+                      maxTokens: Math.min(roleMaxTokens.writer, Math.max(1024, blk.originalText.length * 4)),
+                      writerMode: 'local',
+                    },
+                  )
+                  return {
+                    startOffset: blk.startOffset,
+                    endOffset: blk.endOffset,
+                    expectedOriginal: blk.originalText,
+                    replacementText: sanitizeLocalReplacement(
+                      text,
+                      blk.originalText,
+                      blk.contextBefore,
+                      blk.contextAfter,
+                    ),
+                  }
+                }),
+                '局部硬伤自修失败',
+              )
+              const repairedDraft = applyLocalReplacements(draftText, reps)
+              return {
+                round: 1,
+                repairMode: 'local',
+                wordCount: wordCount(repairedDraft),
+                draftText: repairedDraft,
+              }
+            }
+          }
+
+          ctx.setActivity('执笔正在按脱敏修订单执行唯一一轮自修…')
+          const days = book.sceneDays(cid, compiledScenes)
           const instructionLines = [
             ...directives.map((d, i) => `${i + 1}. ${d}`),
             ...(preserveBeats.length
@@ -1180,9 +1322,9 @@ export class Orchestrator {
             cid,
             compiledScenes,
             days,
-            currentDraft,
+            draftText,
             criticalIssues.map((i) => ({
-              source: initialContinuity.includes(i) ? 'continuity' : 'editor',
+              source: i._source ?? 'continuity',
               quote: i.quote,
               severity: i.severity,
               type: i.type,
@@ -1196,11 +1338,13 @@ export class Orchestrator {
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
             maxTokens: roleMaxTokens.writer,
+            writerMode: 'chapter',
           })
-          currentDraft = text
           return {
-            round: repairRounds,
-            wordCount: wordCount(currentDraft),
+            round: 1,
+            repairMode: 'chapter',
+            wordCount: wordCount(text),
+            draftText: text,
           }
         },
       },
@@ -1213,16 +1357,18 @@ export class Orchestrator {
           results.get('adjudicate_repair')?.needsRepair === true ? true : '未触发自修，复用初审结果',
         run: async (ctx) => {
           ctx.setActivity('方式 B 终审：连续性审稿正在复核自修后初稿…')
-          finalContinuity = await this.runReviewPass(
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const issues = await this.runReviewPass(
             book,
             cid,
             'continuity',
-            currentDraft,
+            draftText,
             compiledScenes,
             ctx.signal,
             ctx,
           )
-          return { count: finalContinuity.length, issues: finalContinuity }
+          return { count: issues.length, issues }
         },
       },
       {
@@ -1234,16 +1380,18 @@ export class Orchestrator {
           results.get('adjudicate_repair')?.needsRepair === true ? true : '未触发自修，复用初审结果',
         run: async (ctx) => {
           ctx.setActivity('方式 B 终审：文学审稿正在复核自修后初稿…')
-          finalEditor = await this.runReviewPass(
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const issues = await this.runReviewPass(
             book,
             cid,
             'editor',
-            currentDraft,
+            draftText,
             compiledScenes,
             ctx.signal,
             ctx,
           )
-          return { count: finalEditor.length, issues: finalEditor }
+          return { count: issues.length, issues }
         },
       },
       {
@@ -1257,15 +1405,16 @@ export class Orchestrator {
             : '无需复核分镜',
         run: async (ctx) => {
           ctx.setActivity('方式 B 终审：复核分镜落地状态…')
-          finalStoryboard = await this.runStoryboardCheck(
+          const draftText = resolveDraftFromCtx(ctx.results)
+          const checks = await this.runStoryboardCheck(
             book,
             cid,
-            currentDraft,
+            draftText,
             storyboard,
             ctx.signal,
             ctx,
           )
-          return { count: finalStoryboard.length, checks: finalStoryboard }
+          return { count: checks.length, checks }
         },
       },
       {
@@ -1274,6 +1423,17 @@ export class Orchestrator {
         label: '交付初稿并挂载正文批注',
         dependsOn: ['review_final_continuity', 'review_final_editor', 'review_final_storyboard'],
         run: async (ctx) => {
+          const compiledScenes = resolveScenesFromCtx(ctx.results)
+          const currentDraft = resolveDraftFromCtx(ctx.results)
+          const usedSources = (ctx.results.get('draft_scenes')?.usedSources ?? []) as Array<{
+            source: string
+            excerpt: string
+          }>
+          const adj = ctx.results.get('adjudicate_repair') ?? {}
+          const repairTriggered = adj.needsRepair === true
+          const repairRounds = repairTriggered ? Number(ctx.results.get('auto_repair')?.round ?? 1) : 0
+          const repairSummary = String(adj.reason ?? '')
+
           book.sync(cid)
           const latestCh = book.chapter(cid)
           const existingDraft = book.draft(latestCh)
@@ -1292,6 +1452,21 @@ export class Orchestrator {
                 .run(cid, d.source, d.excerpt)
             }
           }
+
+          const initialContinuity = (ctx.results.get('review_continuity')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const initialEditor = (ctx.results.get('review_editor')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const initialStoryboard = (ctx.results.get('review_storyboard')?.checks ?? []) as StoryboardCheckItem[]
+          const finalContinuity = (ctx.results.get('review_final_continuity')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const finalEditor = (ctx.results.get('review_final_editor')?.issues ?? []) as z.infer<
+            typeof reviewReportSchema
+          >
+          const finalStoryboard = (ctx.results.get('review_final_storyboard')?.checks ?? []) as StoryboardCheckItem[]
 
           const activeContinuity = repairTriggered ? finalContinuity : initialContinuity
           const activeEditor = repairTriggered ? finalEditor : initialEditor
@@ -1350,32 +1525,48 @@ export class Orchestrator {
       },
     ]
 
-    const spec: WorkflowGraphSpec = {
+    return {
       kind: 'draft_generate',
       chapter: cid,
       chapterWriteLock: cid,
-      input: { instruction: opts.instruction ?? '', applyToDraft },
+      input: {
+        instruction: opts.instruction ?? '',
+        reuseExistingScenes: Boolean(opts.reuseExistingScenes),
+        applyToDraft,
+      },
       nodes,
       onComplete: (results) => {
         const delivery = results.get('deliver_draft') ?? {}
+        const scenesRes = resolveScenesFromCtx(results)
+        const finalDraft = resolveDraftFromCtx(results)
+        const adj = results.get('adjudicate_repair') ?? {}
+        const repaired = adj.needsRepair === true
         return {
-          wordCount: delivery.wordCount ?? wordCount(currentDraft),
-          repairTriggered,
-          repairRounds,
-          repairSummary,
-          finalReviewRan: repairTriggered,
+          wordCount: delivery.wordCount ?? wordCount(finalDraft),
+          repairTriggered: repaired,
+          repairRounds: repaired ? Number(results.get('auto_repair')?.round ?? 1) : 0,
+          repairSummary: String(adj.reason ?? ''),
+          finalReviewRan: repaired,
           mountedAnnotationCount: delivery.mountedAnnotationCount ?? 0,
           storyboardChecks: delivery.storyboardChecks ?? [],
           appliedToDraft: delivery.appliedToDraft ?? false,
           beforeWords: wordCount(String(delivery.baseText ?? '')),
           afterWords: delivery.wordCount,
-          sceneCount: compiledScenes.length,
-          text: currentDraft,
+          sceneCount: scenesRes.length,
+          text: finalDraft,
           baseText: delivery.baseText ?? '',
         }
       },
     }
+  }
 
+  startDraftPipeline(
+    book: Book,
+    cid: string,
+    opts: { instruction?: string; reuseExistingScenes?: boolean; applyToDraft?: boolean } = {},
+  ): { graphId: string; done: Promise<void> } {
+    this.assertNoRunningChapterGraph(book, cid, ['draft_generate'])
+    const spec = this.buildDraftPipelineSpec(book, cid, opts)
     return this.scheduler.startGraph(book, spec)
   }
 
@@ -1557,7 +1748,7 @@ export class Orchestrator {
    * - `auto_plan`: picks local or chapter based on `planRevision`.
    * Returns candidate text in graph summary for DiffView acceptance (never silently overwrites draft).
    */
-  startRevision(
+  private buildRevisionSpec(
     book: Book,
     cid: string,
     opts: {
@@ -1565,7 +1756,7 @@ export class Orchestrator {
       annotationIds?: string[]
       instruction?: string
     },
-  ): { graphId: string; done: Promise<void> } {
+  ): WorkflowGraphSpec {
     book.sync(cid)
     const ch = book.chapter(cid)
     const baseText = book.draft(ch).text
@@ -1592,7 +1783,13 @@ export class Orchestrator {
         fail(400, '所选批注均无有效正文选区锚点，请改用「整章调整」模式')
       }
 
-      const replacements = new Map<string, { block: (typeof blocks)[number]; text: string }>()
+      const publicChars = book.characters().map((c) => ({
+        name: c.name,
+        aliases: c.aliases,
+        personality: c.personality.trim(),
+        identity: c.identity.trim(),
+      }))
+
       const blockNodes: WorkflowNodeSpec[] = blocks.map((blk, idx) => ({
         nodeKey: `local_rewrite_${idx + 1}`,
         role: 'writer',
@@ -1607,25 +1804,45 @@ export class Orchestrator {
             secrets,
           ).value
 
+          const scopeWindow = `${blk.contextBefore} ${blk.originalText} ${blk.contextAfter}`
+          const localChars = publicChars
+            .filter((c) => [c.name, ...c.aliases].some((n) => n && scopeWindow.includes(n)))
+            .map((c) =>
+              stripEmpty({
+                name: c.name,
+                identity: c.identity || undefined,
+                personality: c.personality || undefined,
+              }),
+            )
+            .filter((c) => Object.keys(c).length > 1)
+
           const payload: Record<string, unknown> = {
-            task:
-              '仅改写 selection 中的文字，严格落实 revisionDirective 中的所有修改要求（若多条意见冲突，无条件以作者批注与作者追注为准）。' +
-              '保持与 contextBefore 和 contextAfter 的自然衔接，严禁改写或重复 contextBefore/contextAfter，只输出替换 selection 的纯正文文本，不附任何解释。',
+            ...(localChars.length ? { characters: localChars } : {}),
+            ...(scenes.length ? { povHint: scenes[0].pov } : {}),
             selection: blk.originalText,
             contextBefore: blk.contextBefore,
             contextAfter: blk.contextAfter,
             revisionDirective: cleanDirective,
+            task:
+              '仅改写 selection 中的文字，严格落实 revisionDirective 中的所有修改要求（若多条意见冲突，无条件以作者批注与作者追注为准）。' +
+              '保持与 contextBefore 和 contextAfter 的自然衔接，严禁改写或重复 contextBefore/contextAfter，只输出替换 selection 的纯正文文本，不附任何解释。',
           }
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
             maxTokens: Math.min(roleMaxTokens.writer, Math.max(1024, blk.originalText.length * 4)),
+            writerMode: 'local',
           })
-          const trimmed = text.trim()
-          replacements.set(blk.blockId, { block: blk, text: trimmed })
+          const cleaned = sanitizeLocalReplacement(
+            text,
+            blk.originalText,
+            blk.contextBefore,
+            blk.contextAfter,
+          )
           return {
             blockId: blk.blockId,
+            replacementText: cleaned,
             beforeLen: blk.originalText.length,
-            afterLen: trimmed.length,
+            afterLen: cleaned.length,
           }
         },
       }))
@@ -1635,15 +1852,16 @@ export class Orchestrator {
         role: 'chief',
         label: '精准缝合局部修改（未批注段落零改动）',
         dependsOn: blockNodes.map((n) => n.nodeKey),
-        run: async () => {
-          const reps = blocks.map((b) => {
-            const hit = replacements.get(b.blockId)
-            if (!hit) fail(500, `局部块 ${b.blockId} 改写结果缺失`)
+        run: async (ctx) => {
+          const reps = blocks.map((b, idx) => {
+            const nodeRes = ctx.results.get(`local_rewrite_${idx + 1}`)
+            const replacementText = typeof nodeRes?.replacementText === 'string' ? nodeRes.replacementText : ''
+            if (!replacementText) fail(500, `局部块 ${b.blockId} 改写结果缺失`)
             return {
               startOffset: b.startOffset,
               endOffset: b.endOffset,
               expectedOriginal: b.originalText,
-              replacementText: hit.text,
+              replacementText,
             }
           })
           const finalText = applyLocalReplacements(baseText, reps)
@@ -1660,17 +1878,16 @@ export class Orchestrator {
         },
       }
 
-      return this.scheduler.startGraph(book, {
+      return {
         kind: 'revise_local',
         chapter: cid,
         chapterWriteLock: cid,
         input: { mode: 'local', annotationIds: appliedIds, instruction },
         nodes: [...blockNodes, stitchNode],
         onComplete: (results) => results.get('stitch_local') ?? {},
-      })
+      }
     }
 
-    // Full-chapter revision mode
     const storyboard = book.storyboard(cid)
     const nodes: WorkflowNodeSpec[] = [
       {
@@ -1679,7 +1896,6 @@ export class Orchestrator {
         label: `执笔 · 整章统筹调整（${selected.length} 条批注）`,
         run: async (ctx) => {
           ctx.setActivity('执笔正在统筹落实全部有效批注并保持未质疑情节完整…')
-          // Author annotations first, then accepted AI annotations with authorNote
           const sorted = [...selected].sort((a, b) => {
             const aAuth = a.source === 'author' ? 0 : 1
             const bAuth = b.source === 'author' ? 0 : 1
@@ -1725,6 +1941,7 @@ export class Orchestrator {
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
             maxTokens: roleMaxTokens.writer,
+            writerMode: 'chapter',
           })
           return {
             mode: 'chapter',
@@ -1738,14 +1955,28 @@ export class Orchestrator {
       },
     ]
 
-    return this.scheduler.startGraph(book, {
+    return {
       kind: 'revise_chapter',
       chapter: cid,
       chapterWriteLock: cid,
       input: { mode: 'chapter', annotationIds: appliedIds, instruction },
       nodes,
       onComplete: (results) => results.get('chapter_rewrite') ?? {},
-    })
+    }
+  }
+
+  startRevision(
+    book: Book,
+    cid: string,
+    opts: {
+      mode: 'local' | 'chapter' | 'auto_plan'
+      annotationIds?: string[]
+      instruction?: string
+    },
+  ): { graphId: string; done: Promise<void> } {
+    this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter'])
+    const spec = this.buildRevisionSpec(book, cid, opts)
+    return this.scheduler.startGraph(book, spec)
   }
 
   /**
@@ -2688,7 +2919,7 @@ export class Orchestrator {
       hasStoryboard: c.hasStoryboard,
     }))
 
-    const payload: Record<string, unknown> = {
+    const bookOverviewBlock = {
       book: stripEmpty({
         title: book.title,
         genre: meta.genre,
@@ -2697,16 +2928,33 @@ export class Orchestrator {
         world: rawNotes.world.slice(0, 2000),
       }),
       chapterIndex,
+    }
+    const historyMessages: Array<{ role: 'user' | 'assistant'; content: string }> = []
+    if (recentMessages.length > 0) {
+      historyMessages.push({
+        role: 'user',
+        content: JSON.stringify({
+          ...bookOverviewBlock,
+          note: '以上为全书静态档案与目录索引，以下为此前对话记录。',
+        }),
+      })
+      historyMessages.push({ role: 'assistant', content: '已载入全书档案，请继续。' })
+      for (const m of recentMessages) {
+        historyMessages.push({
+          role: m.role === 'author' ? 'user' : 'assistant',
+          content: m.content.slice(0, 1800),
+        })
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      ...(recentMessages.length === 0 ? bookOverviewBlock : {}),
       activeDecisions: activeDecisions.map((d) => ({
         id: d.id,
         scope: d.scope,
         scopeId: d.scopeId,
         category: d.category,
         content: d.content,
-      })),
-      conversationHistory: recentMessages.map((m) => ({
-        role: m.role,
-        content: m.content.slice(0, 1200),
       })),
       authorMessage: input.message.trim(),
       task: '作为本书全书级主编，请自然、准确地回应作者需求；如需查证前文、盘点并评估/合并重复人物或词条资产、写入长期决议、调整小纲或分镜、或按作者明确指示派发复审/重排/起草工作流，请直接调用对应工具，并用简洁清晰的中文向作者汇报结果。',
@@ -2770,6 +3018,7 @@ export class Orchestrator {
         tools: chiefTools,
         maxTurns: 16,
         allowEmptyWithTools: true,
+        historyMessages: historyMessages.length ? historyMessages : undefined,
         delta: callbacks.onDelta,
         onToolDesc: callbacks.onTool,
         onRegistered: (entryId) => {
@@ -2829,21 +3078,34 @@ export class Orchestrator {
       return this.startReviewAnnotations(book, ch.id)
     }
     if (g.kind === 'draft_generate') {
-      return this.startDraftPipeline(book, ch.id, {
+      const spec = this.buildDraftPipelineSpec(book, ch.id, {
         instruction: String(g.input?.instruction ?? ''),
+        reuseExistingScenes: Boolean(g.input?.reuseExistingScenes),
         applyToDraft: g.input?.applyToDraft !== false,
       })
+      const hasDoneNodes = g.nodes.some((n) => n.status === 'done')
+      return hasDoneNodes
+        ? this.scheduler.retryGraph(book, g.id, spec)
+        : this.scheduler.startGraph(book, spec)
     }
     if (g.kind === 'revise_local' || g.kind === 'revise_chapter') {
       const mode = g.kind === 'revise_local' ? 'local' : 'chapter'
       const annotationIds = Array.isArray(g.input?.annotationIds)
         ? (g.input.annotationIds as string[])
         : undefined
-      return this.startRevision(book, ch.id, {
+      const spec = this.buildRevisionSpec(book, ch.id, {
         mode,
         annotationIds,
         instruction: String(g.input?.instruction ?? ''),
       })
+      const sameNodeKeys =
+        g.kind === 'revise_local' &&
+        g.nodes.some((n) => n.status === 'done') &&
+        g.nodes.length === spec.nodes.length &&
+        g.nodes.every((n, idx) => n.nodeKey === spec.nodes[idx]?.nodeKey)
+      return sameNodeKeys
+        ? this.scheduler.retryGraph(book, g.id, spec)
+        : this.scheduler.startGraph(book, spec)
     }
     if (
       g.kind === 'archive_outline' ||

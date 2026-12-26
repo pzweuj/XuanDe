@@ -142,8 +142,19 @@ async function refresh() {
   }
 }
 
+function onVisChange() {
+  if (document.hidden) {
+    if (ticker) {
+      clearInterval(ticker)
+      ticker = undefined
+    }
+  } else {
+    now.value = Date.now()
+    syncTicker()
+  }
+}
+
 onMounted(() => {
-  void refresh()
   unsubscribe = subscribeAgentRuntime(
     'full',
     (data) => {
@@ -157,10 +168,12 @@ onMounted(() => {
       connected.value = isUp
     },
   )
+  document.addEventListener('visibilitychange', onVisChange)
   syncTicker()
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisChange)
   unsubscribe?.()
   unsubscribe = null
   if (ticker) clearInterval(ticker)

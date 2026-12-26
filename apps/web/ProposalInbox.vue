@@ -274,10 +274,16 @@ async function runCurate() {
     source?.close()
     source = new EventSource(`/api/books/${props.bookId}/jobs/${id}/events`)
     source.onmessage = async (event) => {
-      const value = JSON.parse(event.data)
+      let value: any
+      try {
+        value = JSON.parse(event.data)
+      } catch {
+        return
+      }
       if (value.stage) curateStage.value = value.stage
       if (!['queued', 'running'].includes(value.status)) {
         source?.close()
+        source = undefined
         curating.value = false
         curateStage.value = ''
         if (value.status === 'done') {
@@ -290,6 +296,27 @@ async function runCurate() {
         } else {
           emit('notice', value.error || '提炼失败')
         }
+      }
+    }
+    source.onerror = async () => {
+      source?.close()
+      source = undefined
+      try {
+        const job = await api(`/books/${props.bookId}/jobs/${id}`)
+        if (job.status === 'done') {
+          await load()
+          emit('changed')
+          emit('notice', '资产提炼已完成')
+        } else if (['failed', 'cancelled'].includes(job.status)) {
+          emit('notice', job.error || '提炼已终止')
+        } else {
+          emit('notice', '提炼连接中断，请稍后刷新查看结果')
+        }
+      } catch {
+        emit('notice', '提炼连接中断，请稍后刷新重试')
+      } finally {
+        curating.value = false
+        curateStage.value = ''
       }
     }
   } catch (e) {

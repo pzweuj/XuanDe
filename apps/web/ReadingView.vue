@@ -28,13 +28,69 @@ const emit = defineEmits<{
 
 const tocOpen = ref(false)
 const showAppearance = ref(false)
-const readingIndent = ref(localStorage.getItem('xuande.readingIndent') !== '0')
+const readingIndent = ref(
+  (() => {
+    try {
+      return localStorage.getItem('xuande.readingIndent') !== '0'
+    } catch {
+      return true
+    }
+  })(),
+)
 const scrollRef = ref<HTMLElement | null>(null)
 const tocListRef = ref<HTMLElement | null>(null)
+const readProgress = ref(0)
 
 watch(readingIndent, (v) => {
-  localStorage.setItem('xuande.readingIndent', v ? '1' : '0')
+  try {
+    localStorage.setItem('xuande.readingIndent', v ? '1' : '0')
+  } catch {
+    // ignore storage quota errors
+  }
 })
+
+function scrollMemoryKey(chapterId: string) {
+  return `xuande.readScroll.${props.book.id}.${chapterId}`
+}
+
+let scrollRaf = 0
+function updateReadProgress() {
+  const el = scrollRef.value
+  if (!el) {
+    readProgress.value = 0
+    return
+  }
+  const max = Math.max(0, el.scrollHeight - el.clientHeight)
+  readProgress.value = max <= 0 ? 100 : Math.min(100, Math.max(0, Math.round((el.scrollTop / max) * 100)))
+  try {
+    sessionStorage.setItem(scrollMemoryKey(props.detail.id), String(Math.round(el.scrollTop)))
+  } catch {
+    // ignore
+  }
+}
+
+function onReadingScroll() {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    updateReadProgress()
+  })
+}
+
+function restoreChapterScroll(chapterId: string) {
+  nextTick(() => {
+    const el = scrollRef.value
+    if (!el) return
+    let saved = 0
+    try {
+      saved = Number(sessionStorage.getItem(scrollMemoryKey(chapterId)) || '0')
+    } catch {
+      saved = 0
+    }
+    el.scrollTop = Number.isFinite(saved) && saved > 0 ? saved : 0
+    updateReadProgress()
+  })
+}
 
 interface ReadingBlock {
   text: string
@@ -61,11 +117,9 @@ const paragraphs = computed<ReadingBlock[]>(() => {
 
 watch(
   () => props.detail.id,
-  () => {
+  (id) => {
     tocOpen.value = false
-    nextTick(() => {
-      if (scrollRef.value) scrollRef.value.scrollTop = 0
-    })
+    restoreChapterScroll(id)
   },
 )
 
@@ -133,10 +187,12 @@ function handleKeydown(e: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
+  restoreChapterScroll(props.detail.id)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown)
+  if (scrollRaf) cancelAnimationFrame(scrollRaf)
 })
 </script>
 
@@ -214,6 +270,10 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <div class="reading-progress-track" aria-hidden="true">
+      <div class="reading-progress-fill" :style="{ width: readProgress + '%' }"></div>
+    </div>
+
     <div v-if="showAppearance" class="appearance-bar reading-appearance-bar" aria-label="阅读排版设置">
       <div class="app-opt">
         <span>纸面风格</span>
@@ -253,7 +313,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div ref="scrollRef" class="reading-scroll">
+    <div ref="scrollRef" class="reading-scroll" @scroll.passive="onReadingScroll">
       <article :key="detail.id" class="reading-article" aria-label="阅读模式正文">
         <header class="reading-header">
           <div class="reading-meta">
@@ -371,3 +431,447 @@ onBeforeUnmount(() => {
     <span v-if="message" class="reading-toast" role="status">{{ message }}</span>
   </div>
 </template>
+
+<style>
+.reading-view {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.reading-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  min-height: 48px;
+  padding: env(safe-area-inset-top, 0px) 18px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--sheet);
+  color: var(--muted);
+  font-size: 13px;
+}
+.reading-progress-track {
+  height: 2px;
+  width: 100%;
+  background: transparent;
+  flex: none;
+  overflow: hidden;
+}
+.reading-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  opacity: 0.72;
+  transition: width 0.12s ease-out;
+}
+.reading-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.reading-bar-crumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.reading-book-title {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reading-chapter-pos {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+.reading-bar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.reading-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.reading-bar-btn,
+.reading-bar-icon-btn,
+.reading-exit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12.5px;
+  white-space: nowrap;
+  flex: none;
+}
+.reading-bar-icon-btn {
+  width: 32px;
+  padding: 0;
+}
+.reading-bar-btn .ui-icon,
+.reading-bar-icon-btn .ui-icon,
+.reading-exit-btn .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.reading-bar-btn:hover:not(:disabled),
+.reading-bar-icon-btn:hover:not(:disabled),
+.reading-exit-btn:hover:not(:disabled) {
+  background: var(--hover-bg);
+  border-color: var(--line-strong);
+}
+.reading-bar-btn.active {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-ink);
+}
+.reading-exit-btn {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
+  font-weight: 500;
+}
+.reading-exit-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: var(--primary-ink);
+}
+
+.reading-appearance-bar {
+  justify-content: center;
+}
+
+.reading-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.reading-article {
+  width: min(100%, 760px);
+  margin-inline: auto;
+  padding: clamp(1.6rem, 4.2vw, 3.4rem) clamp(1.25rem, 5vw, 2.8rem) calc(3.8rem + env(safe-area-inset-bottom, 0px));
+}
+.reading-header {
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.75rem;
+  border-bottom: 1px solid var(--line);
+}
+.reading-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.reading-header h1 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: clamp(1.45rem, 2.8vw, 1.95rem);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.reading-prose {
+  font-family: var(--font-serif);
+  line-height: 2.08;
+  letter-spacing: 0.03em;
+  color: var(--ink);
+  word-break: break-word;
+}
+.reading-prose p {
+  margin: 0 0 1.05em;
+  white-space: pre-wrap;
+}
+.reading-prose.is-indented p:not(.reading-divider) {
+  text-indent: 2em;
+}
+.reading-prose p.reading-divider {
+  text-align: center;
+  text-indent: 0;
+  color: var(--muted);
+  letter-spacing: 0.35em;
+  margin: 1.5em 0;
+}
+.reading-empty {
+  padding: 3rem 1rem;
+  text-align: center;
+  color: var(--muted);
+}
+.reading-empty p {
+  margin: 0 0 1rem;
+  font-size: 15px;
+}
+.reading-empty-btn {
+  padding: 7px 16px;
+  border-radius: 7px;
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--primary-ink);
+  font-size: 13px;
+}
+.reading-empty-btn:hover {
+  background: var(--primary-hover);
+}
+
+.reading-chapter-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+.reading-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 44%;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  text-align: left;
+}
+.reading-pager-btn:hover {
+  background: var(--hover-bg);
+  border-color: var(--line-strong);
+}
+.reading-pager-btn .ui-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  flex: none;
+}
+.reading-pager-next {
+  text-align: right;
+  margin-left: auto;
+}
+.reading-pager-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.reading-pager-copy small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.reading-pager-copy strong {
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reading-pager-edge {
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: 10px 4px;
+}
+.reading-pager-pos {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.reading-toc-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(15, 17, 20, 0.36);
+}
+.reading-toc-drawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: 45;
+  width: min(320px, 84vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--sheet);
+  color: var(--ink);
+  border-right: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
+}
+.reading-toc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 14px 12px 16px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.reading-toc-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.reading-toc-title strong {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reading-toc-title small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.reading-toc-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 10px calc(16px + env(safe-area-inset-bottom, 0px));
+}
+.reading-toc-volume {
+  margin-bottom: 12px;
+}
+.reading-toc-volume h4 {
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.reading-toc-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+}
+.reading-toc-item:hover {
+  background: var(--hover-bg);
+}
+.reading-toc-item.selected {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-ink);
+  font-weight: 600;
+}
+.reading-toc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reading-toc-wc {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.reading-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 6px 14px;
+  border-radius: 99px;
+  background: var(--toast-bg);
+  color: var(--toast-ink);
+  border: 1px solid var(--toast-border);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+}
+
+/* Night Paper Theme Overrides for Reading Mode */
+.editor[data-paper-theme='night'] .reading-appearance-bar {
+  background: #212429;
+  border-color: #2d3137;
+  color: #b7bec7;
+}
+.editor[data-paper-theme='night'] .reading-appearance-bar button.active {
+  background: rgba(96, 165, 250, 0.22);
+  border-color: rgba(125, 185, 245, 0.6);
+  color: #e6f2ff;
+}
+.editor[data-paper-theme='night'] .reading-toc-drawer {
+  background: #1e2126;
+}
+
+@media (max-width: 850px) {
+  .reading-bar {
+    min-height: 44px;
+    padding: env(safe-area-inset-top, 0px) 10px 0;
+    gap: 6px;
+  }
+  .reading-bar-left {
+    gap: 6px;
+  }
+  .reading-bar-btn,
+  .reading-bar-icon-btn,
+  .reading-exit-btn {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .reading-bar-icon-btn {
+    width: 30px;
+    padding: 0;
+  }
+  .reading-chapter-footer {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .reading-pager-btn {
+    max-width: 100%;
+    flex: 1 1 42%;
+    padding: 9px 11px;
+  }
+  .reading-pager-pos {
+    order: 3;
+    width: 100%;
+    text-align: center;
+  }
+}
+
+@media (max-width: 520px) {
+  .reading-bar .reading-btn-label,
+  .reading-bar .reading-chapter-pos {
+    display: none;
+  }
+  .reading-bar .reading-bar-btn {
+    width: 30px;
+    padding: 0;
+  }
+}
+</style>

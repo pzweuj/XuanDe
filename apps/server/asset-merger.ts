@@ -81,7 +81,7 @@ export function autoMergeCharacter(
   if (!rawName) return { action: 'skipped' }
 
   const canonicalName = aliasMap.get(rawName) ?? rawName
-  const existing = cards.find(
+  let existing = cards.find(
     (c) =>
       c.name === canonicalName ||
       c.name === rawName ||
@@ -92,6 +92,17 @@ export function autoMergeCharacter(
           return s && (c.name === s || c.aliases.includes(s))
         })),
   )
+  if (!existing) {
+    const normRaw = normalizeAssetName(rawName)
+    if (normRaw.length >= 2) {
+      const normHits = cards.filter(
+        (c) =>
+          normalizeAssetName(c.name) === normRaw ||
+          c.aliases.some((a) => normalizeAssetName(a) === normRaw),
+      )
+      if (normHits.length === 1) existing = normHits[0]
+    }
+  }
 
   const now = Date.now()
   const allowOverwrite = ctx?.overwriteExisting ?? true
@@ -260,7 +271,7 @@ export function autoMergeLore(
   const rawTitle = String(rawInput.title ?? rawInput.name ?? '').trim()
   if (!rawTitle) return { action: 'skipped' }
 
-  const existing = entries.find(
+  let existing = entries.find(
     (l) =>
       l.title === rawTitle ||
       l.aliases.includes(rawTitle) ||
@@ -270,6 +281,17 @@ export function autoMergeLore(
           return s && (l.title === s || l.aliases.includes(s))
         })),
   )
+  if (!existing) {
+    const normRaw = normalizeAssetName(rawTitle)
+    if (normRaw.length >= 2) {
+      const normHits = entries.filter(
+        (l) =>
+          normalizeAssetName(l.title) === normRaw ||
+          l.aliases.some((a) => normalizeAssetName(a) === normRaw),
+      )
+      if (normHits.length === 1) existing = normHits[0]
+    }
+  }
 
   const now = Date.now()
   const allowOverwrite = ctx?.overwriteExisting ?? true
@@ -436,7 +458,28 @@ export function autoMergeChapterAssets(
   }
 
   const acceptInferred = opts.autoAcceptInferredFacts ?? true
-  const eligibleFacts = facts.filter((f) => f.status === 'accepted' || (acceptInferred && f.status === 'pending'))
+  // Identify conflicting facts (same scene+kind+subject+key with >1 distinct value) so they ALWAYS remain pending for author review.
+  const valuesByKey = new Map<string, Set<string>>()
+  for (const f of facts) {
+    const k = `${f.scene}\0${f.kind}\0${f.subject}\0${f.key}`
+    let s = valuesByKey.get(k)
+    if (!s) {
+      s = new Set<string>()
+      valuesByKey.set(k, s)
+    }
+    s.add(f.value)
+  }
+  const isConflicting = (f: RecordFact) =>
+    (valuesByKey.get(`${f.scene}\0${f.kind}\0${f.subject}\0${f.key}`)?.size ?? 0) > 1
+  const eligibleFacts = facts.filter((f) => {
+    if (f.status === 'accepted') return true
+    if (!acceptInferred || f.status !== 'pending') return false
+    // Never auto-accept uncertain facts, ambiguous temporary facts without a story day, or conflicting facts.
+    if (f.certainty === 'uncertain') return false
+    if (f.kind === 'temporary' && f.day === null) return false
+    if (isConflicting(f)) return false
+    return true
+  })
   if (eligibleFacts.length) {
     const updateFactStmt = book.db.prepare("UPDATE facts SET status='accepted', data=? WHERE id=?")
     transaction(book.db, () => {
@@ -555,35 +598,37 @@ export function findSuspectedDuplicateGroups(
     set.add(reason)
   }
 
-  const edges: Array<[number, number, string]> = []
+  const exactEdges: Array<[number, number, string]> = []
+  const fuzzyPairs: Array<[number, number, string]> = []
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
       const a = normalizedSets[i]
       const b = normalizedSets[j]
-      let reason = ''
+      let exactMatch = false
       for (const na of a.norms) {
         if (b.norms.has(na)) {
-          reason = '规范化名称或别名重合'
+          exactMatch = true
           break
         }
       }
-      if (!reason && a.primaryNorm && b.primaryNorm) {
+      if (exactMatch) {
+        union(i, j)
+        exactEdges.push([i, j, '规范化名称或别名重合'])
+        continue
+      }
+      if (a.primaryNorm && b.primaryNorm) {
         const shorter = a.primaryNorm.length <= b.primaryNorm.length ? a.primaryNorm : b.primaryNorm
         const longer = a.primaryNorm.length <= b.primaryNorm.length ? b.primaryNorm : a.primaryNorm
         if (shorter.length >= 2 && longer.includes(shorter) && shorter.length / longer.length >= 0.5) {
-          reason = '名称存在包含/微调关系'
+          fuzzyPairs.push([i, j, '名称存在包含/微调关系'])
         } else if (shorter.length >= 2 && bigramDice(a.primaryNorm, b.primaryNorm) >= 0.55) {
-          reason = '名称高度相似'
+          fuzzyPairs.push([i, j, '名称高度相似'])
         }
-      }
-      if (reason) {
-        union(i, j)
-        edges.push([i, j, reason])
       }
     }
   }
 
-  for (const [i, , reason] of edges) {
+  for (const [i, , reason] of exactEdges) {
     addReason(find(i), reason)
   }
 
@@ -596,12 +641,28 @@ export function findSuspectedDuplicateGroups(
   }
 
   const groups: SuspectedDuplicateGroup[] = []
+  const emittedPairs = new Set<string>()
   for (const [root, idxs] of clusters) {
     if (idxs.length < 2) continue
     groups.push({
       ids: idxs.map((i) => items[i].id),
       names: idxs.map((i) => items[i].primaryName),
-      reason: [...(pairReasons.get(root) ?? [])].join(' / ') || '名称相似',
+      reason: [...(pairReasons.get(root) ?? [])].join(' / ') || '规范化名称或别名重合',
+    })
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        emittedPairs.add(`${Math.min(idxs[a], idxs[b])}:${Math.max(idxs[a], idxs[b])}`)
+      }
+    }
+  }
+  for (const [i, j, reason] of fuzzyPairs) {
+    const pairKey = `${Math.min(i, j)}:${Math.max(i, j)}`
+    if (emittedPairs.has(pairKey)) continue
+    emittedPairs.add(pairKey)
+    groups.push({
+      ids: [items[i].id, items[j].id],
+      names: [items[i].primaryName, items[j].primaryName],
+      reason,
     })
   }
   return groups
@@ -760,80 +821,83 @@ export function mergeCharacters(book: Book, input: MergeCharactersInput): MergeC
     },
   })
 
-  book.saveCharacter(targetId, nextProfile, targetVersion, { trackManual: false })
-
   const removedSnapshots = sources.map((src) => {
     const { id: srcId, version: _v, ...profile } = src
     return { id: srcId, profile }
   })
-  for (const src of sources) {
-    book.deleteCharacter(src.id)
-  }
-
-  // Re-point any pending proposals targeting absorbed character IDs
-  const repointStmt = book.db.prepare(
-    "UPDATE asset_proposals SET target_id=? WHERE kind='character' AND status='pending' AND target_id=?",
-  )
-  for (const src of sources) {
-    repointStmt.run(targetId, src.id)
-  }
 
   const syncedLore: Array<{ loreId: string; prevRelated: string[] }> = []
   const syncedFacts: Array<{ factId: string; prevSubject: string }> = []
 
-  if (input.syncReferences !== false) {
-    const oldNames = new Set<string>(
-      [
-        ...(target.name.trim() !== finalName ? [target.name.trim()] : []),
-        ...sources.map((s) => s.name.trim()),
-      ].filter((n) => n && n !== finalName),
+  // 1. Update SQLite references (proposals, facts, scene_spans.pov) atomically BEFORE deleting source files
+  const oldNames = new Set<string>(
+    [
+      ...(target.name.trim() !== finalName ? [target.name.trim()] : []),
+      ...sources.map((s) => s.name.trim()),
+    ].filter((n) => n && n !== finalName),
+  )
+
+  transaction(book.db, () => {
+    const repointStmt = book.db.prepare(
+      "UPDATE asset_proposals SET target_id=? WHERE kind='character' AND status='pending' AND target_id=?",
     )
-
-    if (oldNames.size > 0) {
-      // 1. Update lore.relatedCharacters
-      for (const entry of book.lore()) {
-        if (!entry.relatedCharacters.some((rc) => oldNames.has(rc.trim()))) continue
-        const nextRelated = [
-          ...new Set(
-            entry.relatedCharacters.map((rc) => (oldNames.has(rc.trim()) ? finalName : rc.trim())),
-          ),
-        ]
-          .filter(Boolean)
-          .slice(0, 30)
-        if (!equal(nextRelated, entry.relatedCharacters)) {
-          const { id: loreId, version: loreVer, ...loreFields } = entry
-          syncedLore.push({ loreId, prevRelated: [...entry.relatedCharacters] })
-          book.saveLore(
-            loreId,
-            loreSchema.parse({ ...loreFields, relatedCharacters: nextRelated }),
-            loreVer,
-            { trackManual: false },
-          )
-        }
-      }
-
-      // 2. Update facts.subject in SQLite
+    for (const src of sources) {
+      repointStmt.run(targetId, src.id)
+    }
+    if (input.syncReferences !== false && oldNames.size > 0) {
       const factRows = book.db.prepare('SELECT id, data FROM facts').all() as Array<{
         id: string
         data: string
       }>
       const updateFactStmt = book.db.prepare('UPDATE facts SET data=? WHERE id=?')
-      transaction(book.db, () => {
-        for (const row of factRows) {
-          try {
-            const parsed = JSON.parse(String(row.data)) as Record<string, unknown>
-            const subj = typeof parsed.subject === 'string' ? parsed.subject.trim() : ''
-            if (subj && oldNames.has(subj)) {
-              syncedFacts.push({ factId: String(row.id), prevSubject: subj })
-              parsed.subject = finalName
-              updateFactStmt.run(JSON.stringify(parsed), String(row.id))
-            }
-          } catch {
-            // ignore malformed historical row
+      for (const row of factRows) {
+        try {
+          const parsed = JSON.parse(String(row.data)) as Record<string, unknown>
+          const subj = typeof parsed.subject === 'string' ? parsed.subject.trim() : ''
+          if (subj && oldNames.has(subj)) {
+            syncedFacts.push({ factId: String(row.id), prevSubject: subj })
+            parsed.subject = finalName
+            updateFactStmt.run(JSON.stringify(parsed), String(row.id))
           }
+        } catch {
+          // ignore malformed historical row
         }
-      })
+      }
+      const updateSpanPov = book.db.prepare('UPDATE scene_spans SET pov=? WHERE pov=?')
+      for (const oldName of oldNames) {
+        updateSpanPov.run(finalName, oldName)
+      }
     }
+  })
+
+  // 2. Update lore.relatedCharacters
+  if (input.syncReferences !== false && oldNames.size > 0) {
+    for (const entry of book.lore()) {
+      if (!entry.relatedCharacters.some((rc) => oldNames.has(rc.trim()))) continue
+      const nextRelated = [
+        ...new Set(
+          entry.relatedCharacters.map((rc) => (oldNames.has(rc.trim()) ? finalName : rc.trim())),
+        ),
+      ]
+        .filter(Boolean)
+        .slice(0, 30)
+      if (!equal(nextRelated, entry.relatedCharacters)) {
+        const { id: loreId, version: loreVer, ...loreFields } = entry
+        syncedLore.push({ loreId, prevRelated: [...entry.relatedCharacters] })
+        book.saveLore(
+          loreId,
+          loreSchema.parse({ ...loreFields, relatedCharacters: nextRelated }),
+          loreVer,
+          { trackManual: false },
+        )
+      }
+    }
+  }
+
+  // 3. Save merged target card first, then remove absorbed source cards
+  book.saveCharacter(targetId, nextProfile, targetVersion, { trackManual: false })
+  for (const src of sources) {
+    book.deleteCharacter(src.id)
   }
 
   const absorbedNames = sources.map((s) => s.name)

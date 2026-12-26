@@ -146,6 +146,9 @@ function writeThirdPartyLicenses(metafile) {
   fs.writeFileSync(outPath, sections.join('\n') + '\n', 'utf8')
 }
 
+const rootPkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'))
+const bridgeScriptSource = fs.readFileSync(path.resolve('scripts/xuande-bridge.mjs'), 'utf8')
+
 const sharedBuildOptions = {
   platform: 'node',
   target: 'node24',
@@ -153,6 +156,10 @@ const sharedBuildOptions = {
   bundle: true,
   minify: true,
   legalComments: 'eof',
+  define: {
+    __XUANDE_APP_VERSION__: JSON.stringify(rootPkg.version),
+    __XUANDE_BRIDGE_SCRIPT__: JSON.stringify(bridgeScriptSource),
+  },
   banner: {
     js: "import { createRequire as nodeCreateRequire } from 'node:module'; const require = nodeCreateRequire(import.meta.url);",
   },

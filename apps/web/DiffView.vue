@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { diffText } from './diff'
+import { computed, ref, watch } from 'vue'
+import { diffText, type DiffSegment } from './diff'
 
 const props = withDefaults(
   defineProps<{
@@ -18,7 +18,69 @@ const props = withDefaults(
 )
 
 const mode = ref<'inline' | 'split'>(props.defaultMode)
+const onlyChanges = ref(false)
+const activeHunk = ref(0)
+const inlineEl = ref<HTMLDivElement | null>(null)
 const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
+
+type DisplayItem =
+  | { kind: 'seg'; seg: DiffSegment; hunkIndex: number | null }
+  | { kind: 'fold'; hiddenChars: number }
+
+const displayInfo = computed(() => {
+  const items: DisplayItem[] = []
+  let hunkCount = 0
+  let prevWasChange = false
+  const segs = diff.value.segments
+  const contextChars = 140
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]
+    if (seg.type !== 'same') {
+      const hunkIndex = prevWasChange ? null : hunkCount++
+      prevWasChange = true
+      items.push({ kind: 'seg', seg, hunkIndex })
+      continue
+    }
+    prevWasChange = false
+    if (!onlyChanges.value || seg.text.length <= contextChars * 2 + 60) {
+      items.push({ kind: 'seg', seg, hunkIndex: null })
+      continue
+    }
+    const isFirst = i === 0
+    const isLast = i === segs.length - 1
+    if (isFirst) {
+      const hidden = seg.text.length - contextChars
+      items.push({ kind: 'fold', hiddenChars: hidden })
+      items.push({ kind: 'seg', seg: { type: 'same', text: seg.text.slice(-contextChars) }, hunkIndex: null })
+    } else if (isLast) {
+      const hidden = seg.text.length - contextChars
+      items.push({ kind: 'seg', seg: { type: 'same', text: seg.text.slice(0, contextChars) }, hunkIndex: null })
+      items.push({ kind: 'fold', hiddenChars: hidden })
+    } else {
+      const hidden = seg.text.length - contextChars * 2
+      items.push({ kind: 'seg', seg: { type: 'same', text: seg.text.slice(0, contextChars) }, hunkIndex: null })
+      items.push({ kind: 'fold', hiddenChars: hidden })
+      items.push({ kind: 'seg', seg: { type: 'same', text: seg.text.slice(-contextChars) }, hunkIndex: null })
+    }
+  }
+  return { items, hunkCount }
+})
+
+watch(
+  () => [props.oldText, props.newText],
+  () => {
+    activeHunk.value = 0
+  },
+)
+
+function jumpHunk(delta: number) {
+  const total = displayInfo.value.hunkCount
+  if (!total || !inlineEl.value) return
+  activeHunk.value = (activeHunk.value + delta + total) % total
+  const target = inlineEl.value.querySelector(`[data-hunk="${activeHunk.value}"]`) as HTMLElement | null
+  target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
 </script>
 <template>
   <section class="diff-view">
@@ -27,21 +89,61 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
         <span class="diff-badge add">+{{ diff.added }} 字</span>
         <span class="diff-badge del">-{{ diff.removed }} 字</span>
         <span v-if="!diff.added && !diff.removed" class="muted">两份文本完全一致</span>
+        <span v-else-if="displayInfo.hunkCount > 0" class="muted">共 {{ displayInfo.hunkCount }} 处改动</span>
       </div>
-      <div class="diff-mode" role="group" aria-label="对照模式">
-        <button type="button" :class="{ active: mode === 'inline' }" @click="mode = 'inline'">
-          高亮差异
-        </button>
-        <button type="button" :class="{ active: mode === 'split' }" @click="mode = 'split'">
-          左右并排
-        </button>
+      <div class="diff-controls">
+        <template v-if="mode === 'inline' && displayInfo.hunkCount > 0">
+          <button
+            type="button"
+            class="diff-ctrl-btn"
+            :class="{ active: onlyChanges }"
+            @click="onlyChanges = !onlyChanges"
+          >
+            {{ onlyChanges ? '展开全文' : '仅看变更' }}
+          </button>
+          <button
+            v-if="displayInfo.hunkCount > 1"
+            type="button"
+            class="diff-ctrl-btn"
+            title="上一处改动"
+            @click="jumpHunk(-1)"
+          >
+            ↑
+          </button>
+          <button
+            v-if="displayInfo.hunkCount > 1"
+            type="button"
+            class="diff-ctrl-btn"
+            title="下一处改动"
+            @click="jumpHunk(1)"
+          >
+            ↓
+          </button>
+        </template>
+        <div class="diff-mode" role="group" aria-label="对照模式">
+          <button type="button" :class="{ active: mode === 'inline' }" @click="mode = 'inline'">
+            高亮差异
+          </button>
+          <button type="button" :class="{ active: mode === 'split' }" @click="mode = 'split'">
+            左右并排
+          </button>
+        </div>
       </div>
     </header>
-    <div v-if="mode === 'inline'" class="diff-inline" aria-live="off">
-      <template v-for="(seg, idx) in diff.segments" :key="idx">
-        <ins v-if="seg.type === 'add'">{{ seg.text }}</ins>
-        <del v-else-if="seg.type === 'del'">{{ seg.text }}</del>
-        <span v-else>{{ seg.text }}</span>
+    <div v-if="mode === 'inline'" ref="inlineEl" class="diff-inline" aria-live="off">
+      <template v-for="(item, idx) in displayInfo.items" :key="idx">
+        <span v-if="item.kind === 'fold'" class="diff-fold-pill" @click="onlyChanges = false">
+          … 已折叠未改动约 {{ item.hiddenChars }} 字（点击展开全文） …
+        </span>
+        <ins
+          v-else-if="item.seg.type === 'add'"
+          :data-hunk="item.hunkIndex !== null ? item.hunkIndex : undefined"
+        >{{ item.seg.text }}</ins>
+        <del
+          v-else-if="item.seg.type === 'del'"
+          :data-hunk="item.hunkIndex !== null ? item.hunkIndex : undefined"
+        >{{ item.seg.text }}</del>
+        <span v-else>{{ item.seg.text }}</span>
       </template>
       <p v-if="!diff.segments.length" class="muted">暂无正文内容</p>
     </div>
@@ -70,6 +172,39 @@ const diff = computed(() => diffText(props.oldText || '', props.newText || ''))
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+.diff-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diff-ctrl-btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+}
+.diff-ctrl-btn.active {
+  background: var(--selection);
+  font-weight: 600;
+}
+.diff-fold-pill {
+  display: block;
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  font: 12px/1.5 system-ui, sans-serif;
+  text-align: center;
+  cursor: pointer;
+}
+.diff-fold-pill:hover {
+  color: var(--ink);
+  background: var(--soft);
 }
 .diff-stats {
   display: flex;

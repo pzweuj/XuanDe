@@ -12,7 +12,19 @@ export default defineConfig({
   define: {
     __XUANDE_VERSION__: JSON.stringify(pkg.version),
   },
-  build: { outDir: '../../dist/web', emptyOutDir: true },
+  build: {
+    outDir: '../../dist/web',
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/vue') || id.includes('node_modules/@vue')) {
+            return 'vendor-vue'
+          }
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': {

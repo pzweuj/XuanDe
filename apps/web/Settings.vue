@@ -2,8 +2,6 @@
 import { computed, defineAsyncComponent, onMounted, ref, reactive, watch } from 'vue'
 import { api, roleNames, thinkingLevelNames, type AgentRuntimeItem, type GatewayEntry, type ImportMigrationResult, type ModelEntry, type ThinkingLevel } from './client'
 import GatewayCard from './GatewayCard.vue'
-import McpSettings from './McpSettings.vue'
-import MigrationPanel from './MigrationPanel.vue'
 import ModelCard from './ModelCard.vue'
 import UiIcon from './UiIcon.vue'
 import {
@@ -14,6 +12,8 @@ import {
   toggleNotifications,
 } from './notifications'
 const AgentStatus = defineAsyncComponent(() => import('./AgentStatus.vue'))
+const McpSettings = defineAsyncComponent(() => import('./McpSettings.vue'))
+const MigrationPanel = defineAsyncComponent(() => import('./MigrationPanel.vue'))
 type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration' | 'status'
 const emit = defineEmits<{
   notice: [message: string]

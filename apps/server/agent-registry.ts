@@ -780,9 +780,44 @@ export class AgentRegistry {
   }
 
   private pushRecent(item: AgentRuntimeItem) {
+    // Trim bulky toolTrace args on settled history items to bound memory usage
+    if (item.toolTrace?.length) {
+      item.toolTrace = item.toolTrace.map((t) => {
+        if (t.args === undefined) return t
+        try {
+          const serialized = JSON.stringify(t.args)
+          if (serialized.length > 500) {
+            return { ...t, args: serialized.slice(0, 500) + '…' }
+          }
+        } catch {
+          return { ...t, args: undefined }
+        }
+        return t
+      })
+    }
     this.recent.unshift(item)
     if (this.recent.length > MAX_RECENT_ITEMS) {
       this.recent.length = MAX_RECENT_ITEMS
+    }
+    // Lightweight orphan cleanup for unsettled maps (> 1 hour old)
+    const staleCutoff = Date.now() - 3600_000
+    if (this.graphAgents.size > 64) {
+      for (const [gid, list] of this.graphAgents) {
+        const lastTs = list.at(-1)?.finishedAt ?? list.at(-1)?.updatedAt ?? 0
+        if (lastTs > 0 && lastTs < staleCutoff) this.graphAgents.delete(gid)
+      }
+    }
+    if (this.jobAgents.size > 64) {
+      for (const [jid, list] of this.jobAgents) {
+        const lastTs = list.at(-1)?.finishedAt ?? list.at(-1)?.updatedAt ?? 0
+        if (lastTs > 0 && lastTs < staleCutoff) this.jobAgents.delete(jid)
+      }
+    }
+    if (this.deferredItems.size > 64) {
+      for (const [eid, it] of this.deferredItems) {
+        const ts = it.finishedAt ?? it.updatedAt
+        if (ts < staleCutoff) this.deferredItems.delete(eid)
+      }
     }
   }
 

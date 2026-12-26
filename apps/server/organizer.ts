@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { AgentRegistry } from './agent-registry.js'
+import type { GatewaySemaphorePool } from './scheduler.js'
 import {
   emptyUsage,
   roleMaxTokens,
@@ -898,13 +899,15 @@ export class AssetOrganizer {
   private activeSandboxes = new Set<OrganizerSandbox>()
   private readonly maxJobs: number
   private readonly ttlMs: number
+  private readonly gatewayPool?: GatewaySemaphorePool
   private sweepTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(
     private settings: Settings,
     private registry?: AgentRegistry,
-    opts?: { maxJobs?: number; ttlMs?: number; sweepIntervalMs?: number },
+    opts?: { maxJobs?: number; ttlMs?: number; sweepIntervalMs?: number; gatewayPool?: GatewaySemaphorePool },
   ) {
+    this.gatewayPool = opts?.gatewayPool
     this.maxJobs = Math.max(1, opts?.maxJobs ?? DEFAULT_MAX_ORGANIZE_JOBS)
     this.ttlMs = Math.max(1000, opts?.ttlMs ?? DEFAULT_ORGANIZE_JOB_TTL_MS)
     this.events.setMaxListeners(50)
@@ -1127,64 +1130,68 @@ export class AssetOrganizer {
             return organizePlanSchema.parse(jsonResult(text))
           }
 
-          // runAgent() already performs bounded transient network retries internally.
-          const runResult = await runAgent(cfg, sys, userInput, ac.signal, {
-            maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
-            temperature: roleTemperatures.organizer,
-            timeoutSec,
-            thinkingLevel,
-            tools: sandbox.tools,
-            maxTurns: 12,
-            allowEmptyWithTools: true,
-            validate: validateSandboxOrText,
-            onToolEvent: (evt) => {
-              const a = (evt.args && typeof evt.args === 'object' ? evt.args : {}) as Record<
-                string,
-                unknown
-              >
-              if (evt.phase === 'start') {
-                if (evt.toolName === 'run_python') {
-                  state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
-                  agentHandle?.onToolStart(evt.toolName, evt.args, '在临时沙箱执行 Python 3 解析脚本')
+          // Route through gatewayPool when available so organizer tasks respect gateway concurrency limits.
+          const execSandboxAgent = () =>
+            runAgent(cfg, sys, userInput, ac.signal, {
+              maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
+              temperature: roleTemperatures.organizer,
+              timeoutSec,
+              thinkingLevel,
+              tools: sandbox!.tools,
+              maxTurns: 12,
+              allowEmptyWithTools: true,
+              validate: validateSandboxOrText,
+              onToolEvent: (evt) => {
+                const a = (evt.args && typeof evt.args === 'object' ? evt.args : {}) as Record<
+                  string,
+                  unknown
+                >
+                if (evt.phase === 'start') {
+                  if (evt.toolName === 'run_python') {
+                    state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
+                    agentHandle?.onToolStart(evt.toolName, evt.args, '在临时沙箱执行 Python 3 解析脚本')
+                    pushEvent({
+                      at: Date.now(),
+                      kind: 'tool',
+                      text: '调用工具：在临时沙箱执行 Python 3 解析脚本',
+                    })
+                  } else if (evt.toolName === 'read_inbox_file') {
+                    const p = String(a.path ?? '')
+                    const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
+                    state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
+                    agentHandle?.onToolStart(evt.toolName, evt.args, `读取沙箱文件 ${p}${sl}`)
+                    pushEvent({
+                      at: Date.now(),
+                      kind: 'tool',
+                      text: `调用工具：读取沙箱文件 ${p}${sl}`,
+                    })
+                  }
+                } else if (evt.phase === 'end') {
+                  const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
+                  const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
+                  agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
                   pushEvent({
                     at: Date.now(),
-                    kind: 'tool',
-                    text: '调用工具：在临时沙箱执行 Python 3 解析脚本',
-                  })
-                } else if (evt.toolName === 'read_inbox_file') {
-                  const p = String(a.path ?? '')
-                  const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
-                  state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
-                  agentHandle?.onToolStart(evt.toolName, evt.args, `读取沙箱文件 ${p}${sl}`)
-                  pushEvent({
-                    at: Date.now(),
-                    kind: 'tool',
-                    text: `调用工具：读取沙箱文件 ${p}${sl}`,
+                    kind: evt.isError ? 'error' : 'tool',
+                    text: `${label}${brief}`,
                   })
                 }
-              } else if (evt.phase === 'end') {
-                const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
-                const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
-                agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
-                pushEvent({
-                  at: Date.now(),
-                  kind: evt.isError ? 'error' : 'tool',
-                  text: `${label}${brief}`,
-                })
-              }
-            },
-            onActivity: (evt) => {
-              agentHandle?.onActivity(evt)
-              state.activity.phase = evt.phase
-              if (evt.thinkingChars !== undefined)
-                state.activity.thinkingChars = evt.thinkingChars
-              if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
-              if (evt.thinkingPreview !== undefined)
-                state.activity.thinkingPreview = evt.thinkingPreview
-              if (evt.log) pushEvent(evt.log)
-              else emitUpdate()
-            },
-          })
+              },
+              onActivity: (evt) => {
+                agentHandle?.onActivity(evt)
+                state.activity.phase = evt.phase
+                if (evt.thinkingChars !== undefined)
+                  state.activity.thinkingChars = evt.thinkingChars
+                if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
+                if (evt.thinkingPreview !== undefined)
+                  state.activity.thinkingPreview = evt.thinkingPreview
+                if (evt.log) pushEvent(evt.log)
+                else emitUpdate()
+              },
+            })
+          const runResult = this.gatewayPool
+            ? await this.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, execSandboxAgent, ac.signal)
+            : await execSandboxAgent()
 
           state.plan = resolveNoteSources(runResult.data, input.files)
           state.usage = runResult.usage
@@ -1218,24 +1225,28 @@ export class AssetOrganizer {
               uploadedFiles: batches[bIdx],
             })
 
-            const batchResult = await runAgent(cfg, sys, userInput, ac.signal, {
-              maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
-              temperature: roleTemperatures.organizer,
-              timeoutSec,
-              thinkingLevel,
-              validate: (text) => organizePlanSchema.parse(jsonResult(text)),
-              onActivity: (evt) => {
-                agentHandle?.onActivity(evt)
-                state.activity.phase = evt.phase
-                if (evt.thinkingChars !== undefined)
-                  state.activity.thinkingChars = evt.thinkingChars
-                if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
-                if (evt.thinkingPreview !== undefined)
-                  state.activity.thinkingPreview = evt.thinkingPreview
-                if (evt.log) pushEvent(evt.log)
-                else emitUpdate()
-              },
-            })
+            const execBatchAgent = () =>
+              runAgent(cfg, sys, userInput, ac.signal, {
+                maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
+                temperature: roleTemperatures.organizer,
+                timeoutSec,
+                thinkingLevel,
+                validate: (text) => organizePlanSchema.parse(jsonResult(text)),
+                onActivity: (evt) => {
+                  agentHandle?.onActivity(evt)
+                  state.activity.phase = evt.phase
+                  if (evt.thinkingChars !== undefined)
+                    state.activity.thinkingChars = evt.thinkingChars
+                  if (evt.outputChars !== undefined) state.activity.outputChars = evt.outputChars
+                  if (evt.thinkingPreview !== undefined)
+                    state.activity.thinkingPreview = evt.thinkingPreview
+                  if (evt.log) pushEvent(evt.log)
+                  else emitUpdate()
+                },
+              })
+            const batchResult = this.gatewayPool
+              ? await this.gatewayPool.run(cfg.gatewayId ?? cfg.url, cfg.maxConcurrency, execBatchAgent, ac.signal)
+              : await execBatchAgent()
             batchPlans.push(batchResult.data)
             totalUsage = {
               input: totalUsage.input + batchResult.usage.input,

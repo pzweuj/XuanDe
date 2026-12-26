@@ -742,6 +742,8 @@ export function buildAliasMap(characters: Pick<CharacterProfile, 'name' | 'alias
 export const factFormat =
   'JSON 数组，每项 {scene:场景UUID,kind:temporary|condition|possession|knowledge|disclosure|event|open_action,subject:人物或读者,key:同一状态稳定的简短名称(不超过20字),value:当前状态(简洁概括),evidence:本次所给场景中的简短逐字引文(10~80字，不超过200字),topics:[相关动作、目标关键词],certainty:explicit|inferred|uncertain,audience:visible|private,action:set|end,windowDays:天数或null}。仅提炼影响后续连续性的显著变化，忽略纯氛围描写与琐碎日常动作。普通小伤标 temporary 并给出短期叙事相关窗口，例如 3 天；窗口仅用于选择材料。人物认知标 private，读者已知标 disclosure。只有正文明确支持的事实用 explicit。不要从计划提取事实。'
 const digits: Record<string, number> = {
+  零: 0,
+  〇: 0,
   一: 1,
   二: 2,
   两: 2,
@@ -753,13 +755,27 @@ const digits: Record<string, number> = {
   八: 8,
   九: 9,
 }
-function numberOf(s: string) {
+export function numberOf(s: string): number {
   if (/^\d+$/.test(s)) return Number(s)
-  if (s.includes('十')) {
-    const [t, u] = s.split('十')
-    return (digits[t] || 1) * 10 + (digits[u] || 0)
+  let total = 0
+  let cur = 0
+  for (const ch of s) {
+    if (ch in digits) {
+      cur = digits[ch]
+    } else if (ch === '千') {
+      total += (cur || 1) * 1000
+      cur = 0
+    } else if (ch === '百') {
+      total += (cur || 1) * 100
+      cur = 0
+    } else if (ch === '十') {
+      total += (cur || 1) * 10
+      cur = 0
+    } else {
+      return NaN
+    }
   }
-  return digits[s] ?? NaN
+  return total + cur
 }
 // Dates use UTC day ordinals. An unanchored book starts on relative day zero.
 export function storyDay(time: string, base: number | null): number | null {
@@ -768,14 +784,17 @@ export function storyDay(time: string, base: number | null): number | null {
   if (date) return Math.floor(Date.UTC(+date[1], +date[2] - 1, +date[3]) / 86400000)
   if (base === null) return null
   if (/次日|翌日|第二天/.test(value)) return base + 1
-  const offset = /([\d一二两三四五六七八九十]+)\s*(?:个)?(天|日|周|星期|月|年)(后|前)/.exec(value)
-  if (offset)
+  const offset = /([\d零〇一二两三四五六七八九十百千]+)\s*(?:个)?(天|日|周|星期|月|年)(后|前)/.exec(value)
+  if (offset) {
+    const num = numberOf(offset[1])
+    if (!Number.isFinite(num)) return null
     return (
       base +
-      numberOf(offset[1]) *
+      num *
         ({ 天: 1, 日: 1, 周: 7, 星期: 7, 月: 30, 年: 365 }[offset[2]] ?? 1) *
         (offset[3] === '后' ? 1 : -1)
     )
+  }
   if (/当天|当日|当晚|同日|同夜|接续|同时|片刻|开篇|当夜|清晨|上午|下午|傍晚|深夜|当晨/.test(value))
     return base
   return null
@@ -798,7 +817,7 @@ export function filterFacts(
     if (f.status !== 'accepted' || (day !== null && f.day !== null && f.day > day)) continue
     const subj = norm(f.subject)
     const owner = f.kind === 'possession' ? '' : subj
-    const key = JSON.stringify([f.kind, owner, f.key])
+    const key = `${f.kind}\0${owner}\0${f.key}`
     if (f.kind === 'possession' && f.action === 'end' && norm(latest.get(key)?.subject ?? '') !== subj)
       continue
     latest.set(key, f)
