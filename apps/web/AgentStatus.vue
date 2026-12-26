@@ -12,6 +12,10 @@ import {
 import UiIcon from './UiIcon.vue'
 import RetryModelDialog from './RetryModelDialog.vue'
 
+const props = defineProps<{
+  embedded?: boolean
+}>()
+
 const emit = defineEmits<{
   jump: [item: AgentRuntimeItem]
   notice: [msg: string]
@@ -322,7 +326,10 @@ function usageSummary(item: AgentRuntimeItem) {
 </script>
 
 <template>
-  <section class="work-page agent-status-page" aria-label="全局 Agent 运行状态">
+  <section
+    :class="props.embedded ? 'agent-status-page agent-status-embedded' : 'work-page agent-status-page'"
+    aria-label="全局 Agent 运行状态"
+  >
     <header class="as-head">
       <div class="as-head-main">
         <div class="as-title-row">
@@ -340,7 +347,7 @@ function usageSummary(item: AgentRuntimeItem) {
         <button type="button" class="as-head-btn" title="刷新" @click="refresh" :disabled="loading">
           <UiIcon name="reset" /><span class="as-btn-label">刷新</span>
         </button>
-        <button type="button" class="as-head-btn" title="返回工作台" @click="emit('back')">
+        <button v-if="!props.embedded" type="button" class="as-head-btn" title="返回工作台" @click="emit('back')">
           <UiIcon name="chevron-left" /><span class="as-btn-label">返回工作台</span>
         </button>
       </div>
@@ -908,6 +915,11 @@ function usageSummary(item: AgentRuntimeItem) {
   width: 100%;
   margin: 0 auto;
   overflow: auto;
+}
+.agent-status-embedded {
+  padding: 0;
+  max-width: 1480px;
+  overflow: visible;
 }
 .as-mobile-only,
 .as-table-head,
@@ -1491,6 +1503,9 @@ function usageSummary(item: AgentRuntimeItem) {
   .agent-status-page {
     padding: 10px 10px 24px;
     gap: 10px;
+  }
+  .agent-status-embedded {
+    padding: 0;
   }
   .as-desktop-only {
     display: none !important;

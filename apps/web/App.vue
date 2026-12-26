@@ -53,7 +53,6 @@ import {
 const CodeOverlay = defineAsyncComponent(() => import('./CodeOverlay.vue'))
 
 const Settings = defineAsyncComponent(() => import('./Settings.vue'))
-const AgentStatus = defineAsyncComponent(() => import('./AgentStatus.vue'))
 const Import = defineAsyncComponent(() => import('./Import.vue'))
 const BookOverview = defineAsyncComponent(() => import('./BookOverview.vue'))
 const Bookshelf = defineAsyncComponent(() => import('./Bookshelf.vue'))
@@ -271,14 +270,15 @@ const isAssetHubTab = computed(() =>
   ['characters', 'lore', 'proposals', 'canon', 'timeline', 'structure'].includes(noteTab.value),
 )
 
-const settingsPage = ref(location.pathname === '/settings')
-const agentsPage = ref(location.pathname === '/agents')
-type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration'
+const appVersion = __XUANDE_VERSION__
+const settingsPage = ref(location.pathname === '/settings' || location.pathname === '/agents')
+type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration' | 'status'
 const settingsLinks = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
   { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
   { id: 'mcp', label: 'MCP 接入', shortLabel: 'MCP', icon: 'compass' },
   { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },
+  { id: 'status', label: '运行状态', shortLabel: '状态', icon: 'activity' },
 ] as const
 
 const agentSummary = ref<AgentRuntimeSummary | null>(null)
@@ -364,11 +364,19 @@ onBeforeUnmount(() => {
 })
 
 function currentTab(): SettingsTab {
+  if (location.pathname === '/agents') return 'status'
   const id = new URLSearchParams(location.search).get('section')
   if (id === 'gateways') return 'models'
   return settingsLinks.find((link) => link.id === id)?.id ?? 'agents'
 }
-const settingsTab = ref(currentTab())
+const settingsTab = ref<SettingsTab>(currentTab())
+const lastSettingsTab = ref<SettingsTab>(settingsTab.value)
+const agentsPage = computed(() => settingsPage.value && settingsTab.value === 'status')
+const settingsEntryTitle = computed(() => {
+  if (settingsPage.value) return '返回工作台'
+  if (!modelReady.value) return '设置（尚未配置模型）'
+  return '设置（Agent、模型、MCP、迁移、运行状态）'
+})
 const settingsRole = ref<keyof typeof roleNames | undefined>(currentSettingsRole())
 function currentSettingsRole(): keyof typeof roleNames | undefined {
   const role = new URLSearchParams(location.search).get('role')
@@ -497,9 +505,8 @@ function showPage(page: string, autoLoadChapter = true) {
     return
   }
   if (workPage.value !== page) returnToOverview.value = workPage.value === '作品总览' && !!page
-  if (settingsPage.value || agentsPage.value) {
+  if (settingsPage.value) {
     settingsPage.value = false
-    agentsPage.value = false
     if (page) changeUrl('/')
   }
   if (!page || (new URLSearchParams(location.search).get('view') === 'notes' && page !== '作品设定'))
@@ -525,9 +532,9 @@ function displayNotes(tab: AssetTab) {
   showPage('作品设定')
 }
 async function syncPage() {
-  settingsPage.value = location.pathname === '/settings'
-  agentsPage.value = location.pathname === '/agents'
+  settingsPage.value = location.pathname === '/settings' || location.pathname === '/agents'
   settingsTab.value = currentTab()
+  if (settingsPage.value) lastSettingsTab.value = settingsTab.value
   settingsRole.value = currentSettingsRole()
   sidebarOpen.value = false
   workPage.value = ''
@@ -578,7 +585,11 @@ async function navigateSettings(
   tab: SettingsTab = 'agents',
   role?: keyof typeof roleNames,
 ) {
-  if (open) await flushIfNeeded()
+  if (open) {
+    await flushIfNeeded()
+    lastSettingsTab.value = tab
+    if (tab === 'status') markAgentFailuresSeen()
+  }
   const qs = new URLSearchParams()
   if (tab !== 'agents') qs.set('section', tab)
   if (role) qs.set('role', role)
@@ -587,20 +598,20 @@ async function navigateSettings(
   await syncPage()
   mobilePane.value = '正文'
 }
-async function navigateAgents(open: boolean) {
-  if (open) {
-    await flushIfNeeded()
-    markAgentFailuresSeen()
+async function toggleSettingsHub() {
+  if (settingsPage.value) {
+    await navigateSettings(false)
+  } else {
+    await navigateSettings(true, lastSettingsTab.value)
   }
-  changeUrl(open ? '/agents' : bookPath('manuscript'))
-  await syncPage()
-  mobilePane.value = '正文'
+}
+async function navigateAgents(open: boolean) {
+  await navigateSettings(open, 'status')
 }
 async function jumpFromAgent(
   item: Pick<AgentRuntimeItem, 'bookId' | 'chapterId' | 'source' | 'workflowKind'>,
 ) {
   await flushIfNeeded()
-  agentsPage.value = false
   settingsPage.value = false
   if (item.bookId && book.value?.id !== item.bookId) {
     await openBook(item.bookId, item.chapterId || undefined, Boolean(item.chapterId))
@@ -2417,7 +2428,6 @@ async function openSearch() {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
-  agentsPage.value = false
   changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'search' }))
   showPage('全书检索')
 }
@@ -2466,14 +2476,12 @@ async function openOrganizer() {
   }
   await flushIfNeeded()
   settingsPage.value = false
-  agentsPage.value = false
   changeUrl('/?' + new URLSearchParams({ book: book.value.id, view: 'organize' }))
   showPage('主编收件箱')
 }
 async function openBookshelf() {
   await flushIfNeeded()
   settingsPage.value = false
-  agentsPage.value = false
   books.value = await api('/books')
   const params = new URLSearchParams({ view: 'bookshelf' })
   if (book.value) params.set('book', book.value.id)
@@ -2537,7 +2545,6 @@ async function notes(tab: string = 'world', preserveCanonFilter = false) {
   if (!book.value) return
   await flushIfNeeded()
   settingsPage.value = false
-  agentsPage.value = false
   if (!preserveCanonFilter) canonInitialStatus.value = 'all'
   const target = (validAssetKeys.has(tab) ? tab : 'world') as AssetTab
   const query = new URLSearchParams({ book: book.value.id, view: 'notes', section: target })
@@ -3070,54 +3077,10 @@ function archiveRange() {
         </div>
       </nav>
 
-      <nav class="nav-group global-config" aria-label="配置与运行监控">
-        <h2 class="v2-config-desktop-title">配置与状态</h2>
-        <div class="v2-config-items">
-          <button
-            v-for="link in settingsLinks"
-            :key="link.id"
-            :class="{ current: settingsPage && settingsTab === link.id }"
-            :title="link.label"
-            :aria-label="link.label"
-            :aria-current="settingsPage && settingsTab === link.id ? 'page' : undefined"
-            @click="navigateSettings(true, link.id)"
-          >
-            <UiIcon :name="link.icon" />
-            <span class="nav-label">{{ link.shortLabel }}</span>
-            <span
-              v-if="link.id === 'models' && !modelReady"
-              class="nav-dot-warn nav-corner-dot"
-              aria-hidden="true"
-              title="尚未配置模型"
-            ></span>
-          </button>
-          <button
-            type="button"
-            class="v2-config-status-btn"
-            :class="{ current: agentsPage }"
-            title="全局 Agent 运行状态"
-            aria-label="Agent 状态"
-            :aria-current="agentsPage ? 'page' : undefined"
-            @click="navigateAgents(true)"
-          >
-            <UiIcon name="activity" />
-            <span class="nav-label">状态</span>
-            <span
-              v-if="agentActiveCount > 0"
-              class="nav-agent-badge"
-              :title="`${agentRunningCount} 运行中，${agentQueuedCount} 排队中`"
-            >
-              {{ agentActiveCount }}
-            </span>
-            <span
-              v-else-if="hasUnreadFailures"
-              class="nav-dot-error nav-corner-dot"
-              aria-hidden="true"
-              title="有未查看的异常任务"
-            ></span>
-          </button>
-        </div>
-      </nav>
+      <footer class="app-nav-version" aria-label="当前版本">
+        <span class="app-nav-version-label">XuanDe</span>
+        <span class="app-nav-version-num">v{{ appVersion }}</span>
+      </footer>
     </aside>
 
     <div
@@ -3151,10 +3114,10 @@ function archiveRange() {
           </button>
           <UiIcon
             class="desktop-crumb"
-            :name="agentsPage ? 'activity' : settingsPage ? 'sliders' : 'book'"
+            :name="agentsPage ? 'activity' : settingsPage ? 'settings' : 'book'"
           />
           <span class="mobile-crumb-prefix">
-            {{ agentsPage ? '监控' : settingsPage ? '配置' : '工作台' }}
+            {{ settingsPage ? '设置' : '工作台' }}
           </span>
           <i class="mobile-crumb-prefix" aria-hidden="true">›</i>
           <strong>{{ breadcrumb }}</strong>
@@ -3179,6 +3142,29 @@ function archiveRange() {
           </button>
           <button
             type="button"
+            class="settings-entry-button"
+            :class="{ current: settingsPage }"
+            aria-label="设置"
+            :title="settingsEntryTitle"
+            :aria-current="settingsPage ? 'page' : undefined"
+            @click="toggleSettingsHub"
+          >
+            <UiIcon name="settings" />
+            <span
+              v-if="!modelReady"
+              class="nav-dot-warn topbar-entry-dot"
+              aria-hidden="true"
+              title="尚未配置模型"
+            ></span>
+            <span
+              v-else-if="hasUnreadFailures && !showTopbarAgentCapsule"
+              class="nav-dot-error topbar-entry-dot"
+              aria-hidden="true"
+              title="有未查看的异常任务"
+            ></span>
+          </button>
+          <button
+            type="button"
             class="theme-toggle-button"
             :aria-label="colorTheme === 'dark' ? '切换为白天主题' : '切换为黑夜主题'"
             :title="colorTheme === 'dark' ? '切换为白天主题' : '切换为黑夜主题'"
@@ -3196,19 +3182,18 @@ function archiveRange() {
         v-if="settingsPage"
         :tab="settingsTab"
         :initial-role="settingsRole"
+        :model-ready="modelReady"
+        :agent-active-count="agentActiveCount"
+        :agent-running-count="agentRunningCount"
+        :agent-queued-count="agentQueuedCount"
+        :has-unread-failures="hasUnreadFailures"
         @notice="notice"
         @changed="modelReady = $event"
         @imported="handleMigrationImported"
         @switch-tab="navigateSettings(true, $event)"
-        @back="navigateSettings(false)"
-      />
-
-      <AgentStatus
-        v-if="agentsPage"
-        @jump="jumpFromAgent"
-        @notice="notice"
+        @jump-agent="jumpFromAgent"
         @seen-failures="markAgentFailuresSeen"
-        @back="navigateAgents(false)"
+        @back="navigateSettings(false)"
       />
 
       <BookOverview
@@ -3320,6 +3305,7 @@ function archiveRange() {
           </header>
           <span v-if="message && mobileFocus" class="mobile-focus-toast" role="status">{{ message }}</span>
 
+          <div class="editor-tools-host">
           <header class="editor-tools v2-clean-topbar">
             <div class="editor-tools-nav">
               <button
@@ -3475,6 +3461,7 @@ function archiveRange() {
               </div>
             </div>
           </header>
+          </div>
 
           <div v-if="showAppearance" class="appearance-bar">
             <div class="app-opt">

@@ -1,8 +1,17 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+
+const pkg = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+) as { version: string }
+
 export default defineConfig({
   root: 'apps/web',
   plugins: [vue()],
+  define: {
+    __XUANDE_VERSION__: JSON.stringify(pkg.version),
+  },
   build: { outDir: '../../dist/web', emptyOutDir: true },
   server: {
     proxy: {

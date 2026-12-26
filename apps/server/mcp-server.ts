@@ -1597,7 +1597,7 @@ const MCP_PROMPTS = [
   },
 ] as const
 
-export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = '2.5.5') {
+export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = '2.6.2') {
   const tools = buildTools(svc)
   const toolMap = new Map(tools.map((t) => [t.name, t]))
 

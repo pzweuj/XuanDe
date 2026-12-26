@@ -121,6 +121,7 @@ try {
   await page.getByLabel('作者密码').fill('assets-password')
   await page.getByRole('button', { name: '进入工作台' }).click()
 
+  await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('button', { name: '模型设置', exact: true }).click()
   await page.getByRole('button', { name: '新增网关' }).click()
   await page.getByLabel('名称', { exact: true }).fill('演示网关')

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, reactive, watch } from 'vue'
-import { api, roleNames, thinkingLevelNames, type GatewayEntry, type ImportMigrationResult, type ModelEntry, type ThinkingLevel } from './client'
+import { computed, defineAsyncComponent, onMounted, ref, reactive, watch } from 'vue'
+import { api, roleNames, thinkingLevelNames, type AgentRuntimeItem, type GatewayEntry, type ImportMigrationResult, type ModelEntry, type ThinkingLevel } from './client'
 import GatewayCard from './GatewayCard.vue'
 import McpSettings from './McpSettings.vue'
 import MigrationPanel from './MigrationPanel.vue'
@@ -13,20 +13,41 @@ import {
   showPreviewNotification,
   toggleNotifications,
 } from './notifications'
+const AgentStatus = defineAsyncComponent(() => import('./AgentStatus.vue'))
+type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration' | 'status'
 const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
   imported: [result: ImportMigrationResult]
-  switchTab: [tab: 'agents' | 'models' | 'mcp' | 'migration']
+  switchTab: [tab: SettingsTab]
+  jumpAgent: [item: AgentRuntimeItem]
+  seenFailures: [at: number]
   back: []
 }>()
+const dataLoaded = ref(false)
 const data = ref<{
   gateways: GatewayEntry[]
   models: ModelEntry[]
   bindings: Partial<Record<keyof typeof roleNames, string>>
   agents?: Record<keyof typeof roleNames, { prompt: string; defaultPrompt: string; thinkingLevel: ThinkingLevel }>
 }>({ gateways: [], models: [], bindings: {} })
-const props = defineProps<{ tab: 'agents' | 'models' | 'mcp' | 'migration'; initialRole?: keyof typeof roleNames }>()
+const props = defineProps<{
+  tab: SettingsTab
+  initialRole?: keyof typeof roleNames
+  modelReady?: boolean
+  agentActiveCount?: number
+  agentRunningCount?: number
+  agentQueuedCount?: number
+  hasUnreadFailures?: boolean
+}>()
+const hubTabs = [
+  { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
+  { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
+  { id: 'mcp', label: 'MCP 接入', shortLabel: 'MCP', icon: 'compass' },
+  { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },
+  { id: 'status', label: '运行状态', shortLabel: '状态', icon: 'activity' },
+] as const
+const hasModels = computed(() => (dataLoaded.value ? data.value.models.length > 0 : (props.modelReady ?? true)))
 const roleInfo = {
   chief: { icon: 'agents', description: '理解本章意图，协调策划、执笔与审稿。' },
   planner: { icon: 'plan', description: '拆分场景，安排视角、时间与本场可以揭示的信息。' },
@@ -36,7 +57,13 @@ const roleInfo = {
   archivist: { icon: 'archive', description: '从定稿中提取有正文证据的变化，更新作品记录。' },
   organizer: { icon: 'spark', description: '阅读上传的零碎大纲、设定、笔记与章节草稿，分门别类整理并匹配到当前作品。' },
 } as const
-const pageTitles = { agents: 'Agent 设置', models: '模型设置', mcp: 'MCP 接入', migration: '数据迁移' }
+const pageTitles: Record<SettingsTab, string> = {
+  agents: 'Agent 设置',
+  models: '模型设置',
+  mcp: 'MCP 接入',
+  migration: '数据迁移',
+  status: '运行状态',
+}
 
 const selected = ref<keyof typeof roleNames>(props.initialRole ?? 'chief')
 watch(
@@ -72,6 +99,7 @@ function modelOptionLabel(m: ModelEntry) {
 }
 async function refresh() {
   data.value = await api('/settings')
+  dataLoaded.value = true
   emit('changed', data.value.models.length > 0)
 }
 const notifyBusy = ref(false)
@@ -157,7 +185,48 @@ async function onMigrationImported(result: ImportMigrationResult) {
 </script>
 <template>
   <section class="settings-page">
-    <header class="page-head">
+    <div class="settings-hub-bar">
+      <nav class="settings-hub-tabs" aria-label="配置与状态">
+        <button
+          v-for="item in hubTabs"
+          :key="item.id"
+          type="button"
+          class="settings-hub-tab"
+          :class="{ current: tab === item.id }"
+          :aria-label="item.label"
+          :aria-current="tab === item.id ? 'page' : undefined"
+          @click="emit('switchTab', item.id)"
+        >
+          <UiIcon :name="item.icon" />
+          <span class="hub-tab-full">{{ item.label }}</span>
+          <span class="hub-tab-short">{{ item.shortLabel }}</span>
+          <span
+            v-if="item.id === 'models' && !hasModels"
+            class="hub-tab-dot warn"
+            aria-hidden="true"
+            title="尚未配置模型"
+          ></span>
+          <span
+            v-if="item.id === 'status' && (agentActiveCount ?? 0) > 0"
+            class="hub-tab-badge"
+            :title="`${agentRunningCount ?? 0} 运行中，${agentQueuedCount ?? 0} 排队中`"
+          >
+            {{ agentActiveCount }}
+          </span>
+          <span
+            v-else-if="item.id === 'status' && hasUnreadFailures"
+            class="hub-tab-dot error"
+            aria-hidden="true"
+            title="有未查看的异常任务"
+          ></span>
+        </button>
+      </nav>
+      <button type="button" class="settings-hub-back" @click="emit('back')">
+        <UiIcon name="write" />返回工作台
+      </button>
+    </div>
+
+    <header v-if="tab !== 'status'" class="page-head">
       <div class="heading-group">
         <h1>{{ pageTitles[tab] }}</h1>
         <span class="count" v-if="data.agents && tab !== 'migration' && tab !== 'mcp'">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
@@ -166,7 +235,6 @@ async function onMigrationImported(result: ImportMigrationResult) {
       </div>
       <div class="actions">
         <span class="change-state" v-if="tab === 'agents' && data.agents && prompts[selected] !== data.agents[selected].prompt">有未保存修改</span>
-        <button type="button" @click="emit('back')"><UiIcon name="write" />返回工作台</button>
         <template v-if="tab === 'agents' && data.agents">
           <button type="button" @click="savePrompt(true)"><UiIcon name="reset" />恢复内置提示词</button>
           <button type="button" class="primary" :disabled="!prompts[selected]?.trim() || prompts[selected] === data.agents[selected].prompt" @click="savePrompt()"><UiIcon name="save" />保存角色提示词</button>
@@ -311,11 +379,31 @@ async function onMigrationImported(result: ImportMigrationResult) {
       @notice="emit('notice', $event)"
       @imported="onMigrationImported"
     />
+    <AgentStatus
+      v-if="tab === 'status'"
+      embedded
+      @jump="emit('jumpAgent', $event)"
+      @notice="emit('notice', $event)"
+      @seen-failures="emit('seenFailures', $event)"
+      @back="emit('back')"
+    />
   </section>
 </template>
 <style scoped>
-.settings-page { overflow:auto; flex:1; padding:clamp(16px,2.3vw,44px) clamp(20px,3vw,60px) 48px; }
-.page-head,.role-workspace,.models-sections,.setup-banner,.notify-pref-card { max-width:1480px; margin-inline:auto; }
+.settings-page { overflow:auto; flex:1; padding:clamp(16px,2.3vw,36px) clamp(20px,3vw,60px) 48px; }
+.settings-hub-bar,.page-head,.role-workspace,.models-sections,.setup-banner,.notify-pref-card { max-width:1480px; margin-inline:auto; }
+.settings-hub-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:20px; padding-bottom:14px; border-bottom:1px solid var(--line); }
+.settings-hub-tabs { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px; padding:3px; border-radius:10px; border:1px solid var(--line-strong); background:var(--field); }
+.settings-hub-tab { position:relative; display:inline-flex; align-items:center; gap:6px; height:34px; padding:0 13px; border-radius:7px; border:1px solid transparent; background:transparent; color:var(--muted); font-size:13px; font-weight:500; white-space:nowrap; transition:background-color .15s ease, color .15s ease, border-color .15s ease; }
+.settings-hub-tab:hover { color:var(--ink); background:var(--selection); }
+.settings-hub-tab.current { background:var(--sheet); border-color:var(--line-input); color:var(--ink); font-weight:600; box-shadow:var(--shadow-xs); }
+.settings-hub-tab .ui-icon { width:15px; height:15px; }
+.hub-tab-short { display:none; }
+.hub-tab-dot { width:7px; height:7px; border-radius:50%; flex:none; }
+.hub-tab-dot.warn { background:var(--warn-dot); box-shadow:0 0 0 2px var(--warn-ring); }
+.hub-tab-dot.error { background:var(--err-dot); box-shadow:0 0 0 2px var(--err-ring); }
+.hub-tab-badge { display:inline-flex; align-items:center; justify-content:center; min-width:17px; height:17px; padding:0 5px; border-radius:99px; background:var(--primary-bg); color:var(--primary-ink); font-family:'IBM Plex Mono', ui-monospace, monospace; font-size:10.5px; font-weight:700; line-height:1; }
+.settings-hub-back { flex:none; height:36px; padding:0 13px; white-space:nowrap; }
 .notify-pref-card { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; padding:15px 18px; margin-bottom:22px; border:1px solid var(--line); border-radius:12px; background:var(--paper); }
 .notify-pref-main { display:flex; align-items:flex-start; gap:12px; min-width:0; flex:1 1 320px; }
 .notify-pref-icon { width:36px; height:36px; border-radius:10px; flex:none; display:inline-flex; align-items:center; justify-content:center; border:1px solid var(--line-strong); background:var(--sheet); color:var(--muted); transition:background .18s ease, color .18s ease, border-color .18s ease; }
@@ -377,7 +465,14 @@ async function onMigrationImported(result: ImportMigrationResult) {
   .section-index { display:flex; border-left:1px solid var(--line); padding-left:12px; }
 }
 @media(max-width:850px) {
-  .settings-page { padding:20px 16px 32px; }
+  .settings-page { padding:14px 14px 32px; }
+  .settings-hub-bar { flex-direction:column; align-items:stretch; gap:8px; margin-bottom:14px; padding-bottom:12px; }
+  .settings-hub-tabs { width:100%; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; padding:3px; }
+  .settings-hub-tab { height:32px; padding:0 4px; font-size:12px; gap:3px; justify-content:center; min-width:0; }
+  .settings-hub-tab .ui-icon { width:13px; height:13px; }
+  .hub-tab-full { display:none; }
+  .hub-tab-short { display:inline; overflow:hidden; text-overflow:ellipsis; }
+  .settings-hub-back { align-self:flex-end; height:30px; padding:0 10px; font-size:12px; }
   .notify-pref-card { padding:13px 14px; gap:12px; margin-bottom:16px; }
   .notify-pref-controls { width:100%; justify-content:space-between; padding-top:8px; border-top:1px solid var(--line-soft); }
   .page-head { align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
@@ -388,5 +483,8 @@ async function onMigrationImported(result: ImportMigrationResult) {
   .role-list h2 { grid-column:1/-1; }
   .role-list button { padding:7px 5px; font-size:13px; justify-content:center; gap:4px; }
   .card-fields { padding:14px; }
+}
+@media(max-width:520px) {
+  .settings-hub-tab .ui-icon { display:none; }
 }
 </style>
