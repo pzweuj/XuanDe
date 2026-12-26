@@ -4,6 +4,7 @@ COPY package*.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --ignore-scripts --no-audit --no-fund
 COPY apps ./apps
+COPY scripts ./scripts
 RUN npm run build
 
 FROM alpine:3.24
