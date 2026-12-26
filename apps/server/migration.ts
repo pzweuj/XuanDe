@@ -154,7 +154,7 @@ function readAppVersion(): string {
   } catch {
     // fallback below
   }
-  return '2.6.2'
+  return '2.6.3'
 }
 
 function isTransientSqliteSidecar(relPosix: string): boolean {

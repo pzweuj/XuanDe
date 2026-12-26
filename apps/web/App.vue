@@ -38,6 +38,7 @@ import Assistant from './Assistant.vue'
 import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import ReviewSelectPane from './ReviewSelectPane.vue'
+import ReadingView from './ReadingView.vue'
 import AgentNotificationToast from './AgentNotificationToast.vue'
 import {
   clearAllNotifications,
@@ -395,7 +396,53 @@ const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '
 const selectionPos = ref<SelectionPosition | null>(null)
 const modelReady = ref(true)
 const mobileFocus = ref(false)
+const readingMode = ref(false)
 const returnToOverview = ref(false)
+
+const isReadingView = computed(
+  () =>
+    readingMode.value &&
+    !settingsPage.value &&
+    !agentsPage.value &&
+    !workPage.value &&
+    Boolean(book.value && detail.value),
+)
+const canEnterReadingMode = computed(
+  () =>
+    !settingsPage.value &&
+    !agentsPage.value &&
+    Boolean(book.value && book.value.chapters.length > 0) &&
+    (!workPage.value || workPage.value === '作品总览'),
+)
+
+async function enterReadingMode() {
+  if (!book.value || !book.value.chapters.length) return
+  await flushIfNeeded()
+  if (workPage.value) {
+    showPage('', false)
+  }
+  if (!detail.value && activeChapterSummary.value) {
+    await openChapter(activeChapterSummary.value.id, { syncActive: false })
+  }
+  if (!detail.value) return
+  sidebarOpen.value = false
+  mobilePane.value = '正文'
+  mobileFocus.value = false
+  showMoreMenu.value = false
+  showTocMenu.value = false
+  showAppearance.value = false
+  showWordTarget.value = false
+  viewFinalizedDiff.value = false
+  clearEditorSelection()
+  readingMode.value = true
+}
+
+function exitReadingMode(goToProse = false) {
+  readingMode.value = false
+  if (goToProse) {
+    chapterMode.value = 'prose'
+  }
+}
 
 const layoutStyle = computed(() =>
   assistantVisible.value && assistantWidth.value >= 290
@@ -436,6 +483,12 @@ watch([workPage, settingsPage, agentsPage, mobilePane, detail], () => {
     !detail.value
   ) {
     mobileFocus.value = false
+  }
+})
+
+watch([workPage, settingsPage, agentsPage, detail], () => {
+  if (workPage.value || settingsPage.value || agentsPage.value || !detail.value) {
+    readingMode.value = false
   }
 })
 
@@ -749,7 +802,7 @@ function handleShortcut(e: KeyboardEvent) {
     e.preventDefault()
     void openSearch()
   } else if (e.key.toLowerCase() === 's') {
-    if (!settingsPage.value && !agentsPage.value && !workPage.value && detail.value) {
+    if (!isReadingView.value && !settingsPage.value && !agentsPage.value && !workPage.value && detail.value) {
       e.preventDefault()
       flush()
         .then(() => notice('工作稿已保存'))
@@ -1158,6 +1211,7 @@ async function confirmLogout() {
 }
 function signedOut() {
   confirmLogoutOpen.value = false
+  readingMode.value = false
   noteDrafts.clear()
   authed.value = false
   book.value = undefined
@@ -2832,12 +2886,13 @@ function archiveRange() {
     v-else
     class="studio"
     :class="{
-      'nav-open': sidebarOpen,
+      'nav-open': sidebarOpen && !isReadingView,
       'desktop-nav-collapsed': desktopNavCollapsed,
-      'mobile-focus': mobileFocus && !settingsPage && !agentsPage && !workPage && !!detail && mobilePane === '正文',
+      'reading-mode': isReadingView,
+      'mobile-focus': mobileFocus && !isReadingView && !settingsPage && !agentsPage && !workPage && !!detail && mobilePane === '正文',
     }"
   >
-    <aside class="app-nav" aria-label="主导航">
+    <aside v-if="!isReadingView" class="app-nav" aria-label="主导航">
       <div class="app-nav-head">
         <a class="brand" href="/" aria-label="XuanDe 主页" @click.left.exact.prevent="goHome">
           <img src="/xuande-icon.png" width="28" height="28" alt="" />
@@ -3084,14 +3139,14 @@ function archiveRange() {
     </aside>
 
     <div
-      v-if="sidebarOpen"
+      v-if="sidebarOpen && !isReadingView"
       class="mobile-nav-backdrop"
       aria-hidden="true"
       @click="closeMobileDrawer"
     ></div>
 
     <div class="workspace-frame">
-      <header class="topbar">
+      <header v-if="!isReadingView" class="topbar">
         <div class="breadcrumbs">
           <button
             class="mobile-menu icon"
@@ -3128,6 +3183,17 @@ function archiveRange() {
         </div>
         <span v-if="message" class="workspace-status" role="status">{{ message }}</span>
         <div class="topbar-right">
+          <button
+            v-if="canEnterReadingMode"
+            type="button"
+            class="reading-mode-entry-btn"
+            aria-label="阅读模式"
+            title="进入阅读模式（隐藏编辑按钮与工具栏，纯净阅读正文）"
+            @click="enterReadingMode"
+          >
+            <UiIcon name="book" />
+            <span>阅读<span class="rm-entry-suffix">模式</span></span>
+          </button>
           <button
             v-if="showTopbarAgentCapsule"
             type="button"
@@ -3219,7 +3285,7 @@ function archiveRange() {
         @notice="notice"
       />
 
-      <nav v-show="!settingsPage && !agentsPage && !workPage" class="mobile-tabs">
+      <nav v-show="!settingsPage && !agentsPage && !workPage && !isReadingView" class="mobile-tabs">
         <button
           v-for="p in ['目录', '正文', '主编']"
           :key="p"
@@ -3239,7 +3305,7 @@ function archiveRange() {
         :data-pane="mobilePane"
         :data-paper-theme="paperTheme"
         :style="layoutStyle"
-        :class="{ 'writing-focus': !assistantVisible }"
+        :class="{ 'writing-focus': !assistantVisible || isReadingView, 'reading-layout': isReadingView }"
       >
         <section v-if="!detail" class="empty editor">
           <template v-if="chapterLoading">
@@ -3270,7 +3336,28 @@ function archiveRange() {
           </template>
         </section>
 
-        <section v-else class="editor" :data-paper-theme="paperTheme">
+        <section v-else class="editor" :data-paper-theme="paperTheme" :class="{ 'is-reading': isReadingView }">
+          <ReadingView
+            v-if="isReadingView && book"
+            :book="book"
+            :detail="detail"
+            :text="text"
+            :chapter-index="chapterIndex"
+            :prev-chapter="prevChapter"
+            :next-chapter="nextChapter"
+            :volume-groups="volumeGroups"
+            :paper-theme="paperTheme"
+            :font-size="fontSize"
+            :word-count="currentWordCount"
+            :message="message"
+            :suspended="codeViewActive"
+            @select-chapter="selectChapter"
+            @update:paper-theme="(v) => (paperTheme = v)"
+            @update:font-size="(v) => (fontSize = v)"
+            @exit="exitReadingMode()"
+            @exit-to-write="exitReadingMode(true)"
+          />
+          <template v-else>
           <header v-if="mobileFocus" class="mobile-focus-bar" aria-label="沉浸写作栏">
             <span class="mobile-focus-title">{{ detail.title }}</span>
             <div class="mobile-focus-actions">
@@ -3442,6 +3529,9 @@ function archiveRange() {
                 <span class="v2-more-label">更多 </span><span aria-hidden="true">⋯</span>
               </button>
               <div v-if="showMoreMenu" class="v2-dropdown-menu v2-dropdown-right">
+                <button type="button" @click="showMoreMenu = false; enterReadingMode()">
+                  <UiIcon name="book" />进入阅读模式
+                </button>
                 <button type="button" @click="showMoreMenu = false; openHistory()">
                   <UiIcon name="clock" />版本对照
                 </button>
@@ -3836,10 +3926,12 @@ function archiveRange() {
               </button>
             </div>
           </footer>
+          </template>
         </section>
 
         <Assistant
           v-if="book && detail"
+          v-show="!isReadingView"
           :key="book.id"
           ref="panel"
           :book="book.id"
