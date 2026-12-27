@@ -401,6 +401,9 @@ export class Orchestrator {
         allowRetryWithTools: opts.allowRetryWithTools,
         shouldStopAfterTools: opts.shouldStopAfterTools,
         historyMessages: isEphemeralWriter ? undefined : opts.historyMessages,
+        role,
+        isolatedSubagent: isEphemeralWriter,
+        stepLabel: opts.stepLabel,
         validate: opts.validate,
         onActivity: (evt) => {
           lastPhase = evt.phase
@@ -2078,8 +2081,8 @@ export class Orchestrator {
     }
     const revision = book.finalize(cid, input.text, input.base)
 
-    // If archivist model isn't bound yet, return cleanly after finalizing
-    if (!this.settings.list().bindings.archivist) {
+    // If archivist model isn't bound (and external takeover isn't active), return cleanly after finalizing
+    if (!this.settings.hasRoleModel('archivist')) {
       return { revision, graphId: null, done: null }
     }
 
@@ -2639,8 +2642,8 @@ export class Orchestrator {
     if (!archivedText.trim()) {
       fail(409, '本章已归档正文为空，无法概括小纲或拆分分镜')
     }
-    if (!this.settings.list().bindings.planner) {
-      fail(400, '尚未为「策划」角色绑定模型，请先在设置中配置')
+    if (!this.settings.hasRoleModel('planner')) {
+      fail(400, '尚未为「策划」角色绑定模型，请先在设置中配置或开启外部 Agent 接管')
     }
 
     const activeGraphs = this.scheduler
@@ -3069,8 +3072,8 @@ export class Orchestrator {
     if (g.kind === 'complete_archive') {
       if (g.input.revision !== ch.revision) fail(409, '已有新版，本次归档已跳过')
       if (!ch.revision) fail(409, '本章尚未定稿，请先点击「确认本章完成」')
-      if (!this.settings.list().bindings.archivist) {
-        fail(400, '尚未为「归档」角色绑定模型，请先在设置中配置')
+      if (!this.settings.hasRoleModel('archivist')) {
+        fail(400, '尚未为「归档」角色绑定模型，请先在设置中配置或开启外部 Agent 接管')
       }
       return this.startSilentArchive(book, ch.id, ch.revision)
     }

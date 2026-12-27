@@ -1193,7 +1193,7 @@ async function init() {
     query.get('chapter') || (hintBook ? localStorage.getItem('xuande.chapter.' + hintBook) || '' : '')
 
   const booksPromise = api<BookSummary[]>('/books')
-  const settingsPromise = api<{ models?: unknown[] }>('/settings').catch(() => null)
+  const settingsPromise = api<{ models?: unknown[]; modelReady?: boolean }>('/settings').catch(() => null)
   const bookPromise =
     hintBook && !isSettings && view !== 'bookshelf'
       ? api<Book>('/books/' + hintBook).catch(() => null)
@@ -1206,7 +1206,9 @@ async function init() {
   books.value = await booksPromise
   authed.value = true
   void settingsPromise.then((s) => {
-    if (s && Array.isArray(s.models)) modelReady.value = s.models.length > 0
+    if (s) {
+      modelReady.value = Boolean(s.modelReady ?? (Array.isArray(s.models) && s.models.length > 0))
+    }
   })
   const target = resolveTargetBook(books.value, query.get('book'))
   for (const b of books.value) recordSeenServerActivity(b.lastChapterAt)

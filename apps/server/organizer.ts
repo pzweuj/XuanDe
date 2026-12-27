@@ -971,17 +971,16 @@ export class AssetOrganizer {
   }
 
   start(book: Book, input: z.infer<typeof organizeInputSchema>): OrganizeJobState {
-    const bindings = this.settings.list().bindings
-    const role: Role | null = bindings.organizer
+    const role: Role | null = this.settings.hasRoleModel('organizer')
       ? 'organizer'
-      : bindings.chief
+      : this.settings.hasRoleModel('chief')
         ? 'chief'
-        : bindings.archivist
+        : this.settings.hasRoleModel('archivist')
           ? 'archivist'
-          : bindings.planner
+          : this.settings.hasRoleModel('planner')
             ? 'planner'
             : null
-    if (!role) fail(400, '请先在模型设置里配置网关和模型')
+    if (!role) fail(400, '请先在模型设置里配置网关和模型，或在「MCP 接入」开启外部 Agent 接管')
     const cfg = this.settings.profile(role)
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
     const thinkingLevel = this.settings.roleThinking('organizer')

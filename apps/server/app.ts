@@ -12,7 +12,16 @@ const brotliCompressAsync = promisify(brotliCompress)
 const gzipAsync = promisify(gzip)
 import { z, ZodError } from 'zod'
 import { Library, type Book } from './storage.js'
-import { Settings, gatewaySchema, modelSchema, roles, thinkingLevels, type Role } from './settings.js'
+import {
+  HIDDEN_EXTERNAL_MODEL_ID,
+  Settings,
+  externalTakeoverModes,
+  gatewaySchema,
+  modelSchema,
+  roles,
+  thinkingLevels,
+  type Role,
+} from './settings.js'
 import { Jobs, taskSchema } from './workflows.js'
 import { WorkflowScheduler } from './scheduler.js'
 import { AgentRegistry, type AgentTaskNotification } from './agent-registry.js'
@@ -60,7 +69,8 @@ const cookie = (r: Pick<FastifyRequest, 'headers'>) =>
     .find((c) => c.startsWith('xuande='))
     ?.slice(7) ?? ''
 const revision = z.union([uid, z.literal('')])
-const retrySchema = z.object({ modelId: uid.optional() })
+const modelIdOrHidden = z.union([uid, z.literal(HIDDEN_EXTERNAL_MODEL_ID)])
+const retrySchema = z.object({ modelId: modelIdOrHidden.optional() })
 type RetryTarget = { role: Role; modelId?: string }
 
 export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
@@ -92,15 +102,33 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   const bp = '/api/books/:bid',
     cp = bp + '/chapters/:cid'
   function retryOptions(target: RetryTarget) {
-    const { gateways, models, bindings } = settings.list()
+    const { gateways, models, bindings, externalTakeover } = settings.list()
     const names = new Map(gateways.map((g) => [g.id, g.name]))
+    const usingExternal = settings.isRoleUsingExternalTakeover(target.role)
+    const optionModels = models.map(({ id, name, model, gateway }) => ({
+      id,
+      name,
+      model,
+      gatewayName: names.get(gateway),
+    }))
+    if (
+      externalTakeover.mode !== 'off' ||
+      externalTakeover.roles.length > 0 ||
+      target.modelId === HIDDEN_EXTERNAL_MODEL_ID
+    ) {
+      const hidden = settings.hiddenExternalModelConfig()
+      optionModels.unshift({
+        id: HIDDEN_EXTERNAL_MODEL_ID,
+        name: hidden.name,
+        model: hidden.model,
+        gatewayName: '隐藏内置外部路由',
+      })
+    }
     return {
       role: target.role,
       originalModelId: target.modelId,
-      boundModelId: bindings[target.role],
-      models: models.map(({ id, name, model, gateway }) => ({
-        id, name, model, gatewayName: names.get(gateway),
-      })),
+      boundModelId: usingExternal ? HIDDEN_EXTERNAL_MODEL_ID : bindings[target.role],
+      models: optionModels,
     }
   }
   function retry<T>(r: FastifyRequest, target: () => RetryTarget, start: () => T) {
@@ -281,12 +309,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return { ok: true }
   })
   app.post('/api/settings/bindings', async (r) => {
-    const v = z.object({ role: z.enum(roles), model: uid }).parse(r.body)
+    const v = z.object({ role: z.enum(roles), model: modelIdOrHidden }).parse(r.body)
     settings.bind(v.role, v.model)
     return { ok: true }
   })
   app.post('/api/settings/models/:id/test', async (r) => {
-    const cfg = settings.resolve(uid.parse(params(r).id))
+    const cfg = settings.resolve(modelIdOrHidden.parse(params(r).id))
     try {
       const text = await generate(cfg, '仅回复 OK', 'OK', AbortSignal.timeout(30000), undefined, 32)
       return { text: text.slice(0, 200) }
@@ -297,10 +325,30 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.get('/api/mcp/status', async () => ({
     keys: settings.listMcpKeys(),
     ...externalHub.getStatusSnapshot(),
+    externalTakeover: settings.externalTakeover(),
+    hiddenModelId: HIDDEN_EXTERNAL_MODEL_ID,
     endpointPath: '/mcp',
     bridgePath: '/api/mcp/bridge',
     bridgeScriptPath: '/mcp/bridge.mjs',
   }))
+  app.put('/api/mcp/takeover', async (r) => {
+    const body = z
+      .object({
+        mode: z.enum(externalTakeoverModes).optional(),
+        target: z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z0-9._-]{0,64}$/, '接管目标标识仅支持字母、数字、点、下划线和短横线')
+          .optional(),
+        roles: z.array(z.enum(roles)).max(roles.length).optional(),
+      })
+      .parse(r.body ?? {})
+    const externalTakeover = settings.setExternalTakeover(body)
+    return {
+      externalTakeover,
+      modelReady: settings.hasExecutableModel(),
+    }
+  })
   app.post('/api/mcp/keys', async (r) => {
     const { name } = z.object({ name: label }).parse(r.body)
     return settings.createMcpKey(name)
@@ -687,7 +735,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       ? b.chapters().filter((x) => x.position > c.position && x.revision && x.archive === 'stale').length
       : 0
     const auto =
-      settings.list().bindings.archivist &&
+      settings.hasRoleModel('archivist') &&
       !b.earlier(c.id).some((x) => x.archive !== 'ready') &&
       b.chapter(c.id).archive !== 'ready'
     return {
@@ -787,10 +835,10 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       ch = b.details(cid(r)),
       i = ch.scenes.findIndex((s) => s.id === params(r).scene)
     if (i < 0) fail(404, '场景不存在')
-    const cfg = settings.list().bindings.writer ? settings.profile('writer') : null
+    const cfg = settings.hasRoleModel('writer') ? settings.profile('writer') : { prompt: '' }
     return {
       materials: material(b, ch.id, ch.scenes[i], b.sceneDays(ch.id, ch.scenes)[i], [], '', ch.scenes.length),
-      instructions: cfg ? systemText('writer', cfg, b.style(), settings.rolePrompt('writer')) : '',
+      instructions: systemText('writer', cfg, b.style(), settings.rolePrompt('writer')),
       dependencies: b
         .earlier(ch.id)
         .filter((c) => c.archive !== 'ready')
@@ -1579,6 +1627,21 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const gatewaysById = new Map(cfg.gateways.map((g) => [g.id, g]))
     const modelsById = new Map(cfg.models.map((m) => [m.id, m]))
     const bindings = roles.map((role) => {
+      if (settings.isRoleUsingExternalTakeover(role)) {
+        const ext = settings.profile(role)
+        return {
+          role,
+          bound: true,
+          modelName: ext.name,
+          modelId: ext.model,
+          gatewayName: '隐藏内置外部路由',
+          gatewayUrl: ext.url,
+          protocol: ext.protocol,
+          timeoutSec: ext.timeoutSec ?? null,
+          maxTokens: ext.maxTokens ?? null,
+          thinkingLevel: settings.roleThinking(role),
+        }
+      }
       const mid = cfg.bindings[role]
       const m = mid ? modelsById.get(mid) : undefined
       const gw = m ? gatewaysById.get(m.gateway) : undefined

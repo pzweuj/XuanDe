@@ -33,6 +33,9 @@ export interface ExternalModelRequest {
   thinkingLevel: ThinkingLevel
   temperature?: number
   timeoutSec: number
+  role?: string
+  isolatedSubagent?: boolean
+  stepLabel?: string
   signal: AbortSignal
   onDelta?: (delta: string) => void
   onThinkingDelta?: (delta: string) => void
@@ -56,6 +59,9 @@ export interface ExternalTaskPublicView {
   target: string
   model: string
   modelName: string
+  role?: string
+  isolatedSubagent?: boolean
+  stepLabel?: string
   status: 'pending' | 'claimed'
   createdAt: number
   claimedAt: number | null
@@ -70,6 +76,10 @@ export interface ExternalTaskClaimPayload {
   target: string
   model: string
   modelName: string
+  role?: string
+  isolatedSubagent?: boolean
+  stepLabel?: string
+  subagentHint?: string
   systemPrompt: string
   prompt: string
   messages: ExternalMessage[]
@@ -216,7 +226,7 @@ const bridgeFrameSchema = z.discriminatedUnion('type', [
 export function parseExternalTarget(url: string, fallback = 'default'): string {
   try {
     const parsed = new URL(url)
-    if (parsed.protocol === 'mcp:' || parsed.protocol === 'bridge:') {
+    if (parsed.protocol === 'mcp:' || parsed.protocol === 'bridge:' || parsed.protocol === 'external:') {
       return (parsed.hostname || fallback).toLowerCase()
     }
   } catch {
@@ -521,11 +531,21 @@ export class ExternalModelHub {
   }
 
   private toClaimPayload(task: InternalMcpTask): ExternalTaskClaimPayload {
+    const isolated = Boolean(task.request.isolatedSubagent)
     return {
       taskId: task.taskId,
       target: task.target,
       model: task.request.config.model,
       modelName: task.request.config.name,
+      ...(task.request.role ? { role: task.request.role } : {}),
+      ...(task.request.isolatedSubagent !== undefined ? { isolatedSubagent: isolated } : {}),
+      ...(task.request.stepLabel ? { stepLabel: task.request.stepLabel } : {}),
+      ...(isolated
+        ? {
+            subagentHint:
+              '该任务属于防剧透隔离子任务（如执笔 writer）：强烈建议由宿主 Agent 拉起干净的无历史子 Agent，仅传入本任务中的 systemPrompt 与 prompt 执行，切勿把主会话中的隐藏设定或剧透上下文带入。',
+          }
+        : {}),
       systemPrompt: task.request.system,
       prompt: task.request.prompt,
       messages: task.request.messages,
@@ -546,6 +566,9 @@ export class ExternalModelHub {
         target: t.target,
         model: t.request.config.model,
         modelName: t.request.config.name,
+        ...(t.request.role ? { role: t.request.role } : {}),
+        ...(t.request.isolatedSubagent !== undefined ? { isolatedSubagent: t.request.isolatedSubagent } : {}),
+        ...(t.request.stepLabel ? { stepLabel: t.request.stepLabel } : {}),
         status: t.status,
         createdAt: t.createdAt,
         claimedAt: t.claimedAt,
@@ -1138,7 +1161,10 @@ export class ExternalModelHub {
         JSON.stringify({
           type: 'agent_task',
           id: rid,
-          model: req.config.model,
+          model: req.config.model === 'external-agent' ? 'default' : req.config.model,
+          role: req.role,
+          isolatedSubagent: req.isolatedSubagent,
+          stepLabel: req.stepLabel,
           system: req.system,
           prompt: req.prompt,
           messages: req.messages,
@@ -1153,6 +1179,45 @@ export class ExternalModelHub {
     })
   }
 
+  private findCliBridgeWorker(target: string): InternalBridgeWorker | undefined {
+    const live = [...this.workers.values()].filter(
+      (w) => w.socket.readyState === WebSocket.OPEN && w.mode !== 'openai',
+    )
+    if (!live.length) return undefined
+    const matched =
+      target === 'default'
+        ? live
+        : live.filter((w) => w.workerId === target || w.mode === target)
+    const list = matched.length ? matched : target === 'default' ? live : []
+    if (!list.length) return undefined
+    return list.sort((a, b) => a.pending.size - b.pending.size || b.lastSeenAt - a.lastSeenAt)[0]
+  }
+
+  /**
+   * Checks whether an external model target has a live executor that can fulfill a task
+   * without deadlocking on the caller's own MCP session (used by MCP workflow tools).
+   */
+  hasImmediateExecutor(config: ModelConfig, excludeSessionId?: string): boolean {
+    const mode = config.requestFrom
+    if (mode !== 'mcp' && mode !== 'bridge' && mode !== 'external') return true
+    const target = parseExternalTarget(config.url, 'default')
+    if (mode === 'bridge') {
+      return Boolean(this.findBridgeWorker(config, isHttpUrl(config.url)))
+    }
+    if (mode === 'external' && this.findCliBridgeWorker(target)) {
+      return true
+    }
+    const sampling = this.findSamplingSession(target)
+    if (sampling && sampling.sessionId !== excludeSessionId) {
+      return true
+    }
+    return this.waiters.some(
+      (w) =>
+        this.targetMatches(target, w.target) &&
+        (!excludeSessionId || !w.sessionId || w.sessionId !== excludeSessionId),
+    )
+  }
+
   // ==================== Unified External Execution Entry ====================
 
   async execute(req: ExternalModelRequest): Promise<ExternalModelResult> {
@@ -1165,6 +1230,24 @@ export class ExternalModelHub {
         )
       }
       return this.executeOnBridgeWorker(worker, req)
+    }
+
+    if (req.config.requestFrom === 'external') {
+      const target = parseExternalTarget(req.config.url, 'default')
+      const cliWorker = this.findCliBridgeWorker(target)
+      if (cliWorker) {
+        return this.executeOnBridgeWorker(cliWorker, req)
+      }
+      const samplingSession = this.findSamplingSession(target)
+      if (samplingSession) {
+        try {
+          return await this.tryMcpSampling(samplingSession, req)
+        } catch (err) {
+          if (req.signal.aborted) throw err
+          req.onStatus?.('MCP Sampling 未完成，已自动转入外部 Agent 接单队列…')
+        }
+      }
+      return this.enqueueMcpTask(req)
     }
 
     if (req.config.requestFrom === 'mcp') {

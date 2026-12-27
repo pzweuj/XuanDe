@@ -2,16 +2,25 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { listReconciledAnnotations, locateQuoteOffset } from './annotations.js'
-import { revertAuditLog } from './asset-merger.js'
+import { autoMergeChapterAssets, revertAuditLog } from './asset-merger.js'
 import type { AgentRegistry } from './agent-registry.js'
 import { batchOutlinesSchema, blueprintGenerateSchema, type BlueprintService } from './blueprint.js'
 import { BRIDGE_SCRIPT_SOURCE } from './bridge-script.js'
-import { material } from './context.js'
+import {
+  buildArchiveExistingAssets,
+  buildArchiveSources,
+  markConflictingFactsPending,
+  material,
+  resolveArchiveSegments,
+  verifyFacts,
+} from './context.js'
 import type { ExternalModelHub } from './external-models.js'
 import { archiveReverseSyncTargetSchema, type Orchestrator } from './orchestrator.js'
+import { resolveWriterRolePrompt, type WriterMode } from './role-prompts.js'
 import { systemText } from './runtime-pi.js'
+import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
 import type { WorkflowScheduler } from './scheduler.js'
-import { roles, type Settings } from './settings.js'
+import { externalTakeoverModes, roles, type Role, type Settings } from './settings.js'
 import type { Book, Library } from './storage.js'
 import {
   annotationStatuses,
@@ -21,15 +30,18 @@ import {
   decisionCategories,
   decisionScopes,
   decisionStatuses,
+  factFormat,
   factUpdateSchema,
   kinds as factKinds,
   loreCategories,
   loreSchema,
   manualFactSchema,
+  parseCombinedArchiveAnswer,
   scenesSchema,
   storyboardBeatSchema,
+  type Scene,
 } from './story.js'
-import { APP_VERSION, atomic, fail, hash, id, label, prose, uid } from './util.js'
+import { APP_VERSION, atomic, fail, hash, id, label, prose, transaction, uid } from './util.js'
 import { taskSchema, type Jobs } from './workflows.js'
 
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -101,6 +113,22 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
   const getBook = (args: Record<string, unknown>) => {
     const bid = uid.parse(args.bookId)
     return library.get(bid)
+  }
+
+  const assertNoExternalDeadlock = (neededRoles: Role[], ctx: McpToolContext) => {
+    for (const role of neededRoles) {
+      if (!settings.hasRoleModel(role)) continue
+      const cfg = settings.profile(role)
+      if (
+        (cfg.requestFrom === 'mcp' || cfg.requestFrom === 'external' || cfg.requestFrom === 'bridge') &&
+        !externalHub.hasImmediateExecutor(cfg, ctx.sessionId)
+      ) {
+        fail(
+          409,
+          `角色「${role}」当前由外部 Agent 通道（${cfg.url}）接管，但尚无其他在线的本地 CLI 桥接或外部接单节点。为避免当前 MCP 会话等待自己造成死锁，请直接使用 get_role_brief(role="${role}") 获取角色规范与脱敏材料包，由你自行拉起子 Agent 完成并用 save_draft / manage_annotations / commit_archive 写回；或先在本机启动 xuande-bridge / 另一个接单会话。`,
+        )
+      }
+    }
   }
 
   return [
@@ -428,14 +456,40 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           b.saveOutlineUnchecked(ch.id, prose.parse(args.outline))
           updated.push('outline')
         }
+        let savedScenes: Scene[] | undefined
         if (args.scenes !== undefined) {
-          const parsed = scenesSchema.parse(args.scenes)
+          const rawList = Array.isArray(args.scenes) ? args.scenes : []
+          const idRemap = new Map<string, string>()
+          const normalized = rawList.map((item) => {
+            if (!item || typeof item !== 'object') return item
+            const obj = { ...(item as Record<string, unknown>) }
+            const rawId = typeof obj.id === 'string' ? obj.id.trim() : ''
+            if (rawId && !uid.safeParse(rawId).success) {
+              const mapped = idRemap.get(rawId) ?? id()
+              idRemap.set(rawId, mapped)
+              obj.id = mapped
+            } else if (!rawId) {
+              delete obj.id
+            }
+            return obj
+          })
+          if (idRemap.size > 0) {
+            for (const item of normalized) {
+              if (item && typeof item === 'object' && Array.isArray((item as Record<string, unknown>).dependsOn)) {
+                ;(item as Record<string, unknown>).dependsOn = ((item as Record<string, unknown>).dependsOn as unknown[]).map(
+                  (dep) => (typeof dep === 'string' && idRemap.has(dep.trim()) ? idRemap.get(dep.trim())! : dep),
+                )
+              }
+            }
+          }
+          const parsed = scenesSchema.parse(normalized)
           if (new Set(parsed.map((x) => x.id)).size !== parsed.length) fail(400, '场景 ID 重复')
           b.db.prepare('UPDATE chapters SET scenes=? WHERE id=?').run(JSON.stringify(parsed), ch.id)
+          savedScenes = parsed
           updated.push('scenes')
         }
         b.touchChapter(ch.id)
-        return { ok: true, chapterId: ch.id, updated }
+        return { ok: true, chapterId: ch.id, updated, ...(savedScenes ? { scenes: savedScenes } : {}) }
       },
     },
     {
@@ -630,20 +684,32 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         if (typeof args.sceneId === 'string' && args.sceneId.trim()) {
           const i = details.scenes.findIndex((s) => s.id === args.sceneId)
           if (i < 0) fail(404, '指定场景不存在')
-          const cfg = settings.list().bindings.writer ? settings.profile('writer') : null
+          const cfg = settings.hasRoleModel('writer') ? settings.profile('writer') : { prompt: '' }
+          const rawMaterials = material(
+            b,
+            ch.id,
+            details.scenes[i],
+            b.sceneDays(ch.id, details.scenes)[i],
+            [],
+            '',
+            details.scenes.length,
+          )
+          const sanitized = sanitizeWriterPayload(
+            rawMaterials as Record<string, unknown>,
+            collectBookSecrets(b, ch.id),
+          )
           sceneMaterials = {
-            materials: material(
-              b,
-              ch.id,
-              details.scenes[i],
-              b.sceneDays(ch.id, details.scenes)[i],
-              [],
-              '',
-              details.scenes.length,
+            materials: sanitized.value,
+            sanitizer: {
+              strippedCount: sanitized.strippedCount,
+              warnings: sanitized.warnings,
+            },
+            writerSystemPrompt: systemText(
+              'writer',
+              cfg,
+              b.style(),
+              resolveWriterRolePrompt(settings.rolePrompt('writer'), 'scene'),
             ),
-            writerSystemPrompt: cfg
-              ? systemText('writer', cfg, b.style(), settings.rolePrompt('writer'))
-              : '',
           }
         }
 
@@ -686,6 +752,256 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           characters,
           lore,
           sceneMaterials,
+        }
+      },
+    },
+    {
+      name: 'get_role_brief',
+      description:
+        '免配置模型获取 XuanDe 7 个专职角色（chief/planner/writer/continuity/editor/archivist/organizer）的完整系统提示词、隔离规范与专属上下文材料包，供外部 Agent 自行创建子 Agent 执行对应角色任务。当 role=writer 时，材料包会经过 XuanDe 防剧透 sanitizer 物理脱敏，请务必交给干净无历史的子 Agent 执行。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: {
+            type: 'string',
+            enum: [...roles],
+            description: '目标编辑部角色',
+          },
+          bookId: { type: 'string', description: '可选：作品 UUID（提供时附带本书文风与上下文材料）' },
+          chapterId: { type: 'string', description: '可选：章节 UUID（与 chapterTitle 二选一）' },
+          chapterTitle: { type: 'string', description: '可选：章节标题' },
+          sceneId: { type: 'string', description: '可选（role=writer）：指定 SceneSpec ID 构建单场防剧透脱敏材料包' },
+          writerMode: {
+            type: 'string',
+            enum: ['scene', 'local', 'chapter', 'length'],
+            default: 'scene',
+            description: '可选（role=writer）：执笔模式（scene 分场起草 / local 局部改写 / chapter 整章重写 / length 定幅扩精）',
+          },
+        },
+        required: ['role'],
+      },
+      handler: async (args) => {
+        const role = z.enum(roles).parse(args.role)
+        const writerMode = z.enum(['scene', 'local', 'chapter', 'length']).default('scene').parse(args.writerMode) as WriterMode
+        const cfg = settings.hasRoleModel(role) ? settings.profile(role) : { prompt: '' }
+        const b = typeof args.bookId === 'string' && args.bookId.trim() ? getBook(args) : null
+        if (b) b.sync()
+        const style = b && (role === 'writer' || role === 'editor') ? b.style() : ''
+        const baseRolePrompt =
+          role === 'writer'
+            ? resolveWriterRolePrompt(settings.rolePrompt('writer'), writerMode)
+            : settings.rolePrompt(role)
+        const systemPrompt = systemText(role, cfg, style, baseRolePrompt)
+        const thinkingLevel = settings.roleThinking(role)
+
+        const isolationPolicy =
+          role === 'writer'
+            ? 'ephemeral_isolated_subagent'
+            : role === 'continuity' || role === 'editor'
+              ? 'parallel_subagent'
+              : role === 'archivist' || role === 'organizer'
+                ? 'isolated_subagent'
+                : role === 'planner'
+                  ? 'full_context_subagent'
+                  : 'host_or_lead_agent'
+
+        const subagentGuidanceByRole: Record<Role, string> = {
+          chief:
+            '可由宿主主 Agent 直接扮演，或作为总控协调者。拥有全书视野与隐藏设定权限，负责拆解意图、维护决议（manage_decisions）、并在需要写稿/审稿/归档时派发隔离的子 Agent。',
+          planner:
+            '可由主 Agent 或带全书上下文的策划子 Agent 执行。可读隐藏设定与 secretNote，但产出的分场单 SceneSpec（写回 update_chapter.scenes）必须彻底脱敏，不得泄漏幕后真相。',
+          writer:
+            '【强隔离要求】请拉起一个全新的、无历史对话、零全局设定访问权限的独立子 Agent；仅传入本工具返回的 systemPrompt 与 payload，严禁把主会话历史、全书大纲、人物 background、隐藏词条或 secretNote 带入子 Agent。写完后由主 Agent 调 save_draft 写入。',
+          continuity:
+            '建议与文学审稿（editor）并行起独立子 Agent 执行。核查时间线、人物状态、物品持有与世界规则矛盾，结果由主 Agent 通过 manage_annotations(action="add") 写入批注轨道。',
+          editor:
+            '建议与连续性审稿（continuity）并行起独立子 Agent 执行。审读节奏、AI 腔、视角越界与信息重复，结果由主 Agent 通过 manage_annotations(action="add") 写入批注轨道。',
+          archivist:
+            '定稿后建议起独立归档子 Agent 执行。严格依据 finalizedText 切分场景、提取有原文引文证据的正史变化与资产增量，完成后由主 Agent 调用 commit_archive 一次性落盘并自动合并资产、将章节标为 archive=ready。',
+          organizer:
+            '建议起独立整理子 Agent 对散落设定、大纲与旧稿分类，再通过 update_book_notes / save_character / save_lore / import_chapters 落库。',
+        }
+
+        let payload: unknown = null
+        let sanitizer: { strippedCount: number; warnings: string[] } | undefined
+        let outputContract: Record<string, unknown> | undefined
+
+        if (b) {
+          const hasChapterRef =
+            (typeof args.chapterId === 'string' && args.chapterId.trim()) ||
+            (typeof args.chapterTitle === 'string' && args.chapterTitle.trim())
+          const ch = hasChapterRef
+            ? resolveChapter(
+                b,
+                typeof args.chapterId === 'string' ? args.chapterId : undefined,
+                typeof args.chapterTitle === 'string' ? args.chapterTitle : undefined,
+              )
+            : null
+
+          if (role === 'writer') {
+            if (!ch) fail(400, '获取执笔（writer）材料包时请提供 chapterId 或 chapterTitle')
+            const details = b.details(ch.id)
+            const secrets = collectBookSecrets(b, ch.id)
+            if (typeof args.sceneId === 'string' && args.sceneId.trim()) {
+              const idx = details.scenes.findIndex((s) => s.id === args.sceneId)
+              if (idx < 0) fail(404, '指定场景不存在')
+              const rawMat = material(
+                b,
+                ch.id,
+                details.scenes[idx],
+                b.sceneDays(ch.id, details.scenes)[idx],
+                [],
+                '',
+                details.scenes.length,
+              )
+              const san = sanitizeWriterPayload(rawMat as Record<string, unknown>, secrets)
+              payload = san.value
+              sanitizer = { strippedCount: san.strippedCount, warnings: san.warnings }
+            } else {
+              const rawPayload = {
+                chapter: {
+                  id: ch.id,
+                  title: ch.title,
+                  volume: ch.volume,
+                  targetWords: ch.targetWords ?? b.bookMeta().chapterTargetWords ?? null,
+                },
+                writerMode,
+                scenes: details.scenes,
+                draft: details.draft.text,
+                openAnnotations: listReconciledAnnotations(b, ch.id)
+                  .filter((a) => a.status === 'accepted' || a.status === 'open')
+                  .map((a) => ({
+                    id: a.id,
+                    status: a.status,
+                    severity: a.severity,
+                    quote: a.quote,
+                    issue: a.issue,
+                    suggestion: a.suggestion,
+                    authorNote: a.authorNote,
+                  })),
+              }
+              const san = sanitizeWriterPayload(rawPayload, secrets)
+              payload = san.value
+              sanitizer = { strippedCount: san.strippedCount, warnings: san.warnings }
+            }
+            outputContract = {
+              writeBackTool: 'save_draft',
+              note: '执笔子 Agent 仅输出纯正文；由主 Agent 拼合场景或替换选区后调用 save_draft 写入工作稿。',
+            }
+          } else if (role === 'archivist') {
+            if (!ch) fail(400, '获取归档（archivist）材料包时请提供 chapterId 或 chapterTitle')
+            const details = b.details(ch.id)
+            const finalizedText = ch.revision ? b.revision(ch.revision) : ''
+            const text = finalizedText || details.draft.text
+            const allCharacters = b.characters()
+            const allLore = b.lore()
+            const characterDirectory = allCharacters
+              .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && text.includes(n.trim())))
+              .map((c) => ({ name: c.name, aliases: c.aliases }))
+            const predecessors = b.facts(ch.id).filter((f) => f.status === 'accepted')
+            payload = {
+              chapter: {
+                id: ch.id,
+                title: ch.title,
+                volume: ch.volume,
+                revision: ch.revision || null,
+                archive: ch.archive,
+                usingDraftFallback: !finalizedText,
+              },
+              factFormat,
+              characterDirectory,
+              existingAssets: buildArchiveExistingAssets(allCharacters, allLore, text),
+              sources: buildArchiveSources(predecessors, text, allCharacters, 48),
+              text,
+            }
+            outputContract = {
+              writeBackTool: 'commit_archive',
+              schema: {
+                segments: [{ id: 's1', start: '该场正文开头10~25字逐字引文', time: '日期或相对时间/未知', pov: '视角人物' }],
+                facts: '数组，字段见 payload.factFormat（scene 填对应 segment 的 id 如 s1）',
+                uses: [{ source: '前文来源 fact ID', quote: '本章呼应原文逐字引文' }],
+                proposals: [{ kind: 'character | lore', data: '人物卡或词条增量字段对象' }],
+              },
+            }
+          } else if (role === 'continuity' || role === 'editor') {
+            if (!ch) fail(400, `获取审稿（${role}）材料包时请提供 chapterId 或 chapterTitle`)
+            const details = b.details(ch.id)
+            const text = details.draft.text || (ch.revision ? b.revision(ch.revision) : '')
+            payload = {
+              chapter: { id: ch.id, title: ch.title, volume: ch.volume, targetWords: ch.targetWords },
+              style: role === 'editor' ? b.style() : undefined,
+              outline: details.outline,
+              storyboard: details.storyboard,
+              scenes: details.scenes,
+              decisions: b.activeDecisionsForChapter(ch.id),
+              recentFacts: b.facts(ch.id).filter((f) => f.status === 'accepted').slice(-80),
+              characters: b.characters(),
+              lore: b.lore(),
+              draft: text,
+            }
+            outputContract = {
+              writeBackTool: 'manage_annotations',
+              action: 'add',
+              itemFields: ['quote', 'severity (critical|major|minor)', 'type', 'issue', 'suggestion'],
+            }
+          } else if (role === 'planner') {
+            if (ch) {
+              const details = b.details(ch.id)
+              const earlier = b.earlier(ch.id)
+              const prevCh = earlier.at(-1)
+              const prevTail = prevCh
+                ? (prevCh.revision ? b.revision(prevCh.revision) : b.draft(prevCh).text).slice(-1800)
+                : ''
+              payload = {
+                bookMeta: b.bookMeta(),
+                chapter: { id: ch.id, title: ch.title, volume: ch.volume, targetWords: ch.targetWords },
+                notes: b.notes(),
+                outline: details.outline,
+                storyboard: details.storyboard,
+                existingScenes: details.scenes,
+                decisions: b.activeDecisionsForChapter(ch.id),
+                previousChapterTail: prevCh ? { title: prevCh.title, tail: prevTail } : null,
+                recentFacts: b.facts(ch.id).filter((f) => f.status === 'accepted').slice(-60),
+                characters: b.characters(),
+                lore: b.lore(),
+              }
+            } else {
+              payload = {
+                bookMeta: b.bookMeta(),
+                volumes: b.volumes(),
+                chapters: b.chapterSummaries(b.facts()),
+                notes: b.notes(),
+                decisions: b.decisions({ status: 'active' }),
+              }
+            }
+            outputContract = {
+              writeBackTools: ['update_chapter (outline / scenes)', 'update_storyboard'],
+              note: '编译出的 SceneSpec 必须彻底脱敏，严禁出现 secretNote、background 或隐藏词条内容。',
+            }
+          } else {
+            const facts = b.facts()
+            const chapters = b.chapterSummaries(facts)
+            payload = {
+              bookId: b.bookId,
+              title: b.title,
+              meta: b.bookMeta(),
+              volumes: b.volumes(),
+              chapters,
+              decisions: b.decisions({ status: 'active' }),
+              notes: b.notes(),
+            }
+          }
+        }
+
+        return {
+          role,
+          thinkingLevel,
+          isolationPolicy,
+          subagentGuidance: subagentGuidanceByRole[role],
+          systemPrompt,
+          payload,
+          ...(sanitizer ? { sanitizer } : {}),
+          ...(outputContract ? { outputContract } : {}),
         }
       },
     },
@@ -1246,6 +1562,218 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         return { chapterId: ch.id, revision: res.revision, graphId: res.graphId }
       },
     },
+    {
+      name: 'commit_archive',
+      description:
+        '由外部 Agent（或其归档子 Agent）直接提交本章归档结果：校验场景切片与正史原文引文、写入 scene_spans / facts / dependencies、复用 XuanDe 自动资产合并（过滤路人、别名归一、写入可撤销审计日志），并将章节标记为 archive=ready。无需配置内置归档模型即可完成完整归档闭环。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          bookId: { type: 'string', description: '作品 UUID' },
+          chapterId: { type: 'string', description: '章节 UUID（与 chapterTitle 二选一）' },
+          chapterTitle: { type: 'string', description: '章节标题' },
+          finalizeIfNeeded: {
+            type: 'boolean',
+            description: '若本章尚未定稿，是否自动先将当前工作稿定稿后再归档（默认 false）',
+          },
+          segments: {
+            type: 'array',
+            description:
+              '场景切片数组（留空则自动以整章单场归档），每项 {id?, start:该场正文开头10~25字逐字引文, time, pov}',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                start: { type: 'string' },
+                time: { type: 'string' },
+                pov: { type: 'string' },
+              },
+            },
+          },
+          facts: {
+            type: 'array',
+            description: '正史变化数组（字段同 get_role_brief(role="archivist").payload.factFormat）',
+            items: { type: 'object' },
+          },
+          uses: {
+            type: 'array',
+            description: '本章呼应的前文事实依赖 [{source: factId, quote: 本章原文引文}]',
+            items: {
+              type: 'object',
+              properties: {
+                source: { type: 'string' },
+                quote: { type: 'string' },
+              },
+              required: ['source', 'quote'],
+            },
+          },
+          proposals: {
+            type: 'array',
+            description: '人物卡或词条百科增量 [{kind: "character" | "lore", data: {...}}]',
+            items: {
+              type: 'object',
+              properties: {
+                kind: { type: 'string', enum: ['character', 'lore'] },
+                data: { type: 'object' },
+              },
+              required: ['kind', 'data'],
+            },
+          },
+          autoMerge: {
+            type: 'boolean',
+            description: '是否自动合并 proposals 到人物卡/词条库并自动采纳高置信度正史（默认 true）',
+          },
+        },
+        required: ['bookId'],
+      },
+      handler: async (args) => {
+        const b = getBook(args)
+        assertUnlocked(b)
+        b.sync()
+        let ch = resolveChapter(
+          b,
+          typeof args.chapterId === 'string' ? args.chapterId : undefined,
+          typeof args.chapterTitle === 'string' ? args.chapterTitle : undefined,
+        )
+        let revision = ch.revision
+        if (!revision) {
+          if (args.finalizeIfNeeded === true) {
+            const draft = b.draft(ch)
+            if (!draft.text.trim()) fail(400, '工作稿为空，无法定稿并归档')
+            revision = b.finalize(ch.id, draft.text, draft.base)
+            ch = b.chapter(ch.id)
+          } else {
+            fail(409, '本章尚未定稿，请先调用 finalize_chapter 或传入 finalizeIfNeeded=true')
+          }
+        }
+        const text = b.revision(revision)
+        if (!text.trim()) fail(400, '已定稿正文为空，无法归档')
+
+        const existingScenes: Scene[] = JSON.parse(ch.scenes || '[]')
+        const rawSegmentsInput =
+          Array.isArray(args.segments) && args.segments.length > 0
+            ? args.segments
+            : [
+                {
+                  id: existingScenes[0]?.id ?? 's1',
+                  start: text.trim().slice(0, 24),
+                  time: existingScenes[0]?.time || '未知',
+                  pov: existingScenes[0]?.pov || '未知',
+                },
+              ]
+
+        const parsed = parseCombinedArchiveAnswer({
+          segments: rawSegmentsInput,
+          facts: Array.isArray(args.facts) ? args.facts : [],
+          uses: Array.isArray(args.uses) ? args.uses : [],
+          proposals: Array.isArray(args.proposals) ? args.proposals : [],
+        })
+        const resolved = resolveArchiveSegments(text, parsed.segments)
+
+        const prevSpanStmt = b.db.prepare('SELECT id FROM scene_spans WHERE revision=? AND start=?')
+        const overrideStmt = b.db.prepare('SELECT time FROM time_overrides WHERE revision=? AND scene=?')
+        const idMap = new Map<string, string>()
+        const markers = resolved.segments.map((s, i) => ({
+          start: s.start ?? '',
+          time: s.time,
+          pov: s.pov,
+          id: existingScenes[i]?.id ?? id(),
+          goal: existingScenes[i]?.goal || '归档',
+          characters: existingScenes[i]?.characters ?? ([] as string[]),
+          topics: existingScenes[i]?.topics ?? ([] as string[]),
+          visible: existingScenes[i]?.visible ?? ([] as string[]),
+        }))
+        for (let i = 0; i < markers.length; i++) {
+          const marker = markers[i]
+          const previous = prevSpanStmt.get(revision, resolved.starts[i])
+          if (previous) marker.id = String(previous.id)
+          const override = overrideStmt.get(revision, marker.id)
+          if (override) marker.time = String(override.time)
+          if (resolved.segments[i].id) idMap.set(resolved.segments[i].id!, marker.id)
+          idMap.set(`s${i + 1}`, marker.id)
+          idMap.set(String(i + 1), marker.id)
+          idMap.set(marker.id, marker.id)
+        }
+        const times = b.sceneDays(ch.id, markers)
+        const parts = markers.map((s, i) => ({
+          scene: s.id,
+          text: text.slice(resolved.starts[i], resolved.starts[i + 1]),
+          day: times[i],
+        }))
+
+        const remappedFacts = parsed.facts.map((f) => ({
+          ...f,
+          scene: idMap.get(f.scene) ?? markers[0].id,
+        }))
+        const verifiedFacts = verifyFacts(remappedFacts, parts, ch.id, revision)
+        markConflictingFactsPending(verifiedFacts)
+
+        const validSourceIds = new Set(
+          b
+            .facts(ch.id)
+            .filter((f) => f.status === 'accepted')
+            .map((f) => f.id),
+        )
+        const delDepStmt = b.db.prepare('DELETE FROM dependencies WHERE chapter=? AND source=? AND excerpt=?')
+        const insDepStmt = b.db.prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)')
+        const insSpanStmt = b.db.prepare('INSERT INTO scene_spans VALUES(?,?,?,?,?,?,?,?)')
+        const insFactStmt = b.db.prepare('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?)')
+
+        transaction(b.db, () => {
+          for (const dep of b.deps(ch.id)) {
+            if (!text.includes(String(dep.excerpt))) {
+              delDepStmt.run(ch.id, dep.source, dep.excerpt)
+            }
+          }
+          for (const dep of parsed.uses) {
+            if (text.includes(dep.quote) && validSourceIds.has(dep.source)) {
+              insDepStmt.run(ch.id, dep.source, dep.quote)
+            }
+          }
+          b.db.prepare('DELETE FROM scene_spans WHERE revision=?').run(revision)
+          markers.forEach((s, i) =>
+            insSpanStmt.run(
+              ch.id,
+              revision,
+              s.id,
+              resolved.starts[i],
+              resolved.starts[i + 1] ?? text.length,
+              s.pov,
+              s.time,
+              times[i],
+            ),
+          )
+          b.db.prepare('DELETE FROM facts WHERE chapter=? AND revision=?').run(ch.id, revision)
+          for (const f of verifiedFacts) {
+            insFactStmt.run(f.id, ch.id, revision, f.day, f.status, JSON.stringify(f))
+          }
+          b.db
+            .prepare(
+              "UPDATE chapters SET archive='ready',endDay=?,scenes=CASE WHEN scenes='[]' THEN ? ELSE scenes END WHERE id=? AND revision=?",
+            )
+            .run(times.at(-1) ?? null, JSON.stringify(markers), ch.id, revision)
+        })
+
+        const mergeReport =
+          args.autoMerge === false
+            ? null
+            : autoMergeChapterAssets(b, ch.id, revision, parsed.proposals, verifiedFacts, {
+                autoAcceptInferredFacts: true,
+                overwriteExisting: true,
+              })
+        b.touchChapter(ch.id)
+        return {
+          ok: true,
+          chapterId: ch.id,
+          revision,
+          archive: 'ready',
+          sceneCount: markers.length,
+          factCount: verifiedFacts.length,
+          proposalCount: parsed.proposals.length,
+          mergeReport,
+        }
+      },
+    },
 
     // ==================== 6. XuanDe Editorial Workflows & Chief Chat ====================
     {
@@ -1279,7 +1807,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         },
         required: ['bookId', 'kind'],
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const b = getBook(args)
         assertUnlocked(b)
         const p = (args.params && typeof args.params === 'object' ? args.params : {}) as Record<
@@ -1288,10 +1816,12 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         >
         const kind = String(args.kind)
         if (kind === 'blueprint_generate') {
+          assertNoExternalDeadlock(['chief'], ctx)
           const input = blueprintGenerateSchema.parse(p)
           return blueprint.startBlueprint(b, input)
         }
         if (kind === 'blueprint_outlines') {
+          assertNoExternalDeadlock(['planner'], ctx)
           const input = batchOutlinesSchema.parse(p)
           return blueprint.startBatchOutlines(b, input)
         }
@@ -1302,6 +1832,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         )
         b.touchChapter(ch.id)
         if (kind === 'draft_generate') {
+          assertNoExternalDeadlock(['planner', 'writer'], ctx)
           return orchestrator.startDraftPipeline(b, ch.id, {
             instruction: typeof p.instruction === 'string' ? p.instruction : undefined,
             reuseExistingScenes: typeof p.reuseExistingScenes === 'boolean' ? p.reuseExistingScenes : undefined,
@@ -1309,9 +1840,11 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           })
         }
         if (kind === 'review_annotations') {
+          assertNoExternalDeadlock(['continuity', 'editor'], ctx)
           return orchestrator.startReviewAnnotations(b, ch.id)
         }
         if (kind === 'revise_execute') {
+          assertNoExternalDeadlock(['writer'], ctx)
           return orchestrator.startRevision(b, ch.id, {
             mode: (p.mode as 'local' | 'chapter' | 'auto_plan') ?? 'auto_plan',
             annotationIds: Array.isArray(p.annotationIds) ? p.annotationIds.map(String) : undefined,
@@ -1319,10 +1852,12 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           })
         }
         if (kind === 'archive_chapter') {
+          assertNoExternalDeadlock(['archivist'], ctx)
           const jobId = jobs.start(b, ch.id, taskSchema.parse({ kind: 'archive' }))
           return { jobId, chapterId: ch.id }
         }
         if (kind === 'archive_reverse_sync') {
+          assertNoExternalDeadlock(['planner'], ctx)
           const target = archiveReverseSyncTargetSchema.default('outline').parse(p.target)
           return orchestrator.startArchiveReverseSync(b, ch.id, target)
         }
@@ -1416,6 +1951,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
       handler: async (args, ctx) => {
         const b = getBook(args)
         assertUnlocked(b)
+        assertNoExternalDeadlock(['chief'], ctx)
         const scope = args.scope === 'chapter' ? 'chapter' : 'book'
         const scopeId = scope === 'chapter' ? uid.parse(args.chapterId) : ''
         return orchestrator.chatWithChief(
@@ -1427,15 +1963,32 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
     },
     {
       name: 'get_runtime_status',
-      description: '查看 XuanDe 当前模型绑定、运行中的 Agent 任务监控、已连接的 MCP 会话、在线本地桥接节点与待接单外部模型任务。',
+      description: '查看 XuanDe 当前模型绑定、外部 Agent 免配置接管模式、运行中的 Agent 任务监控、已连接的 MCP 会话、在线本地桥接节点与待接单外部模型任务。',
       inputSchema: { type: 'object', properties: {} },
       handler: async () => {
         const cfg = settings.list()
         const gwById = new Map(cfg.gateways.map((g) => [g.id, g]))
         const modelById = new Map(cfg.models.map((m) => [m.id, m]))
         return {
+          modelReady: cfg.modelReady,
+          externalTakeover: cfg.externalTakeover,
           bindings: Object.fromEntries(
             roles.map((r) => {
+              if (settings.isRoleUsingExternalTakeover(r)) {
+                const ext = settings.profile(r)
+                return [
+                  r,
+                  {
+                    modelId: ext.id,
+                    name: ext.name,
+                    model: ext.model,
+                    gateway: '隐藏内置外部路由',
+                    requestFrom: ext.requestFrom ?? 'external',
+                    url: ext.url,
+                    hiddenExternal: true,
+                  },
+                ]
+              }
               const mid = cfg.bindings[r]
               const m = mid ? modelById.get(mid) : undefined
               const g = m ? gwById.get(m.gateway) : undefined
@@ -1449,6 +2002,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
                       gateway: g?.name ?? '',
                       requestFrom: g?.requestFrom ?? 'server',
                       url: g?.url ?? '',
+                      hiddenExternal: false,
                     }
                   : null,
               ]
@@ -1456,6 +2010,44 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           ),
           agentSummary: agentRegistry.getSummary(),
           external: externalHub.getStatusSnapshot(),
+        }
+      },
+    },
+    {
+      name: 'configure_external_takeover',
+      description:
+        '查看或切换 XuanDe 的「外部 Agent 免配置接管（隐藏内置模型）」策略。开启 fallback（兜底未配置角色）或 all（接管全部角色）后，无需在 XuanDe 中配置任何网关或模型，网页端触发的工作流会自动通过隐藏模型路由至本地 CLI 桥接 / MCP Sampling / MCP 接单队列。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: {
+            type: 'string',
+            enum: [...externalTakeoverModes],
+            description: '接管模式：off 关闭 / fallback 兜底未配置角色 / all 接管全部角色（不传则仅查询当前配置）',
+          },
+          target: {
+            type: 'string',
+            description: '可选：路由目标标识（默认 default，匹配 bridge://<target> 或 model_task_wait(target)）',
+          },
+          roles: {
+            type: 'array',
+            items: { type: 'string', enum: [...roles] },
+            description: '可选：按角色指定由隐藏外部模型接管的角色列表',
+          },
+        },
+      },
+      handler: async (args) => {
+        const hasPatch = args.mode !== undefined || args.target !== undefined || args.roles !== undefined
+        const externalTakeover = hasPatch
+          ? settings.setExternalTakeover({
+              mode: args.mode !== undefined ? z.enum(externalTakeoverModes).parse(args.mode) : undefined,
+              target: typeof args.target === 'string' ? args.target : undefined,
+              roles: Array.isArray(args.roles) ? z.array(z.enum(roles)).parse(args.roles) : undefined,
+            })
+          : settings.externalTakeover()
+        return {
+          externalTakeover,
+          modelReady: settings.hasExecutableModel(),
         }
       },
     },
@@ -1597,6 +2189,15 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
 
 const MCP_PROMPTS = [
   {
+    name: 'xuande-editorial-orchestrator',
+    description:
+      '【推荐·免配置模型】将外部 Agent 设为 XuanDe 总控主编，按玄德防剧透隔离纪律自行创建子 Agent（执笔/审稿/归档）完成全闭环长篇写作，无需在 XuanDe 中配置任何模型。',
+    arguments: [
+      { name: 'bookId', description: '可选：当前目标作品 ID', required: false },
+      { name: 'chapterId', description: '可选：当前目标章节 ID', required: false },
+    ],
+  },
+  {
     name: 'xuande-writing-assistant',
     description: '引导外部 Agent 作为 XuanDe 写作搭档：读取作品设定、分镜与上下文，执行高质量写作、批注精修或编排内置编辑部。',
     arguments: [
@@ -1608,7 +2209,7 @@ const MCP_PROMPTS = [
     name: 'xuande-model-worker',
     description: '将当前 Agent 切换为 XuanDe 的「外部模型接单节点」，持续接取并完成 XuanDe 网页端派发的写作、分镜、审稿或归档推理任务。',
     arguments: [
-      { name: 'target', description: '匹配网关地址 mcp://<target>，默认 default', required: false },
+      { name: 'target', description: '匹配路由目标标识（默认 default）', required: false },
     ],
   },
 ] as const
@@ -1719,7 +2320,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               version: appVersion,
             },
             instructions:
-              'XuanDe 长篇小说创作工作台 MCP 服务。可通过工具读写全书大纲、卷章、分镜、人物卡、词条、正史、批注与工作稿，或触发 XuanDe 内置编辑部工作流；也可通过 model_task_wait / model_task_submit 接单充当 XuanDe 的模型提供方。',
+              'XuanDe 长篇小说创作工作台 MCP 服务。推荐使用「原生子 Agent 编排」免配模型闭环：你作为主编/策划直接调用 get_role_brief 获取角色规范与防剧透脱敏材料包，自行拉起干净的子 Agent 充当执笔（writer）、并行审稿（continuity/editor）与归档（archivist），再通过 save_draft / manage_annotations / finalize_chapter / commit_archive 落盘；若用户希望从 XuanDe 网页端免配模型直接点按钮触发，可开启 configure_external_takeover 并配合本地桥接或 model_task_wait 接单。',
           },
         },
       }
@@ -1844,6 +2445,26 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
         string,
         string
       >
+      if (name === 'xuande-editorial-orchestrator') {
+        const hint = [
+          promptArgs.bookId ? `目标作品 ID：${promptArgs.bookId}` : '先调用 list_books 选择作品。',
+          promptArgs.chapterId ? `目标章节 ID：${promptArgs.chapterId}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+        return ok({
+          description: 'XuanDe 免配置多子 Agent 编辑部编排指南',
+          messages: [
+            {
+              role: 'user',
+              content: {
+                type: 'text',
+                text: `你正在以「总控主编」身份直接接管 XuanDe 长篇小说创作工作台（无需在 XuanDe 中配置任何内置模型）。${hint}\n\n请严格遵循「主编总控 + 隔离子 Agent 分工」SOP：\n1. **主编与策划（你本人）**：调用 get_role_brief(role="planner", bookId, chapterId) 读取全书设定、隐藏词条、人物私密背景、导演分镜（含 secretNote）与生效决议；把作者意图编译为彻底脱敏的分场单 SceneSpec，并用 update_chapter(scenes=...) 保存；跨章约束用 manage_decisions 落账。\n2. **防剧透隔离执笔（独立子 Agent）**：逐场（或对无依赖平行场次并发）调用 get_role_brief(role="writer", bookId, chapterId, sceneId=...)，拿到经 XuanDe sanitizer 脱敏后的 systemPrompt 与 payload，**拉起全新的无历史子 Agent**，只把这两项交给子 Agent 写正文，严禁透传主会话历史或任何秘密；汇总各场正文后调用 save_draft 写入工作稿。\n3. **并行双路审稿（并行子 Agent）**：分别调用 get_role_brief(role="continuity") 与 get_role_brief(role="editor")，并行拉起两个子 Agent 审查连续性、AI 腔与视角越界，再由你用 manage_annotations(action="add") 写入批注轨道供作者审阅；作者拍板后用局部替换 save_draft(replaceQuote, replacement) 或整章重写子 Agent 落实修改。\n4. **定稿与归档（独立归档子 Agent）**：作者确认定稿后，调用 finalize_chapter(skipArchive=true) 落盘定稿，再调用 get_role_brief(role="archivist") 拉起归档子 Agent 抽取场景切片、原文引文正史与人物/词条增量，最后调用 commit_archive 一次性校验落库、自动合并资产并标记 archive=ready。`,
+              },
+            },
+          ],
+        })
+      }
       if (name === 'xuande-writing-assistant') {
         const hint = [
           promptArgs.bookId ? `目标作品 ID：${promptArgs.bookId}` : '先调用 list_books 选择作品。',
@@ -1858,7 +2479,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               role: 'user',
               content: {
                 type: 'text',
-                text: `你正在通过 MCP 操控 XuanDe 长篇小说创作工作台。${hint}\n请遵循流程：1) 先用 get_book / get_writing_context 读取文风、大纲、分镜、正史与人物设定；2) 写作或局部修稿使用 save_draft；3) 尊重既有正史与防剧透边界，必要时记录编辑部决议或触发 start_workflow 复审与归档。`,
+                text: `你正在通过 MCP 操控 XuanDe 长篇小说创作工作台。${hint}\n请遵循流程：1) 先用 get_book / get_writing_context / get_role_brief 读取文风、大纲、分镜、正史与人物设定；2) 起草正文优先拉起干净无历史的执笔子 Agent 并传入 get_role_brief(role="writer") 的脱敏材料包，再用 save_draft 写入或局部修稿；3) 审稿结果写入 manage_annotations，定稿后可用 commit_archive 完成归档闭环。`,
               },
             },
           ],
@@ -1873,7 +2494,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               role: 'user',
               content: {
                 type: 'text',
-                text: `请作为 XuanDe 的外部模型提供方持续接单（target="${target}"）：\n1. 循环调用 model_task_wait(target="${target}", waitSec=25)；\n2. 领到任务后，严格遵循返回中的 systemPrompt 和 prompt 完成创作、分镜、审稿或 JSON 输出（若任务附带 tools 且需调用，可在 model_task_submit 的 toolCalls 中返回，或直接输出最终结果）；\n3. 完成后调用 model_task_submit(taskId, text) 提交，然后继续等待下一条任务，直到用户要求停止。`,
+                text: `请作为 XuanDe 的外部模型提供方持续接单（target="${target}"）：\n1. 循环调用 model_task_wait(target="${target}", waitSec=25)；\n2. 领到任务后，若任务标记 isolatedSubagent=true（如 writer 执笔），请优先拉起全新无历史子 Agent 并仅传入 task.systemPrompt 与 task.prompt 执行，以严守防剧透隔离；否则直接按 systemPrompt 与 prompt 完成推理；\n3. 完成后调用 model_task_submit(taskId, text) 提交，然后继续等待下一条任务，直到用户要求停止。`,
               },
             },
           ],

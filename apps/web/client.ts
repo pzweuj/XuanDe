@@ -536,11 +536,21 @@ export interface BridgeWorkerItem {
   lastSeenAt: number
   activeTasks: number
 }
+export const HIDDEN_EXTERNAL_MODEL_ID = '__xuande_external_agent__'
+export type ExternalTakeoverMode = 'off' | 'fallback' | 'all'
+export interface ExternalTakeoverConfig {
+  mode: ExternalTakeoverMode
+  target: string
+  roles: Array<keyof typeof roleNames>
+}
 export interface McpPendingTaskItem {
   taskId: string
   target: string
   model: string
   modelName: string
+  role?: string
+  isolatedSubagent?: boolean
+  stepLabel?: string
   status: 'pending' | 'claimed'
   createdAt: number
   claimedAt: number | null
@@ -554,6 +564,8 @@ export interface McpStatusSnapshot {
   sessions: McpSessionItem[]
   workers: BridgeWorkerItem[]
   pendingTasks: McpPendingTaskItem[]
+  externalTakeover: ExternalTakeoverConfig
+  hiddenModelId?: string
   endpointPath: string
   bridgePath: string
   bridgeScriptPath: string

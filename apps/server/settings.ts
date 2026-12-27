@@ -43,8 +43,17 @@ export function capThinkingLevel(level: ThinkingLevel, maxLevel: ThinkingLevel):
   return curIdx <= maxIdx ? level : maxLevel
 }
 const protocol = z.enum(['responses', 'chat'])
-export const requestFromModes = ['server', 'client', 'mcp', 'bridge'] as const
+export const requestFromModes = ['server', 'client', 'mcp', 'bridge', 'external'] as const
 export type RequestFrom = (typeof requestFromModes)[number]
+export const HIDDEN_EXTERNAL_MODEL_ID = '__xuande_external_agent__'
+export const HIDDEN_EXTERNAL_GATEWAY_ID = '__xuande_external_gateway__'
+export const externalTakeoverModes = ['off', 'fallback', 'all'] as const
+export type ExternalTakeoverMode = (typeof externalTakeoverModes)[number]
+export type ExternalTakeoverConfig = {
+  mode: ExternalTakeoverMode
+  target: string
+  roles: Role[]
+}
 export const EXTERNAL_HUB = Symbol('xuande.externalHub')
 export const DEFAULT_GATEWAY_CONCURRENCY = 3
 
@@ -131,7 +140,7 @@ export const gatewaySchema = z.object({
       '请填写有效的 HTTP(S) API 前缀、mcp://<标识> 或 bridge://<标识>',
     ),
   protocol,
-  requestFrom: z.enum(requestFromModes).optional(),
+  requestFrom: z.enum(['server', 'client', 'mcp', 'bridge']).optional(),
   key: z.string().max(8192).optional(),
   maxConcurrency: z.number().int().min(1).max(16).optional().default(DEFAULT_GATEWAY_CONCURRENCY),
 })
@@ -163,6 +172,7 @@ export type ModelConfig = {
   key: string
   timeoutSec?: number
   maxTokens?: number | null
+  hiddenExternal?: boolean
   [EXTERNAL_HUB]?: unknown
 }
 export type McpKeyRecord = {
@@ -185,6 +195,8 @@ export class Settings {
   private stmtRoleThinking: ReturnType<Settings['db']['prepare']>
   private stmtBinding: ReturnType<Settings['db']['prepare']>
   private stmtResolve: ReturnType<Settings['db']['prepare']>
+  private stmtPrefGet: ReturnType<Settings['db']['prepare']>
+  private stmtPrefSet: ReturnType<Settings['db']['prepare']>
   constructor(root: string, password?: string) {
     this.db = openDb(join(root, 'app.sqlite'))
     migrate(this.db, [
@@ -207,6 +219,7 @@ export class Settings {
       `ALTER TABLE gateways ADD COLUMN maxConcurrency INTEGER NOT NULL DEFAULT 3;`,
       `ALTER TABLE gateways ADD COLUMN requestFrom TEXT NOT NULL DEFAULT 'server';`,
       `CREATE TABLE mcp_keys(id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, lastUsed INTEGER);`,
+      `CREATE TABLE app_prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
     ])
     const file = join(root, 'secrets', 'gateway.key')
     if (!existsSync(file)) {
@@ -232,6 +245,8 @@ export class Settings {
     this.stmtResolve = this.db.prepare(
       'SELECT p.id,p.gateway AS gatewayId,g.requestFrom,g.maxConcurrency,p.name,p.model,p.prompt,p.timeoutSec,p.maxTokens,COALESCE(p.protocol,g.protocol) protocol,g.url,g.secret FROM profiles p JOIN gateways g ON g.id=p.gateway WHERE p.id=?',
     )
+    this.stmtPrefGet = this.db.prepare('SELECT value FROM app_prefs WHERE key=?')
+    this.stmtPrefSet = this.db.prepare('INSERT OR REPLACE INTO app_prefs(key,value) VALUES(?,?)')
   }
   login(password: string) {
     const user = this.db.prepare('SELECT * FROM author').get()!
@@ -454,8 +469,123 @@ export class Settings {
       this.db.prepare('DELETE FROM profiles WHERE id=?').run(mid)
     })
   }
+  private getPref(key: string): string | null {
+    const row = this.stmtPrefGet.get(key) as { value?: string } | undefined
+    return row && typeof row.value === 'string' ? row.value : null
+  }
+  private setPref(key: string, value: string) {
+    this.stmtPrefSet.run(key, value)
+  }
+  externalTakeover(): ExternalTakeoverConfig {
+    const rawMode = this.getPref('external_takeover_mode') ?? 'off'
+    const mode: ExternalTakeoverMode = (externalTakeoverModes as readonly string[]).includes(rawMode)
+      ? (rawMode as ExternalTakeoverMode)
+      : 'off'
+    const rawTarget = (this.getPref('external_takeover_target') ?? 'default').trim().toLowerCase()
+    const target = /^[a-zA-Z0-9._-]{1,64}$/.test(rawTarget) ? rawTarget : 'default'
+    let pinnedRoles: Role[] = []
+    const rawRoles = this.getPref('external_takeover_roles')
+    if (rawRoles) {
+      try {
+        const parsed = JSON.parse(rawRoles)
+        if (Array.isArray(parsed)) {
+          pinnedRoles = [...new Set(parsed.filter((r): r is Role => (roles as readonly string[]).includes(String(r))))]
+        }
+      } catch {
+        pinnedRoles = []
+      }
+    }
+    return { mode, target, roles: pinnedRoles }
+  }
+  setExternalTakeover(patch: {
+    mode?: ExternalTakeoverMode
+    target?: string
+    roles?: Role[]
+  }): ExternalTakeoverConfig {
+    const cur = this.externalTakeover()
+    const nextMode = patch.mode ?? cur.mode
+    if (!(externalTakeoverModes as readonly string[]).includes(nextMode)) {
+      fail(400, '不支持的外部 Agent 接管模式')
+    }
+    let nextTarget = cur.target
+    if (patch.target !== undefined) {
+      const clean = patch.target.trim().toLowerCase() || 'default'
+      if (!/^[a-zA-Z0-9._-]{1,64}$/.test(clean)) {
+        fail(400, '接管目标标识仅支持字母、数字、点、下划线和短横线')
+      }
+      nextTarget = clean
+    }
+    const nextRoles =
+      patch.roles !== undefined
+        ? [...new Set(patch.roles.filter((r): r is Role => (roles as readonly string[]).includes(r)))]
+        : cur.roles
+    transaction(this.db, () => {
+      this.setPref('external_takeover_mode', nextMode)
+      this.setPref('external_takeover_target', nextTarget)
+      this.setPref('external_takeover_roles', JSON.stringify(nextRoles))
+    })
+    return { mode: nextMode, target: nextTarget, roles: nextRoles }
+  }
+  isHiddenExternalModel(mid: string | null | undefined): boolean {
+    return mid === HIDDEN_EXTERNAL_MODEL_ID
+  }
+  hiddenExternalModelConfig(targetOverride?: string): ModelConfig {
+    const target = (targetOverride ?? this.externalTakeover().target ?? 'default').trim().toLowerCase() || 'default'
+    const cfg: ModelConfig = {
+      id: HIDDEN_EXTERNAL_MODEL_ID,
+      gatewayId: HIDDEN_EXTERNAL_GATEWAY_ID,
+      requestFrom: 'external',
+      maxConcurrency: 4,
+      name: target === 'default' ? '外部 Agent（免配置自动接管）' : `外部 Agent · ${target}`,
+      model: 'external-agent',
+      prompt: '',
+      protocol: 'chat',
+      url: `external://${target}`,
+      key: '',
+      timeoutSec: DEFAULT_TIMEOUT_SEC,
+      maxTokens: null,
+      hiddenExternal: true,
+    }
+    if (this.externalHub) {
+      Object.defineProperty(cfg, EXTERNAL_HUB, {
+        value: this.externalHub,
+        enumerable: false,
+        configurable: true,
+      })
+    }
+    return cfg
+  }
+  isRoleUsingExternalTakeover(role: Role): boolean {
+    const takeover = this.externalTakeover()
+    if (takeover.mode === 'all') return true
+    if (takeover.roles.includes(role)) return true
+    if (takeover.mode === 'fallback' && !this.stmtBinding.get(role)) return true
+    return false
+  }
+  hasRoleModel(role: Role): boolean {
+    const retry = this.retryModel.getStore()
+    if (retry?.role === role) return true
+    if (this.stmtBinding.get(role)) return true
+    return this.isRoleUsingExternalTakeover(role)
+  }
+  hasExecutableModel(): boolean {
+    const takeover = this.externalTakeover()
+    if (takeover.mode !== 'off' || takeover.roles.length > 0) return true
+    return Boolean(this.db.prepare('SELECT id FROM profiles LIMIT 1').get())
+  }
   bind(role: Role, mid: string) {
+    if (mid === HIDDEN_EXTERNAL_MODEL_ID) {
+      const cur = this.externalTakeover()
+      if (!cur.roles.includes(role)) {
+        this.setExternalTakeover({ roles: [...cur.roles, role] })
+      }
+      return
+    }
     this.resolve(mid)
+    const cur = this.externalTakeover()
+    if (cur.roles.includes(role)) {
+      this.setExternalTakeover({ roles: cur.roles.filter((r) => r !== role) })
+    }
     this.db.prepare('INSERT OR REPLACE INTO bindings VALUES(?,?)').run(role, mid)
   }
   withRetryModel<T>(role: Role, modelId: string, start: () => T): T {
@@ -466,11 +596,21 @@ export class Settings {
   profile(role: Role) {
     const retry = this.retryModel.getStore()
     if (retry?.role === role) return this.resolve(retry.modelId)
+    const takeover = this.externalTakeover()
+    if (takeover.mode === 'all' || takeover.roles.includes(role)) {
+      return this.hiddenExternalModelConfig(takeover.target)
+    }
     const row = this.stmtBinding.get(role)
-    if (!row) fail(400, '请先在模型设置里配置网关和模型')
-    return this.resolve(String(row.profile))
+    if (row) return this.resolve(String(row.profile))
+    if (takeover.mode === 'fallback') {
+      return this.hiddenExternalModelConfig(takeover.target)
+    }
+    fail(400, '请先在模型设置里配置网关和模型，或在「MCP 接入」开启外部 Agent 接管')
   }
   resolve(mid: string): ModelConfig {
+    if (mid === HIDDEN_EXTERNAL_MODEL_ID) {
+      return this.hiddenExternalModelConfig()
+    }
     const row = this.stmtResolve.get(mid)
     if (!row) fail(404, '模型配置不存在')
     const { secret, maxTokens, maxConcurrency, ...rest } = row
@@ -508,15 +648,19 @@ export class Settings {
     this.db.prepare('INSERT OR REPLACE INTO role_thinking VALUES(?,?)').run(role, level)
   }
   list() {
+    const externalTakeover = this.externalTakeover()
+    const models = this.db.prepare('SELECT * FROM profiles').all()
     return {
       gateways: this.db.prepare('SELECT id,name,url,protocol,maxConcurrency,requestFrom FROM gateways').all(),
-      models: this.db.prepare('SELECT * FROM profiles').all(),
+      models,
       bindings: Object.fromEntries(
         this.db
           .prepare('SELECT * FROM bindings')
           .all()
           .map((r) => [r.role, r.profile]),
       ),
+      externalTakeover,
+      modelReady: models.length > 0 || externalTakeover.mode !== 'off' || externalTakeover.roles.length > 0,
     }
   }
   exportGateways(includeSecrets = false) {
@@ -527,7 +671,7 @@ export class Settings {
       name: string
       url: string
       protocol: 'chat' | 'responses'
-      requestFrom: RequestFrom
+      requestFrom: 'server' | 'client' | 'mcp' | 'bridge'
       secret: string
       maxConcurrency: number
     }>

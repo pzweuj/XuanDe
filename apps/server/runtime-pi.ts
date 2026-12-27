@@ -410,6 +410,9 @@ export interface RunAgentOptions<T = string> {
   retryBackoffMs?: number[]
   /** Optional prior conversation turns (user/assistant) for native multi-turn Prefix Caching. */
   historyMessages?: Array<{ role: 'user' | 'assistant'; content: string }>
+  role?: Role
+  isolatedSubagent?: boolean
+  stepLabel?: string
   onToolEvent?: (evt: {
     phase: 'start' | 'end'
     toolName: string
@@ -528,9 +531,13 @@ export async function runAgent<T = string>(
       browserError = error
     })
   }
-  if (config.requestFrom === 'mcp' || (config.requestFrom === 'bridge' && !bridgeHttpFetch)) {
+  if (
+    config.requestFrom === 'mcp' ||
+    config.requestFrom === 'external' ||
+    (config.requestFrom === 'bridge' && !bridgeHttpFetch)
+  ) {
     if (!externalHub) {
-      throw new Error('外部模型枢纽未初始化，无法调用 MCP / 本地桥接模型')
+      throw new Error('外部模型枢纽未初始化，无法调用外部 Agent / 本地桥接模型')
     }
     return runExternalAgent(
       externalHub,
@@ -1284,7 +1291,12 @@ async function runExternalAgent<T = string>(
     })
   }
 
-  const modeLabel = config.requestFrom === 'mcp' ? 'MCP 外部 Agent' : '本地 CLI 桥接'
+  const modeLabel =
+    config.requestFrom === 'external'
+      ? '外部 Agent（免配置接管）'
+      : config.requestFrom === 'mcp'
+        ? 'MCP 外部 Agent'
+        : '本地 CLI 桥接'
   emitProgress('connecting', true, {
     at: Date.now(),
     kind: 'start',
@@ -1312,6 +1324,9 @@ async function runExternalAgent<T = string>(
         thinkingLevel,
         temperature: options.temperature,
         timeoutSec,
+        role: options.role,
+        isolatedSubagent: options.isolatedSubagent,
+        stepLabel: options.stepLabel,
         signal: bounded,
         onDelta: (delta) => {
           outputChars += delta.length
@@ -1361,8 +1376,8 @@ async function runExternalAgent<T = string>(
       if (signal.aborted) signal.throwIfAborted()
       if (internalTimeout.aborted) {
         throw new Error(
-          config.requestFrom === 'mcp'
-            ? `MCP 外部 Agent 任务超时（已超过 ${timeoutSec} 秒）：尚无外部 Agent 认领并提交结果。请在 Codex / Claude Code / Antigravity 中调用 model_task_wait 接单，或改用「本地 CLI 桥接」模式自动调度本机 CLI。`
+          config.requestFrom === 'mcp' || config.requestFrom === 'external'
+            ? `外部 Agent 接管任务超时（已超过 ${timeoutSec} 秒）：尚未收到本机桥接节点或 MCP Agent 的回复。请在本机运行 xuande-bridge，或在 Claude Code / Codex / Antigravity 中调用 model_task_wait 接单。`
             : `本地桥接模型响应超时（已超过 ${timeoutSec} 秒），可在「模型设置」中调高超时上限`,
         )
       }

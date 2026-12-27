@@ -114,7 +114,8 @@ test('MCP Key 生命周期、鉴权与全功能写作闭环', { timeout: 20000 }
   const listRes = await mcpPost(app, createdKey.key, { jsonrpc: '2.0', id: 3, method: 'resources/list' }, init.sessionId)
   assert.equal(listRes.body.result.resources.length, 2)
   const listPrompts = await mcpPost(app, createdKey.key, { jsonrpc: '2.0', id: 4, method: 'prompts/list' }, init.sessionId)
-  assert.equal(listPrompts.body.result.prompts.length, 2)
+  assert.equal(listPrompts.body.result.prompts.length, 3)
+  assert.ok(listPrompts.body.result.prompts.some((p: any) => p.name === 'xuande-editorial-orchestrator'))
 
   // Full writing lifecycle over MCP
   const bookRes = await callTool(app, createdKey.key, init.sessionId, 'create_book', { title: '玄德长篇测试' })
@@ -476,3 +477,315 @@ test('模式 B：本地 WebSocket 桥接支持 CLI 模式与 OpenAI 本地透传
   assert.equal(openaiTestRes.json().text, 'OK_FROM_LOCAL_OPENAI')
   wsOpenAi.close()
 })
+
+test('零模型配置：外部 Agent 原生多子 Agent 编排（get_role_brief 脱敏 + commit_archive 归档闭环）', { timeout: 20000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'xuande-mcp-subagent-'))
+  const { app, settings } = await buildApp(root, 'test-password')
+  t.after(async () => {
+    await app.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const key = settings.createMcpKey('Orchestrator Agent').key
+  const init = await mcpPost(app, key, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { clientInfo: { name: 'antigravity-agent', version: '1.0' }, capabilities: {} },
+  })
+  assert.equal(init.statusCode, 200)
+  const sid = init.sessionId
+
+  // Verify orchestrator prompt is retrievable
+  const promptRes = await mcpPost(
+    app,
+    key,
+    { jsonrpc: '2.0', id: 2, method: 'prompts/get', params: { name: 'xuande-editorial-orchestrator', arguments: {} } },
+    sid,
+  )
+  assert.equal(promptRes.statusCode, 200)
+  assert.match(promptRes.body.result.messages[0].content.text, /get_role_brief/)
+  assert.match(promptRes.body.result.messages[0].content.text, /commit_archive/)
+
+  // Create book + chapter + secret assets with ZERO models configured
+  const bookRes = await callTool(app, key, sid, 'create_book', { title: '零配置子Agent测试' })
+  const bookId = bookRes.data.id
+  await callTool(app, key, sid, 'update_book_notes', {
+    bookId,
+    outline: '全书主线：追查古镇失踪案。',
+    style: '冷峻克制，白描克省。',
+  })
+  const chRes = await callTool(app, key, sid, 'create_chapter', { bookId, title: '第一章 夜渡青河', volume: '第一卷' })
+  const chapterId = chRes.data.id
+
+  await callTool(app, key, sid, 'save_character', {
+    bookId,
+    name: '沈青',
+    role: 'protagonist',
+    identity: '刑部录事',
+    appearance: '瘦削，左腕有一道旧疤',
+    background: '绝密背景：他其实是二十年前灭门案的唯一幸存者',
+  })
+  await callTool(app, key, sid, 'save_lore', {
+    bookId,
+    title: '玄铁密令',
+    category: 'item',
+    visibility: 'secret',
+    summary: '幕后黑手调动暗卫的信物',
+  })
+  await callTool(app, key, sid, 'update_storyboard', {
+    bookId,
+    chapterId,
+    chapterIntent: '夜渡青河，暗流涌动。',
+    storyboards: [
+      {
+        title: '渡口偶遇',
+        detail: '沈青在渡口遇见持油纸伞的老船夫',
+        priority: 'must_hit',
+        secretNote: '老船夫实为暗卫旧部首领',
+      },
+    ],
+  })
+
+  // Save a SceneSpec containing an accidental spoiler leak so sanitizer must strip it
+  const sceneId = '11111111-1111-4111-8111-111111111111'
+  const updCh = await callTool(app, key, sid, 'update_chapter', {
+    bookId,
+    chapterId,
+    scenes: [
+      {
+        id: sceneId,
+        pov: '沈青',
+        time: '第 1 天 夜',
+        goal: '沈青在雾夜渡口雇船过河（剧透：老船夫实为暗卫旧部首领）',
+        characters: ['沈青'],
+        topics: ['雇船', '青河渡口'],
+        visible: ['油纸伞边缘滴着黑水', '注意：不要透露他其实是二十年前灭门案的唯一幸存者'],
+      },
+    ],
+  })
+  assert.equal(updCh.isError, false, updCh.text)
+
+  // 1) Planner brief sees secrets
+  const plannerBrief = await callTool(app, key, sid, 'get_role_brief', {
+    role: 'planner',
+    bookId,
+    chapterId,
+  })
+  assert.equal(plannerBrief.isError, false)
+  assert.ok(plannerBrief.data.systemPrompt.length > 50)
+  assert.equal(plannerBrief.data.isolationPolicy, 'full_context_subagent')
+  assert.match(JSON.stringify(plannerBrief.data.payload), /暗卫旧部首领/)
+
+  // 2) Writer brief works with ZERO models, includes book style, and strips ALL secrets/spoilers
+  const writerBrief = await callTool(app, key, sid, 'get_role_brief', {
+    role: 'writer',
+    bookId,
+    chapterId,
+    sceneId,
+  })
+  assert.equal(writerBrief.isError, false)
+  assert.equal(writerBrief.data.isolationPolicy, 'ephemeral_isolated_subagent')
+  assert.match(writerBrief.data.systemPrompt, /冷峻克制，白描克省/)
+  const serializedWriter = JSON.stringify(writerBrief.data.payload)
+  assert.doesNotMatch(serializedWriter, /灭门案的唯一幸存者/)
+  assert.doesNotMatch(serializedWriter, /暗卫旧部首领/)
+  assert.doesNotMatch(serializedWriter, /玄铁密令/)
+  assert.ok((writerBrief.data.sanitizer?.strippedCount ?? 0) >= 1)
+
+  // Also verify get_writing_context(sceneId) now returns writerSystemPrompt even with zero models
+  const writingCtx = await callTool(app, key, sid, 'get_writing_context', {
+    bookId,
+    chapterId,
+    sceneId,
+    includeSecrets: false,
+  })
+  assert.equal(writingCtx.isError, false)
+  assert.match(writingCtx.data.sceneMaterials.writerSystemPrompt, /冷峻克制/)
+
+  // 3) Parallel review briefs (continuity + editor) work with zero models
+  const contBrief = await callTool(app, key, sid, 'get_role_brief', { role: 'continuity', bookId, chapterId })
+  const edBrief = await callTool(app, key, sid, 'get_role_brief', { role: 'editor', bookId, chapterId })
+  assert.equal(contBrief.isError, false)
+  assert.equal(edBrief.isError, false)
+  assert.equal(contBrief.data.isolationPolicy, 'parallel_subagent')
+  assert.match(edBrief.data.systemPrompt, /冷峻克制/)
+
+  // 4) Subagent writes draft -> finalize -> archivist brief -> commit_archive
+  const chapterText =
+    '雾色压在青河渡口上，沈青提着旧灯笼走上湿滑的木板。老船夫收起油纸伞，递给他一只沉甸甸的青铜罗盘，低声道：“过了河便是北岸废驿，天亮前别回头。”沈青将青铜罗盘收入怀中，踏上乌篷船。'
+  await callTool(app, key, sid, 'save_draft', { bookId, chapterId, text: chapterText })
+  const fin = await callTool(app, key, sid, 'finalize_chapter', { bookId, chapterId })
+  assert.equal(fin.isError, false)
+  assert.equal(fin.data.graphId, null)
+
+  const archBrief = await callTool(app, key, sid, 'get_role_brief', { role: 'archivist', bookId, chapterId })
+  assert.equal(archBrief.isError, false)
+  assert.equal(archBrief.data.outputContract.writeBackTool, 'commit_archive')
+  assert.match(archBrief.data.payload.text, /青铜罗盘/)
+
+  const commit = await callTool(app, key, sid, 'commit_archive', {
+    bookId,
+    chapterId,
+    segments: [{ id: 's1', start: '雾色压在青河渡口上，沈青提着旧灯笼', time: '第 1 天 夜', pov: '沈青' }],
+    facts: [
+      {
+        scene: 's1',
+        kind: 'possession',
+        subject: '沈青',
+        key: '持有物-青铜罗盘',
+        value: '从老船夫处得到青铜罗盘并收入怀中',
+        evidence: '沈青将青铜罗盘收入怀中，踏上乌篷船。',
+        topics: ['青铜罗盘', '雇船'],
+        certainty: 'explicit',
+        audience: 'visible',
+        action: 'set',
+      },
+    ],
+    proposals: [
+      { kind: 'character', data: { name: '店小二', role: 'other', identity: '茶馆伙计' } },
+      { kind: 'character', data: { name: '老船夫', role: 'major', identity: '青河渡口摆渡人' } },
+      { kind: 'lore', data: { title: '北岸废驿', category: 'location', summary: '青河北岸荒废的旧驿站' } },
+    ],
+  })
+  assert.equal(commit.isError, false, commit.text)
+  assert.equal(commit.data.archive, 'ready')
+  assert.equal(commit.data.sceneCount, 1)
+  assert.equal(commit.data.factCount, 1)
+  assert.equal(commit.data.mergeReport.charactersSkippedBystander, 1)
+  assert.equal(commit.data.mergeReport.charactersCreated, 1)
+  assert.equal(commit.data.mergeReport.loreCreated, 1)
+  assert.ok(commit.data.mergeReport.auditLogIds.length >= 2)
+
+  // Verify chapter archive status & accepted facts persisted
+  const chAfter = await callTool(app, key, sid, 'get_chapter', { bookId, chapterId })
+  assert.equal(chAfter.data.archive, 'ready')
+  const factsAfter = await callTool(app, key, sid, 'list_facts', { bookId, status: 'accepted' })
+  assert.equal(factsAfter.data.total, 1)
+  assert.equal(factsAfter.data.facts[0].subject, '沈青')
+})
+
+test('隐藏内置外部模型接管：自动路由、按角色绑定与防自调死锁保护', { timeout: 20000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'xuande-hidden-model-'))
+  const { app, settings } = await buildApp(root, 'test-password')
+  t.after(async () => {
+    await app.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 })
+  const cookie = 'xuande=' + settings.login('test-password')
+  const key = settings.createMcpKey('Takeover Agent').key
+  const init = await mcpPost(app, key, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { clientInfo: { name: 'claude-code', version: '2.0' }, capabilities: {} },
+  })
+  const sid = init.sessionId
+
+  // Initially no models -> modelReady is false
+  const beforeSettings = await app.inject({ method: 'GET', url: '/api/settings', headers: { cookie } })
+  assert.equal(beforeSettings.statusCode, 200)
+  assert.equal(beforeSettings.json().models.length, 0)
+  assert.equal(beforeSettings.json().modelReady, false)
+
+  // Enable fallback takeover via REST API without creating any gateway or model
+  const enableRes = await app.inject({
+    method: 'PUT',
+    url: '/api/mcp/takeover',
+    headers: { cookie },
+    payload: { mode: 'fallback', target: 'default' },
+  })
+  assert.equal(enableRes.statusCode, 200)
+  assert.equal(enableRes.json().modelReady, true)
+  assert.equal(enableRes.json().externalTakeover.mode, 'fallback')
+
+  // Hidden model stays hidden from settings.models while modelReady is true
+  const afterSettings = await app.inject({ method: 'GET', url: '/api/settings', headers: { cookie } })
+  assert.equal(afterSettings.json().models.length, 0)
+  assert.equal(afterSettings.json().modelReady, true)
+
+  // settings.profile resolves to hidden external model
+  const writerCfg = settings.profile('writer')
+  assert.equal(writerCfg.id, '__xuande_external_agent__')
+  assert.equal(writerCfg.requestFrom, 'external')
+  assert.equal(writerCfg.hiddenExternal, true)
+
+  // Anti-deadlock guard: calling chat_with_chief over MCP with no bridge/other waiter fails fast
+  const bookRes = await callTool(app, key, sid, 'create_book', { title: '接管测试书' })
+  const bookId = bookRes.data.id
+  const deadlockRes = await callTool(app, key, sid, 'chat_with_chief', {
+    bookId,
+    message: '帮我分析下大纲',
+  })
+  assert.equal(deadlockRes.isError, true)
+  assert.match(deadlockRes.text, /死锁/)
+  assert.match(deadlockRes.text, /get_role_brief/)
+
+  // Priority 1 auto-routing: connect local CLI bridge -> hidden model routes to CLI bridge automatically
+  const wsCli = new WebSocket(baseUrl.replace('http:', 'ws:') + '/api/mcp/bridge', {
+    headers: { authorization: 'Bearer ' + key },
+  })
+  await once(wsCli, 'open')
+  wsCli.send(JSON.stringify({ type: 'hello', workerId: 'default', mode: 'claude', label: 'Hidden Route CLI' }))
+  await once(wsCli, 'message')
+  wsCli.on('message', (raw) => {
+    const frame = JSON.parse(raw.toString())
+    if (frame.type === 'agent_task') {
+      wsCli.send(JSON.stringify({ type: 'done', id: frame.id, text: 'OK_VIA_HIDDEN_BRIDGE' }))
+    }
+  })
+
+  const bridgeTest = await app.inject({
+    method: 'POST',
+    url: '/api/settings/models/__xuande_external_agent__/test',
+    headers: { cookie },
+  })
+  assert.equal(bridgeTest.statusCode, 200, bridgeTest.body)
+  assert.equal(bridgeTest.json().text, 'OK_VIA_HIDDEN_BRIDGE')
+  wsCli.close()
+  await once(wsCli, 'close')
+
+  // Priority 3 auto-routing: without bridge/sampling, hidden model falls back to MCP task queue
+  const waitTaskPromise = callTool(app, key, sid, 'model_task_wait', { target: 'default', waitSec: 10 })
+  const queueTestPromise = app.inject({
+    method: 'POST',
+    url: '/api/settings/models/__xuande_external_agent__/test',
+    headers: { cookie },
+  })
+  const claimed = await waitTaskPromise
+  assert.equal(claimed.isError, false)
+  assert.equal(claimed.data.hasTask, true)
+  assert.equal(claimed.data.task.model, 'external-agent')
+  await callTool(app, key, sid, 'model_task_submit', {
+    taskId: claimed.data.task.taskId,
+    text: 'OK_VIA_HIDDEN_MCP_QUEUE',
+  })
+  const queueTest = await queueTestPromise
+  assert.equal(queueTest.statusCode, 200, queueTest.body)
+  assert.equal(queueTest.json().text, 'OK_VIA_HIDDEN_MCP_QUEUE')
+
+  // Per-role pinning without FK errors + configure_external_takeover MCP tool
+  const turnOff = await callTool(app, key, sid, 'configure_external_takeover', { mode: 'off' })
+  assert.equal(turnOff.isError, false)
+  assert.equal(turnOff.data.modelReady, false)
+
+  const pinWriter = await app.inject({
+    method: 'POST',
+    url: '/api/settings/bindings',
+    headers: { cookie },
+    payload: { role: 'writer', model: '__xuande_external_agent__' },
+  })
+  assert.equal(pinWriter.statusCode, 200)
+  assert.equal(settings.hasRoleModel('writer'), true)
+  assert.equal(settings.hasRoleModel('chief'), false)
+  assert.equal(settings.list().modelReady, true)
+
+  // Runtime status over MCP reflects hiddenExternal on pinned role
+  const runtimeStatus = await callTool(app, key, sid, 'get_runtime_status', {})
+  assert.equal(runtimeStatus.isError, false)
+  assert.equal(runtimeStatus.data.bindings.writer.hiddenExternal, true)
+  assert.equal(runtimeStatus.data.bindings.chief, null)
+})
+
