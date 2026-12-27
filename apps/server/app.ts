@@ -1361,6 +1361,18 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     b.touchChapter(chId)
     return { graphId }
   })
+  app.post(cp + '/length-adjust', async (r) => {
+    const body = z
+      .object({
+        mode: z.enum(['auto', 'expand', 'condense']).default('auto'),
+        instruction: z.string().max(4000).optional(),
+      })
+      .parse(r.body ?? {})
+    const b = book(r), chId = cid(r)
+    const { graphId } = orchestrator.startLengthAdjust(b, chId, body)
+    b.touchChapter(chId)
+    return { graphId }
+  })
   app.post(cp + '/revise/apply', async (r) => {
     const body = z
       .object({

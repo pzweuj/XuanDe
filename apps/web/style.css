@@ -6799,3 +6799,87 @@ summary {
     display: none;
   }
 }
+
+/* Plan A: Full-width writing workspace + On-demand Chief slide-over drawer + Inline chapter workflow bar */
+.layout {
+  position: relative;
+}
+@media (min-width: 851px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .layout .assistant {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: var(--assistant-width, clamp(340px, 29vw, 460px));
+    max-width: calc(100% - 48px);
+    z-index: 24;
+    box-shadow: -10px 0 30px rgba(0, 0, 0, 0.14);
+  }
+  .layout[data-paper-theme='night'] .assistant {
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.48);
+  }
+}
+.v2-chief-drawer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.v2-chief-drawer-toggle .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.v2-chief-drawer-toggle:hover {
+  background: var(--field);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.v2-chief-drawer-toggle.active {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
+}
+.v2-dec-head-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.v2-inline-wf-bar {
+  position: relative;
+  padding: 8px 16px 0;
+  max-width: 960px;
+  width: 100%;
+  margin-inline: auto;
+  flex: none;
+}
+.v2-inline-wf-bar .wf-trace-card {
+  margin: 0;
+}
+.v2-inline-wf-dismiss {
+  position: absolute;
+  top: 14px;
+  right: 22px;
+  z-index: 2;
+}
+@media (max-width: 850px) {
+  .v2-inline-wf-bar {
+    padding: 8px 10px 0;
+  }
+  .v2-inline-wf-dismiss {
+    right: 16px;
+  }
+}
+

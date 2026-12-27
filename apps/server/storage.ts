@@ -2144,7 +2144,7 @@ export class Book {
 
     const isUnresolvedCandidate = (r: { kind: string; status: string; summary_json: string }) => {
       if (r.status !== 'done') return false
-      if (r.kind !== 'revise_local' && r.kind !== 'revise_chapter' && r.kind !== 'draft_generate') return false
+      if (r.kind !== 'revise_local' && r.kind !== 'revise_chapter' && r.kind !== 'length_adjust' && r.kind !== 'draft_generate') return false
       try {
         const s = JSON.parse(r.summary_json || '{}')
         if (s.resolution === 'applied' || s.resolution === 'discarded') return false

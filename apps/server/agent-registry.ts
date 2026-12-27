@@ -171,6 +171,7 @@ export const WORKFLOW_LABELS: Record<string, string> = {
   annotations_review: '章节双审稿',
   revise_local: '局部精修',
   revise_chapter: '整章修订',
+  length_adjust: '定幅扩精',
   complete_archive: '后台归档入库',
   archive_outline: '从归档概括小纲',
   archive_storyboard: '从归档拆分分镜',
@@ -202,6 +203,7 @@ export const RETRYABLE_WORKFLOW_KINDS = new Set([
   'draft_generate',
   'revise_local',
   'revise_chapter',
+  'length_adjust',
 ])
 
 const MAX_RECENT_ITEMS = 50

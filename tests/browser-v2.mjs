@@ -201,10 +201,8 @@ try {
   await page.getByText('立项蓝图已完成', { exact: false }).waitFor()
   await page.getByRole('button', { name: /第一章 雨夜茶馆/ }).first().click()
 
-  // Verify V2 right panel is pure 主编指挥台 (zero V1 legacy tabs!)
-  await page.getByRole('heading', { name: '主编指挥台', exact: true }).waitFor()
-  await page.getByLabel('主编对话输入').waitFor()
-  assert.equal(await page.locator('.assistant > .tabs').count(), 0)
+  // Verify Chief drawer defaults to collapsed (focus writing!) and opens cleanly on demand
+  assert.equal(await page.locator('.assistant').isVisible(), false)
 
   // 3. Stage 2 Director Storyboard: blank chapter automatically opens 分镜与小纲!
   await page.getByLabel('本章核心想法').waitFor()
@@ -215,12 +213,13 @@ try {
   await page.getByLabel('分镜 1 幕后备注').fill('绝密：掌柜是前朝死士')
   await page.getByRole('button', { name: '开始生成本章初稿' }).click()
 
-  // Wait for Mode B pipeline delivery & mounted annotations!
+  // Wait for Mode B pipeline delivery & mounted annotations (without forcing Chief drawer open)!
   const editor = page.getByLabel('章节正文')
   await page.waitForFunction(
     () => document.querySelector('textarea[aria-label="章节正文"]')?.value.includes('青玉佩'),
   )
   assert.match(await editor.inputValue(), /掌柜左手小指的旧疤微微一颤/)
+  assert.equal(await page.locator('.assistant').isVisible(), false)
 
   // Verify Storyboard Quick Reference Drawer works inside prose mode
   await page.getByRole('button', { name: '分镜速查' }).click()
@@ -261,7 +260,10 @@ try {
   const resolvedLabelBox = await rail.locator('.v2-show-resolved').boundingBox()
   assert.ok(resolvedLabelBox && resolvedLabelBox.height <= 42, `批注历史选框标签换行异常：${JSON.stringify(resolvedLabelBox)}`)
 
-  // 5. Chief Multi-Turn Chat & Decisions Ledger (already active by default!)
+  // 5. On-demand Chief Drawer: open via topbar toggle, record decision & chat, then close
+  await page.locator('.v2-chief-drawer-toggle').click()
+  await page.getByRole('heading', { name: '主编指挥台', exact: true }).waitFor()
+  assert.equal(await page.locator('.assistant > .tabs').count(), 0)
   await page.getByRole('button', { name: /决议账本/ }).click()
   await page.getByLabel('新增决议内容').fill('全书对话保持冷峻克制')
   await page.getByRole('button', { name: '记录', exact: true }).click()
@@ -269,14 +271,18 @@ try {
   await page.getByLabel('主编对话输入').fill('帮我查下青玉佩现在在谁手里？')
   await page.getByRole('button', { name: '发送', exact: true }).click()
   await page.getByText('主编已查明前文脉络', { exact: false }).waitFor()
+  await page.getByRole('button', { name: '收起主编指挥台' }).click()
+  assert.equal(await page.locator('.assistant').isVisible(), false)
 
   // 6. Stage 5 Complete Chapter -> silent background auto-merge -> Audit log!
   await page.getByRole('button', { name: '确认本章完成' }).click()
   await page.getByText('后台静默归档完成', { exact: false }).waitFor()
 
-  // Verify auto-merged Lore & Audit Log directly from streamlined left sidebar
+  // Verify auto-merged Lore, Audit Log & DecisionsLedger in Book Assets hub
   await page.locator('.app-nav').getByRole('button', { name: '词条百科', exact: true }).click()
   await page.getByRole('article', { name: '前朝青玉佩' }).waitFor()
+  await page.locator('.notes-sections').getByRole('button', { name: '编辑部决议', exact: true }).click()
+  await page.getByText('全书对话保持冷峻克制').waitFor()
   await page.locator('.app-nav').getByRole('button', { name: '自动入库审计', exact: true }).click()
   await page.getByText('前朝青玉佩').first().waitFor()
 
@@ -304,7 +310,10 @@ try {
   try {
     book.addChiefMessage({ role: 'chief', scope: 'chapter', scopeId: chapter.id,
       content: '本章审稿进度', workflowId: trace.graphId })
-    await page.evaluate(() => localStorage.setItem('xuande.assistantWidth', '370'))
+    await page.evaluate(() => {
+      localStorage.setItem('xuande.assistantWidth', '370')
+      localStorage.setItem('xuande.assistantVisible', '1')
+    })
     await page.goto(url + '/?view=manuscript&book=' + book.bookId)
     await page.locator('.mobile-tabs').getByRole('button', { name: '主编' }).click()
     const cards = page.locator('.wf-trace-card:visible').filter({ hasText: activity })

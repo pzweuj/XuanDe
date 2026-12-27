@@ -258,3 +258,94 @@ test('V2 统一批注与确认式修订：AI批注挂载、作者划词、采纳
   assert.equal(revertedBatch.ok, true)
   assert.ok(revertedBatch.updated.every((a: any) => a.status === 'open'))
 })
+
+test('定幅扩精工作流（POST /length-adjust）：无基准拦截、一键扩写生成候选稿、差异应用与放弃', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-length-adjust-'))
+  let seenPayload: any = null
+
+  const mock = await gateway(({ payload }) => {
+    if (payload?.lengthAdjust) {
+      seenPayload = payload
+      return payload.lengthAdjust.mode === 'expand'
+        ? '雨夜渡口灯火摇曳。'.repeat(120)
+        : '雨夜渡口静悄无声。'.repeat(60)
+    }
+    return ''
+  })
+
+  const { app, scheduler } = await buildApp(dir, 'test-password')
+  t.after(async () => {
+    await app.close()
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const login = await app.inject({ method: 'POST', url: '/api/login', payload: { password: 'test-password' } })
+  const cookie = login.headers['set-cookie']
+  const headers = { cookie: Array.isArray(cookie) ? cookie[0] : String(cookie) }
+  const req = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: any) => {
+    const r = await app.inject({ method, url, headers, payload })
+    return { status: r.statusCode, body: r.json() }
+  }
+
+  const gwRes = await req('POST', '/api/settings/gateways', {
+    name: 'Mock',
+    url: mock.url,
+    protocol: 'chat',
+    maxConcurrency: 4,
+  })
+  assert.equal(gwRes.status, 200)
+  await req('POST', '/api/settings/models', {
+    name: 'MockModel',
+    model: 'mock-m',
+    gateway: gwRes.body.id,
+    prompt: '',
+  })
+
+  const bookRes = await req('POST', '/api/books', { title: '扩精测试卷' })
+  const bp = `/api/books/${bookRes.body.id}`
+  const chRes = await req('POST', `${bp}/chapters`, { title: '第一章 渡口', volume: '第一卷' })
+  const cid = chRes.body.id
+  await req('PUT', `${bp}/chapters/${cid}/draft`, { text: '雨夜渡口灯火摇曳。', base: '', version: '' })
+
+  // Without word budget configured -> 400
+  const noBudget = await req('POST', `${bp}/chapters/${cid}/length-adjust`, { mode: 'expand' })
+  assert.equal(noBudget.status, 400)
+
+  // Configure chapter word target (1000 words, +/-20% -> 800-1200)
+  const targetRes = await req('PUT', `${bp}/chapters/${cid}/target-words`, { targetWords: 1000 })
+  assert.equal(targetRes.status, 200)
+  const started = await req('POST', `${bp}/chapters/${cid}/length-adjust`, { mode: 'expand' })
+  assert.equal(started.status, 200)
+  assert.ok(started.body.graphId)
+  await scheduler.waitGraph(started.body.graphId)
+
+  const g = (await req('GET', `${bp}/workflows/${started.body.graphId}`)).body
+  assert.equal(g.kind, 'length_adjust')
+  assert.equal(g.status, 'done')
+  assert.equal(g.summary.mode, 'expand')
+  assert.equal(g.summary.inRange, true)
+  assert.ok(seenPayload?.lengthAdjust?.mode === 'expand')
+
+  // Apply candidate via revise/apply
+  const chDetail = (await req('GET', `${bp}/chapters/${cid}`)).body
+  const applied = await req('POST', `${bp}/chapters/${cid}/revise/apply`, {
+    text: String(g.summary.text),
+    base: chDetail.draft.base,
+    version: chDetail.draft.version,
+    graphId: started.body.graphId,
+    mode: 'chapter',
+  })
+  assert.equal(applied.status, 200)
+  const gAfter = (await req('GET', `${bp}/workflows/${started.body.graphId}`)).body
+  assert.equal(gAfter.summary.resolution, 'applied')
+
+  // Discard path works cleanly
+  const started2 = await req('POST', `${bp}/chapters/${cid}/length-adjust`, { mode: 'condense' })
+  await scheduler.waitGraph(started2.body.graphId)
+  const discarded = await req('POST', `${bp}/chapters/${cid}/revise/discard`, { graphId: started2.body.graphId })
+  assert.equal(discarded.status, 200)
+  const gDiscarded = (await req('GET', `${bp}/workflows/${started2.body.graphId}`)).body
+  assert.equal(gDiscarded.summary.resolution, 'discarded')
+})
+

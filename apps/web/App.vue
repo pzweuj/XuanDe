@@ -38,6 +38,7 @@ import Assistant from './Assistant.vue'
 import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import AgentNotificationToast from './AgentNotificationToast.vue'
+import WorkflowTraceCard from './WorkflowTraceCard.vue'
 import {
   clearAllNotifications,
   dispatchTaskNotification,
@@ -69,6 +70,7 @@ const DiffView = defineAsyncComponent(() => import('./DiffView.vue'))
 const ProposalInbox = defineAsyncComponent(() => import('./ProposalInbox.vue'))
 const BlueprintWizard = defineAsyncComponent(() => import('./BlueprintWizard.vue'))
 const StoryboardEditor = defineAsyncComponent(() => import('./StoryboardEditor.vue'))
+const DecisionsLedger = defineAsyncComponent(() => import('./DecisionsLedger.vue'))
 const loadAnnotationRail = () => import('./AnnotationRail.vue')
 const AnnotationRail = defineAsyncComponent(loadAnnotationRail)
 
@@ -78,7 +80,7 @@ type AnnotationRailHandle = {
   setFilter: (next: AnnotationFilterMode) => void
 }
 
-type AssetTab = keyof Notes | 'lore' | 'proposals' | 'canon' | 'timeline' | 'structure'
+type AssetTab = keyof Notes | 'lore' | 'proposals' | 'canon' | 'timeline' | 'structure' | 'decisions'
 type AnnotationFilterMode = 'all' | 'continuity' | 'editor' | 'author'
 
 const authed = ref(false)
@@ -162,6 +164,10 @@ const discardingRevision = ref(false)
 const seenAutoOpenRevisionIds = new Set<string>()
 const handledReverseSyncGraphIds = new Set<string>()
 const draftGenerating = ref(false)
+const lengthAdjusting = ref(false)
+const chapterGraphSnapshots = ref<Record<string, WorkflowGraph>>({})
+const dismissedInlineGraphIds = ref<Record<string, boolean>>({})
+const debugTarget = ref<{ bookId?: string; chapterId?: string; graphId?: string; seq: number } | null>(null)
 const bgArchivingChapters = ref<string[]>([])
 const completingChapter = ref(false)
 const confirmReArchiveOpen = ref(false)
@@ -291,13 +297,14 @@ const assetSections: { key: AssetTab; label: string; group: 'asset' | 'note' }[]
   { key: 'outline', label: '全书大纲', group: 'note' },
   { key: 'notes', label: '作者笔记', group: 'note' },
   { key: 'style', label: '作品文风', group: 'note' },
+  { key: 'decisions', label: '编辑部决议', group: 'note' },
 ]
 const validAssetKeys = new Set<string>(assetSections.map((s) => s.key))
 const isTextNoteTab = computed(
   () => noteTab.value === 'world' || noteTab.value === 'outline' || noteTab.value === 'notes' || noteTab.value === 'style',
 )
 const isAssetHubTab = computed(() =>
-  ['characters', 'lore', 'proposals', 'canon', 'timeline', 'structure'].includes(noteTab.value),
+  ['characters', 'lore', 'proposals', 'canon', 'timeline', 'structure', 'decisions'].includes(noteTab.value),
 )
 
 const appVersion = __XUANDE_VERSION__
@@ -354,6 +361,7 @@ watch(
       agentSummary.value = null
       clearAllNotifications()
       stopAllBgArchiveWatchers()
+      stopAllChapterGraphWatchers()
       return
     }
     initNotificationListeners()
@@ -391,6 +399,7 @@ onBeforeUnmount(() => {
   stopAgentSummaryStream?.()
   stopAgentSummaryStream = null
   stopAllBgArchiveWatchers()
+  stopAllChapterGraphWatchers()
 })
 
 function currentTab(): SettingsTab {
@@ -419,7 +428,8 @@ function toggleDesktopNav() {
   localStorage.setItem('xuande.desktopNavCollapsed', desktopNavCollapsed.value ? '1' : '0')
 }
 const bookContentsRef = ref<HTMLElement | null>(null)
-const assistantVisible = ref(true)
+const assistantVisible = ref(safeGetItem('xuande.assistantVisible') === '1')
+watch(assistantVisible, (v) => safeSetItem('xuande.assistantVisible', v ? '1' : '0'))
 const assistantWidth = ref<number>(Number(localStorage.getItem('xuande.assistantWidth') || 0))
 const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '' })
 const selectionPos = ref<SelectionPosition | null>(null)
@@ -690,6 +700,15 @@ async function toggleSettingsHub() {
 async function navigateAgents(open: boolean) {
   await navigateSettings(open, 'status')
 }
+async function openDebugDiagnostics(graphId = '') {
+  debugTarget.value = {
+    bookId: book.value?.id,
+    chapterId: detail.value?.id,
+    graphId,
+    seq: Date.now(),
+  }
+  await navigateSettings(true, 'status')
+}
 async function jumpFromAgent(
   item: Pick<AgentRuntimeItem, 'bookId' | 'chapterId' | 'source' | 'workflowKind'>,
 ) {
@@ -834,6 +853,12 @@ function handleShortcut(e: KeyboardEvent) {
   if (e.key === 'Escape' && confirmLogoutOpen.value && !loggingOut.value) {
     e.preventDefault()
     confirmLogoutOpen.value = false
+    return
+  }
+  if (e.key === 'Escape' && assistantVisible.value && !settingsPage.value && !workPage.value && !isReadingView.value) {
+    e.preventDefault()
+    assistantVisible.value = false
+    if (mobilePane.value === '主编') mobilePane.value = '正文'
     return
   }
   const mod = e.ctrlKey || e.metaKey
@@ -1418,6 +1443,8 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
   detail.value = undefined
   text.value = ''
   activeV2GraphByChapter.value = {}
+  chapterGraphSnapshots.value = {}
+  dismissedInlineGraphIds.value = {}
   syncBgArchivingChapters()
   void syncBookRunningArchives(id)
   if (!loadChapter && !chapter) return
@@ -1449,7 +1476,14 @@ async function loadChapterAnnotations(bookId: string, chapterId: string) {
 
 function isPendingRevisionGraph(g: WorkflowGraph, currentText: string): boolean {
   if (g.status !== 'done') return false
-  if (g.kind !== 'revise_local' && g.kind !== 'revise_chapter' && !(g.kind === 'draft_generate' && g.summary?.appliedToDraft === false)) return false
+  if (
+    g.kind !== 'revise_local' &&
+    g.kind !== 'revise_chapter' &&
+    g.kind !== 'length_adjust' &&
+    !(g.kind === 'draft_generate' && g.summary?.appliedToDraft === false)
+  ) {
+    return false
+  }
   const revText = typeof g.summary?.text === 'string' ? g.summary.text : ''
   if (!revText.trim()) return false
   if (g.summary?.resolution === 'applied' || g.summary?.resolution === 'discarded') return false
@@ -1463,16 +1497,19 @@ async function loadChapterPendingRevision(bookId: string, chapterId: string) {
       `/books/${bookId}/workflows?chapter=${encodeURIComponent(chapterId)}&compact=1`,
     )
     if (book.value?.id !== bookId || detail.value?.id !== chapterId) return
-    const activeGraph = graphs.find((g) => g.status === 'queued' || g.status === 'running')
+    const activeGraph = graphs.find(
+      (g) => g.kind !== 'complete_archive' && (g.status === 'queued' || g.status === 'running'),
+    )
     if (activeGraph) {
       setActiveChapterGraph(chapterId, activeGraph.id)
+      trackChapterGraph(bookId, chapterId, activeGraph.id, activeGraph)
     } else if (
       activeV2GraphByChapter.value[chapterId] &&
       !graphs.some((g) => g.id === activeV2GraphByChapter.value[chapterId])
     ) {
       setActiveChapterGraph(chapterId, '')
     }
-    pendingRevisionGraph.value = graphs.find(g => isPendingRevisionGraph(g, text.value)) ?? null
+    pendingRevisionGraph.value = graphs.find((g) => isPendingRevisionGraph(g, text.value)) ?? null
   } catch {
     // ignore background workflow fetch error
   }
@@ -2325,15 +2362,84 @@ async function startV2DraftGenerate(instruction = '') {
       { instruction, applyToDraft: true },
     )
     setActiveChapterGraph(detail.value.id, res.graphId)
+    trackChapterGraph(book.value.id, detail.value.id, res.graphId)
     chapterMode.value = 'prose'
-    assistantVisible.value = true
-    mobilePane.value = '主编'
+    mobilePane.value = '正文'
     notice('已启动单章初稿方式 B 全闭环工作流')
   } catch (e) {
     caught(e)
   } finally {
     draftGenerating.value = false
   }
+}
+
+// App-level tracking of chapter workflows (draft_generate, annotations_review, revise_*, length_adjust)
+// so completions/failures and inline progress work cleanly even when the Chief drawer is closed.
+const chapterGraphWatchers = new Map<string, { bookId: string; chapterId: string; stop: () => void }>()
+const handledChapterGraphIds = new Set<string>()
+
+function stopAllChapterGraphWatchers() {
+  for (const entry of chapterGraphWatchers.values()) entry.stop()
+  chapterGraphWatchers.clear()
+  chapterGraphSnapshots.value = {}
+}
+
+function trackChapterGraph(
+  bookId: string,
+  chapterId: string,
+  graphId: string,
+  initialGraph?: WorkflowGraph,
+) {
+  if (!bookId || !chapterId || !graphId) return
+  if (dismissedInlineGraphIds.value[graphId]) {
+    const next = { ...dismissedInlineGraphIds.value }
+    delete next[graphId]
+    dismissedInlineGraphIds.value = next
+  }
+  if (initialGraph) {
+    chapterGraphSnapshots.value = { ...chapterGraphSnapshots.value, [graphId]: initialGraph }
+    if (!['queued', 'running'].includes(initialGraph.status)) return
+  }
+  if (chapterGraphWatchers.has(graphId)) return
+  const entry: { bookId: string; chapterId: string; stop: () => void } = {
+    bookId,
+    chapterId,
+    stop: () => {},
+  }
+  chapterGraphWatchers.set(graphId, entry)
+  entry.stop = subscribeWorkflowGraph(bookId, graphId, (graph) => {
+    chapterGraphSnapshots.value = { ...chapterGraphSnapshots.value, [graphId]: graph }
+    if (['queued', 'running'].includes(graph.status)) return
+    chapterGraphWatchers.delete(graphId)
+    queueMicrotask(() => entry.stop())
+    if (graph.status === 'done') {
+      void onV2WorkflowDone(graph)
+    } else {
+      void onV2WorkflowFailed(graph)
+    }
+  })
+}
+
+const inlineChapterGraphId = computed(() => {
+  const gid = activeV2GraphId.value
+  if (!gid || dismissedInlineGraphIds.value[gid]) return ''
+  const snap = chapterGraphSnapshots.value[gid]
+  if (snap) {
+    if (snap.kind === 'complete_archive') return ''
+    if (snap.status === 'done' || snap.status === 'cancelled') return ''
+  }
+  // If we don't have a snapshot yet, only render if actively tracked by chapterGraphWatchers
+  if (!snap && !chapterGraphWatchers.has(gid)) return ''
+  return gid
+})
+
+const inlineChapterGraph = computed<WorkflowGraph | null>(() =>
+  inlineChapterGraphId.value ? (chapterGraphSnapshots.value[inlineChapterGraphId.value] ?? null) : null,
+)
+
+function dismissInlineWorkflow(gid: string) {
+  if (!gid) return
+  dismissedInlineGraphIds.value = { ...dismissedInlineGraphIds.value, [gid]: true }
 }
 
 // App-level tracking of background silent archive workflows so switching chapters,
@@ -2394,7 +2500,7 @@ async function settleBgArchiveGraph(bookId: string, graph: WorkflowGraph) {
     )
   } else {
     const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
-    notice(`归档入库失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情并重试）`)
+    notice(`归档入库失败：${reason.slice(0, 70)}（可在「运行状态 → 诊断与报文」查看详情并重试）`)
   }
 }
 
@@ -2468,6 +2574,9 @@ async function syncBookRunningArchives(bookId: string, refreshOnChange = false) 
 
 function onAssistantGraphDispatched(gid: string) {
   setActiveChapterGraph(detail.value?.id, gid)
+  if (book.value && detail.value) {
+    trackChapterGraph(book.value.id, detail.value.id, gid)
+  }
   if (book.value) void syncBookRunningArchives(book.value.id)
 }
 
@@ -2558,17 +2667,24 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     if (detail.value?.id === graph.chapter && chapterMode.value === 'storyboard') {
       void storyboardEditorRef.value?.reload?.()
     }
-    const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
     const kindLabel =
       graph.kind === 'archive_outline'
         ? '反推本章小纲'
         : graph.kind === 'archive_storyboard'
           ? '拆分分镜卡片'
           : '归档反推同步'
-    notice(`${kindLabel}失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
+    notice(`${kindLabel}已完成`)
     return
   }
+  if (handledChapterGraphIds.has(graph.id)) return
+  handledChapterGraphIds.add(graph.id)
+  if (handledChapterGraphIds.size > 200) {
+    const oldest = handledChapterGraphIds.values().next().value
+    if (oldest) handledChapterGraphIds.delete(oldest)
+  }
+  chapterGraphSnapshots.value = { ...chapterGraphSnapshots.value, [graph.id]: graph }
   await refresh()
+  panel.value?.refresh?.()
   if (graph.kind === 'draft_generate') {
     if (graph.summary?.appliedToDraft === false) {
       if (detail.value?.id === graph.chapter && isPendingRevisionGraph(graph, text.value)) {
@@ -2591,13 +2707,21 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
     await nextTick()
     annotationRailRef.value?.refresh?.()
     if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
-  } else if (graph.kind === 'revise_local' || graph.kind === 'revise_chapter') {
+  } else if (
+    graph.kind === 'revise_local' ||
+    graph.kind === 'revise_chapter' ||
+    graph.kind === 'length_adjust'
+  ) {
     if (detail.value && graph.chapter === detail.value.id && isPendingRevisionGraph(graph, text.value)) {
       pendingRevisionGraph.value = graph
       if (activeV2GraphId.value === graph.id && !seenAutoOpenRevisionIds.has(graph.id)) {
         seenAutoOpenRevisionIds.add(graph.id)
         revisionModalGraph.value = graph
-        notice('AI 修订已完成，请对照差异确认落实到草稿')
+        notice(
+          graph.kind === 'length_adjust'
+            ? `定幅${graph.summary?.mode === 'condense' ? '精简' : '扩写'}已完成，请对照差异确认应用`
+            : 'AI 修订已完成，请对照差异确认落实到草稿',
+        )
       }
     }
   }
@@ -2629,12 +2753,20 @@ async function onV2WorkflowFailed(graph: WorkflowGraph) {
         : graph.kind === 'archive_storyboard'
           ? '拆分分镜卡片'
           : '归档反推同步'
-    notice(`${kindLabel}失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
+    notice(`${kindLabel}失败：${reason.slice(0, 70)}（可在「运行状态 → 诊断与报文」查看详情）`)
     return
   }
+  if (handledChapterGraphIds.has(graph.id)) return
+  handledChapterGraphIds.add(graph.id)
+  if (handledChapterGraphIds.size > 200) {
+    const oldest = handledChapterGraphIds.values().next().value
+    if (oldest) handledChapterGraphIds.delete(oldest)
+  }
+  chapterGraphSnapshots.value = { ...chapterGraphSnapshots.value, [graph.id]: graph }
   await refresh().catch(() => {})
+  panel.value?.refresh?.()
   const reason = String(graph.summary?.error || graph.nodes.find((n) => n.error)?.error || '执行失败')
-  notice(`工作流失败：${reason.slice(0, 70)}（可在主编指挥台 Debug 查看详情）`)
+  notice(`工作流失败：${reason.slice(0, 70)}（可在「运行状态 → 诊断与报文」查看详情）`)
 }
 async function discardFinalizedRevision() {
   if (!detail.value?.revision) return
@@ -2643,15 +2775,31 @@ async function discardFinalizedRevision() {
   await flush()
   notice('已放弃未定稿修订，恢复至当前正式定稿')
 }
-function triggerQuickLengthAdjust(mode: 'auto' | 'expand' | 'condense') {
-  assistantVisible.value = true
-  mobilePane.value = '主编'
-  const action = mode === 'expand' ? '扩写丰富细节' : mode === 'condense' ? '精简压缩节奏' : '调整篇幅'
-  const b = currentWordBudget.value
-  const rangeText = b ? `至 ${b.min}–${b.max} 字区间` : ''
-  nextTick(() => {
-    panel.value?.askChief(`请帮我将本章正文${action}${rangeText}，保持现有分镜与剧情走向不变。`, 'chapter')
-  })
+async function triggerQuickLengthAdjust(mode: 'auto' | 'expand' | 'condense') {
+  if (!book.value || !detail.value || lengthAdjusting.value || bookLocked.value) return
+  if (!text.value.trim()) {
+    notice('当前章节正文为空，无法调整篇幅')
+    return
+  }
+  lengthAdjusting.value = true
+  try {
+    const path = cp.value
+    await flush()
+    if (cp.value !== path) return
+    const res = await api<{ graphId: string }>(
+      `/books/${book.value.id}/chapters/${detail.value.id}/length-adjust`,
+      'POST',
+      { mode },
+    )
+    setActiveChapterGraph(detail.value.id, res.graphId)
+    trackChapterGraph(book.value.id, detail.value.id, res.graphId)
+    const label = mode === 'expand' ? '一键扩写' : mode === 'condense' ? '一键精简' : '定幅调整'
+    notice(`已启动${label}任务，完成后将弹出差异对照`)
+  } catch (e) {
+    caught(e)
+  } finally {
+    lengthAdjusting.value = false
+  }
 }
 function openWordTargetBar() {
   showWordTarget.value = true
@@ -3305,7 +3453,7 @@ function archiveRange() {
             <UiIcon name="clock" />自动入库审计
           </button>
           <button
-            :class="{ current: workPage === '作品设定' && (isTextNoteTab || noteTab === 'timeline' || noteTab === 'structure') }"
+            :class="{ current: workPage === '作品设定' && (isTextNoteTab || noteTab === 'timeline' || noteTab === 'structure' || noteTab === 'decisions') }"
             @click="notes('world')"
           >
             <UiIcon name="layers" />设定集与时间轴
@@ -3453,6 +3601,10 @@ function archiveRange() {
         :agent-running-count="agentRunningCount"
         :agent-queued-count="agentQueuedCount"
         :has-unread-failures="hasUnreadFailures"
+        :books="books"
+        :current-book-id="book?.id"
+        :current-chapter-id="detail?.id"
+        :debug-target="debugTarget"
         @notice="notice"
         @changed="modelReady = $event"
         @imported="handleMigrationImported"
@@ -3717,6 +3869,17 @@ function archiveRange() {
               </button>
             </div>
 
+            <button
+              type="button"
+              class="v2-chief-drawer-toggle desktop-only"
+              :class="{ active: assistantVisible }"
+              :aria-expanded="assistantVisible"
+              :title="assistantVisible ? '收起主编抽屉 (Esc)' : '按需呼出主编对话抽屉'"
+              @click="assistantVisible = !assistantVisible"
+            >
+              <UiIcon name="chat" />主编
+            </button>
+
             <div class="v2-dropdown-wrap v2-more-wrap" @click.stop>
               <button
                 type="button"
@@ -3746,7 +3909,7 @@ function archiveRange() {
                   class="desktop-only"
                   @click="showMoreMenu = false; assistantVisible = !assistantVisible"
                 >
-                  <UiIcon name="menu" />{{ assistantVisible ? '收起主编（专注写作）' : '展开主编指挥台' }}
+                  <UiIcon name="chat" />{{ assistantVisible ? '收起主编（专注写作）' : '展开主编指挥台' }}
                 </button>
               </div>
             </div>
@@ -3767,6 +3930,28 @@ function archiveRange() {
               <button :class="{ active: fontSize === 20 }" @click="fontSize = 20">大</button>
               <button :class="{ active: fontSize === 22 }" @click="fontSize = 22">特大</button>
             </div>
+          </div>
+
+          <div v-if="inlineChapterGraphId && book" class="v2-inline-wf-bar" role="status" aria-label="本章协作工作流进度">
+            <WorkflowTraceCard
+              :book-id="book.id"
+              :graph-id="inlineChapterGraphId"
+              :initial-graph="inlineChapterGraph"
+              compact
+              @retried="onAssistantGraphDispatched"
+              @open-debug="openDebugDiagnostics"
+              @open-revision="openRevisionModal"
+            />
+            <button
+              v-if="inlineChapterGraph && !['queued', 'running'].includes(inlineChapterGraph.status)"
+              type="button"
+              class="v2-icon-btn v2-inline-wf-dismiss"
+              title="关闭进度提示"
+              aria-label="关闭进度提示"
+              @click="dismissInlineWorkflow(inlineChapterGraphId)"
+            >
+              <UiIcon name="x" />
+            </button>
           </div>
 
           <StoryboardEditor
@@ -3850,7 +4035,15 @@ function archiveRange() {
                 <span class="pending-revision-info">
                   <UiIcon name="spark" />
                   <strong>
-                    AI {{ pendingRevisionGraph.kind === 'draft_generate' ? '初稿' : pendingRevisionGraph.kind === 'revise_local' ? '局部调整' : '整章调整' }}已完成，尚未落实到草稿
+                    AI {{
+                      pendingRevisionGraph.kind === 'draft_generate'
+                        ? '初稿'
+                        : pendingRevisionGraph.kind === 'revise_local'
+                          ? '局部调整'
+                          : pendingRevisionGraph.kind === 'length_adjust'
+                            ? (pendingRevisionGraph.summary?.mode === 'condense' ? '一键精简' : '一键扩写')
+                            : '整章调整'
+                    }}已完成，尚未落实到草稿
                   </strong>
                   <small>
                     字数 {{ Number(pendingRevisionGraph.summary?.beforeWords ?? 0).toLocaleString() }} →
@@ -4100,6 +4293,7 @@ function archiveRange() {
                 v-if="!bookLocked && text.trim() && currentWordBudget && (wordBudgetState === 'under' || wordBudgetState === 'over')"
                 type="button"
                 class="quick-length-btn"
+                :disabled="lengthAdjusting"
                 :data-mode="wordBudgetState === 'under' ? 'expand' : 'condense'"
                 :title="
                   wordBudgetState === 'under'
@@ -4109,7 +4303,13 @@ function archiveRange() {
                 @click="triggerQuickLengthAdjust(wordBudgetState === 'under' ? 'expand' : 'condense')"
               >
                 <UiIcon :name="wordBudgetState === 'under' ? 'maximize' : 'minimize'" />
-                <span>{{ wordBudgetState === 'under' ? '一键扩写' : '一键精简' }}</span>
+                <span>{{
+                  lengthAdjusting
+                    ? '提交中…'
+                    : wordBudgetState === 'under'
+                      ? '一键扩写'
+                      : '一键精简'
+                }}</span>
               </button>
             </div>
             <div class="statusbar-actions">
@@ -4142,8 +4342,7 @@ function archiveRange() {
         </section>
 
         <Assistant
-          v-if="book && detail"
-          v-show="!isReadingView"
+          v-if="book && detail && !isReadingView && (assistantVisible || mobilePane === '主编')"
           :key="book.id"
           ref="panel"
           :book="book.id"
@@ -4157,7 +4356,9 @@ function archiveRange() {
           @open-revision="openRevisionModal"
           @refresh="refresh"
           @open-settings="navigateSettings(true, $event)"
-          @close="assistantVisible = false"
+          @open-debug="openDebugDiagnostics"
+          @open-decisions="assistantVisible = false; if (mobilePane === '主编') mobilePane = '正文'; notes('decisions')"
+          @close="assistantVisible = false; if (mobilePane === '主编') mobilePane = '正文'"
           @resize="setAssistantWidth"
           @reset-width="resetAssistantWidth"
         />
@@ -4378,6 +4579,16 @@ function archiveRange() {
               @notice="notice"
             />
 
+            <DecisionsLedger
+              v-else-if="noteTab === 'decisions'"
+              :key="book.id"
+              :book-id="book.id"
+              :chapters="book.chapters"
+              :readonly="bookLocked"
+              @changed="panel?.refresh?.()"
+              @notice="notice"
+            />
+
             <div v-else class="notes-editor">
               <label :for="'book-note-' + noteTab">{{ noteLabels[noteTab as keyof Notes] }}</label>
               <textarea
@@ -4521,14 +4732,22 @@ function archiveRange() {
                 {{
                   revisionModalGraph.kind === 'revise_local'
                     ? '局部并行修订 · 字词级 Diff 验收'
-                    : revisionModalGraph.kind === 'draft_generate' ? 'AI 初稿 · 差异对照' : '整章统筹修订 · 字词级 Diff 验收'
+                    : revisionModalGraph.kind === 'draft_generate'
+                      ? 'AI 初稿 · 差异对照'
+                      : revisionModalGraph.kind === 'length_adjust'
+                        ? (revisionModalGraph.summary?.mode === 'condense' ? '一键精简 · 字词级 Diff 验收' : '一键扩写 · 字词级 Diff 验收')
+                        : '整章统筹修订 · 字词级 Diff 验收'
                 }}
               </h3>
               <p class="v2-muted">
                 {{
                   revisionModalGraph.kind === 'revise_local'
                     ? '仅改动批注所指选区，其余未批注段落一字未动'
-                    : revisionModalGraph.kind === 'draft_generate' ? '请核对候选稿与作者当前工作稿的差异' : '携带原始必达分镜与全部有效批注约束统筹修订'
+                    : revisionModalGraph.kind === 'draft_generate'
+                      ? '请核对候选稿与作者当前工作稿的差异'
+                      : revisionModalGraph.kind === 'length_adjust'
+                        ? '保持现有剧情脉络、视角边界与必达分镜不变，按目标字数区间定幅调整'
+                        : '携带原始必达分镜与全部有效批注约束统筹修订'
                 }}
                 · 字数 {{ Number(revisionModalGraph.summary?.beforeWords ?? countWords(text)).toLocaleString() }} →
                 {{ Number(revisionModalGraph.summary?.afterWords ?? countWords(String(revisionModalGraph.summary?.text ?? ''))).toLocaleString() }} 字
@@ -4543,7 +4762,15 @@ function archiveRange() {
               :old-text="revisionModalGraph.kind === 'draft_generate' ? comparedDraft?.text ?? text : text"
               :new-text="String(revisionModalGraph.summary?.text ?? '')"
               old-label="当前工作稿"
-              :new-label="revisionModalGraph.kind === 'revise_local' ? '局部修订稿' : revisionModalGraph.kind === 'draft_generate' ? 'AI 初稿' : '整章修订稿'"
+              :new-label="
+                revisionModalGraph.kind === 'revise_local'
+                  ? '局部修订稿'
+                  : revisionModalGraph.kind === 'draft_generate'
+                    ? 'AI 初稿'
+                    : revisionModalGraph.kind === 'length_adjust'
+                      ? (revisionModalGraph.summary?.mode === 'condense' ? '精简候选稿' : '扩写候选稿')
+                      : '整章修订稿'
+              "
               default-mode="inline"
             />
           </div>
@@ -4552,7 +4779,11 @@ function archiveRange() {
               {{
                 revisionModalGraph.kind === 'revise_local'
                   ? '应用后将自动把已处理批注标记为「已解决」'
-                  : revisionModalGraph.kind === 'draft_generate' ? '应用后写入初稿，并挂载对应批注与引用' : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
+                  : revisionModalGraph.kind === 'draft_generate'
+                    ? '应用后写入初稿，并挂载对应批注与引用'
+                    : revisionModalGraph.kind === 'length_adjust'
+                      ? '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
+                      : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
               }}
             </span>
             <div class="v2-candidate-actions">

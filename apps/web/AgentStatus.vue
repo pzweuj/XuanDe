@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   api,
   protocolNames,
@@ -7,13 +7,20 @@ import {
   thinkingLevelNames,
   type AgentRuntimeItem,
   type AgentRuntimeSnapshot,
+  type BookSummary,
   type GatewayProtocol,
 } from './client'
 import UiIcon from './UiIcon.vue'
 import RetryModelDialog from './RetryModelDialog.vue'
 
+const ChiefDebugDrawer = defineAsyncComponent(() => import('./ChiefDebugDrawer.vue'))
+
 const props = defineProps<{
   embedded?: boolean
+  books?: BookSummary[]
+  currentBookId?: string
+  currentChapterId?: string
+  debugTarget?: { bookId?: string; chapterId?: string; graphId?: string; seq?: number } | null
 }>()
 
 const emit = defineEmits<{
@@ -21,7 +28,46 @@ const emit = defineEmits<{
   notice: [msg: string]
   back: []
   'seen-failures': [at: number]
+  openSettings: [tab: 'agents' | 'models']
 }>()
+
+const pageView = ref<'monitor' | 'debug'>('monitor')
+const debugBookId = ref(props.debugTarget?.bookId || props.currentBookId || props.books?.[0]?.id || '')
+const debugFocusGraphId = ref(props.debugTarget?.graphId || '')
+
+watch(
+  () => [props.currentBookId, props.books?.length],
+  () => {
+    if (!debugBookId.value) {
+      debugBookId.value = props.currentBookId || props.books?.[0]?.id || ''
+    }
+  },
+)
+
+watch(
+  () => props.debugTarget?.seq,
+  (seq) => {
+    if (!seq) return
+    if (props.debugTarget?.bookId) debugBookId.value = props.debugTarget.bookId
+    else if (!debugBookId.value) debugBookId.value = props.currentBookId || props.books?.[0]?.id || ''
+    debugFocusGraphId.value = props.debugTarget?.graphId || ''
+    pageView.value = 'debug'
+  },
+  { immediate: true },
+)
+
+const debugChapterId = computed(() =>
+  debugBookId.value && debugBookId.value === props.currentBookId
+    ? props.currentChapterId || props.debugTarget?.chapterId || ''
+    : props.debugTarget?.bookId === debugBookId.value
+      ? props.debugTarget?.chapterId || ''
+      : '',
+)
+
+function onDebugRetried() {
+  emit('notice', '已重新发起工作流，可在实时监控中查看进度')
+  pageView.value = 'monitor'
+}
 
 const snapshot = ref<AgentRuntimeSnapshot | null>(null)
 const loading = ref(true)
@@ -357,7 +403,34 @@ function usageSummary(item: AgentRuntimeItem) {
         </p>
       </div>
       <div class="as-head-actions">
-        <button type="button" class="as-head-btn" title="刷新" @click="refresh" :disabled="loading">
+        <div class="as-mode-tabs" role="tablist" aria-label="运行状态视图切换">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="pageView === 'monitor'"
+            :class="{ active: pageView === 'monitor' }"
+            @click="pageView = 'monitor'"
+          >
+            <UiIcon name="activity" />实时监控
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="pageView === 'debug'"
+            :class="{ active: pageView === 'debug' }"
+            @click="pageView = 'debug'"
+          >
+            <UiIcon name="bug" />诊断与报文
+          </button>
+        </div>
+        <button
+          v-if="pageView === 'monitor'"
+          type="button"
+          class="as-head-btn"
+          title="刷新"
+          @click="refresh"
+          :disabled="loading"
+        >
           <UiIcon name="reset" /><span class="as-btn-label">刷新</span>
         </button>
         <button v-if="!props.embedded" type="button" class="as-head-btn" title="返回工作台" @click="emit('back')">
@@ -366,6 +439,33 @@ function usageSummary(item: AgentRuntimeItem) {
       </div>
     </header>
 
+    <section v-if="pageView === 'debug'" class="as-debug-panel" aria-label="工作流与原始报文诊断">
+      <div class="as-debug-book-bar">
+        <label v-if="books && books.length > 0" class="as-debug-book-select">
+          <span>诊断作品</span>
+          <select v-model="debugBookId" aria-label="选择要诊断的作品">
+            <option v-for="b in books" :key="b.id" :value="b.id">{{ b.title }}</option>
+          </select>
+        </label>
+        <span class="muted as-debug-hint">
+          查看按书/按章的工作流节点明细、失败重试、原始 System Prompt / Payload 报文与角色模型绑定。
+        </span>
+      </div>
+      <div v-if="!debugBookId" class="empty-card as-empty">
+        当前暂无可诊断的作品，请先创建或打开一部作品。
+      </div>
+      <ChiefDebugDrawer
+        v-else
+        :book-id="debugBookId"
+        :chapter-id="debugChapterId"
+        :focus-graph-id="debugFocusGraphId"
+        @close="pageView = 'monitor'"
+        @retried="onDebugRetried"
+        @open-settings="emit('openSettings', $event)"
+      />
+    </section>
+
+    <template v-else>
     <!-- Summary KPI Strip (4-card grid on desktop, single compact 4-col bar on mobile) -->
     <section class="as-kpi-grid" aria-label="运行汇总">
       <article class="as-kpi-card" :data-highlight="summary.runningCount > 0 ? 'active' : ''">
@@ -908,6 +1008,7 @@ function usageSummary(item: AgentRuntimeItem) {
         </article>
       </div>
     </section>
+    </template>
   </section>
   <RetryModelDialog
     v-if="retryItem"
@@ -919,6 +1020,82 @@ function usageSummary(item: AgentRuntimeItem) {
 </template>
 
 <style scoped>
+.as-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+}
+.as-mode-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.as-mode-tabs button .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.as-mode-tabs button.active {
+  background: var(--sheet);
+  border-color: var(--line-input);
+  color: var(--ink);
+  font-weight: 600;
+}
+.as-debug-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--sheet);
+  min-height: 460px;
+}
+.as-debug-book-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.as-debug-book-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.as-debug-book-select select {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  min-width: 160px;
+}
+.as-debug-hint {
+  font-size: 12.5px;
+}
+.as-debug-panel :deep(.v2-debug-drawer) {
+  height: auto;
+}
+.as-debug-panel :deep(.v2-debug-body) {
+  max-height: none;
+  overflow: visible;
+}
 .agent-status-page {
   display: flex;
   flex-direction: column;

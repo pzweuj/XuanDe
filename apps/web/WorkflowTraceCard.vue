@@ -49,6 +49,7 @@ const retryableKinds = new Set([
   'draft_generate',
   'revise_local',
   'revise_chapter',
+  'length_adjust',
 ])
 
 const canRetry = computed(
@@ -165,6 +166,7 @@ const isCompletedRevision = computed(
     graph.value!.status === 'done' &&
     (graph.value!.kind === 'revise_local' ||
       graph.value!.kind === 'revise_chapter' ||
+      graph.value!.kind === 'length_adjust' ||
       (graph.value!.kind === 'draft_generate' && graph.value!.summary?.appliedToDraft === false)) &&
     typeof graph.value!.summary?.text === 'string' &&
     graph.value!.summary.text.trim().length > 0,
@@ -382,7 +384,13 @@ async function cancel() {
       </span>
       <template v-else>
         <span class="wf-rev-pending">
-          {{ graph.kind === 'draft_generate' ? '初稿' : '修订稿' }}待验收（{{ Number(graph!.summary?.beforeWords ?? 0).toLocaleString() }} →
+          {{
+            graph.kind === 'draft_generate'
+              ? '初稿'
+              : graph.kind === 'length_adjust'
+                ? (graph.summary?.mode === 'condense' ? '精简稿' : '扩写稿')
+                : '修订稿'
+          }}待验收（{{ Number(graph!.summary?.beforeWords ?? 0).toLocaleString() }} →
           {{ Number(graph!.summary?.afterWords ?? 0).toLocaleString() }} 字）
         </span>
         <button

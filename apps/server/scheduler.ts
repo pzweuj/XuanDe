@@ -1001,6 +1001,7 @@ export class WorkflowScheduler {
     const isRevisionKind =
       kind === 'revise_local' ||
       kind === 'revise_chapter' ||
+      kind === 'length_adjust' ||
       (kind === 'draft_generate' && summary.appliedToDraft === false)
     const keepCandidateText =
       status === 'done' &&

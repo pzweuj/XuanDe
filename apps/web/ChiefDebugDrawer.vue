@@ -47,6 +47,7 @@ const retryableKinds = new Set([
   'draft_generate',
   'revise_local',
   'revise_chapter',
+  'length_adjust',
 ])
 
 const filteredWorkflows = computed<WorkflowGraph[]>(() => {

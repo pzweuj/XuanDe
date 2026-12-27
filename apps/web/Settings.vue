@@ -5,6 +5,7 @@ import {
   roleNames,
   thinkingLevelNames,
   type AgentRuntimeItem,
+  type BookSummary,
   type ExternalTakeoverConfig,
   type GatewayEntry,
   type ImportMigrationResult,
@@ -51,6 +52,10 @@ const props = defineProps<{
   agentRunningCount?: number
   agentQueuedCount?: number
   hasUnreadFailures?: boolean
+  books?: BookSummary[]
+  currentBookId?: string
+  currentChapterId?: string
+  debugTarget?: { bookId?: string; chapterId?: string; graphId?: string; seq?: number } | null
 }>()
 const hubTabs = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
@@ -410,9 +415,14 @@ async function onMigrationImported(result: ImportMigrationResult) {
     <AgentStatus
       v-if="tab === 'status'"
       embedded
+      :books="books"
+      :current-book-id="currentBookId"
+      :current-chapter-id="currentChapterId"
+      :debug-target="debugTarget"
       @jump="emit('jumpAgent', $event)"
       @notice="emit('notice', $event)"
       @seen-failures="emit('seenFailures', $event)"
+      @open-settings="emit('switchTab', $event)"
       @back="emit('back')"
     />
   </section>

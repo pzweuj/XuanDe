@@ -27,6 +27,7 @@ const emit = defineEmits<{
   workflowFailed: [graph: WorkflowGraph]
   bookChanged: []
   openDebug: [graphId?: string]
+  openDecisions: []
   openRevision: [graph: WorkflowGraph]
   failedCountChanged: [count: number]
 }>()
@@ -409,9 +410,19 @@ defineExpose({ prefillPrompt, sendPrompt, refresh })
     <div v-if="showDecisions" class="v2-decisions-drawer">
       <div class="v2-dec-head">
         <strong>编辑部决议账本（跨轮自动生效）</strong>
-        <button type="button" class="v2-icon-btn" @click="showDecisions = false">
-          <UiIcon name="x" />
-        </button>
+        <div class="v2-dec-head-ops">
+          <button
+            type="button"
+            class="v2-mini-btn"
+            title="前往「作品设定 → 编辑部决议」完整管理"
+            @click="emit('openDecisions')"
+          >
+            完整管理
+          </button>
+          <button type="button" class="v2-icon-btn" @click="showDecisions = false">
+            <UiIcon name="x" />
+          </button>
+        </div>
       </div>
       <form v-if="!readonly" class="v2-dec-form" @submit.prevent="addDecision">
         <select v-model="newDecScope" aria-label="决议作用域">

@@ -15,6 +15,7 @@ import {
   buildArchiveExtractionUnits,
   buildArchiveSources,
   buildContinuityAssets,
+  buildLengthAdjustPayload,
   buildPlannerPayload,
   buildRevisionPayload,
   buildSinglePassArchivePrompt,
@@ -1977,8 +1978,117 @@ export class Orchestrator {
       instruction?: string
     },
   ): { graphId: string; done: Promise<void> } {
-    this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter'])
+    this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter', 'length_adjust'])
     const spec = this.buildRevisionSpec(book, cid, opts)
+    return this.scheduler.startGraph(book, spec)
+  }
+
+  private buildLengthAdjustSpec(
+    book: Book,
+    cid: string,
+    opts: { mode?: 'auto' | 'expand' | 'condense'; instruction?: string } = {},
+  ): WorkflowGraphSpec {
+    book.sync(cid)
+    const ch = book.chapter(cid)
+    const baseText = book.draft(ch).text
+    if (!baseText.trim()) fail(400, '本章正文为空，无法调整篇幅')
+    const budget = resolveChapterWordBudget(book, cid)
+    if (!budget) fail(400, '请先设置全书或本章的基准字数，再执行一键扩写/精简')
+
+    const beforeWords = wordCount(baseText)
+    const reqMode = opts.mode ?? 'auto'
+    const effectiveMode: 'expand' | 'condense' =
+      reqMode === 'expand' || reqMode === 'condense'
+        ? reqMode
+        : beforeWords < budget.min
+          ? 'expand'
+          : beforeWords > budget.max
+            ? 'condense'
+            : beforeWords <= budget.target
+              ? 'expand'
+              : 'condense'
+
+    const secrets = collectBookSecrets(book, cid)
+    const scenes: Scene[] = JSON.parse(ch.scenes)
+    const days = book.sceneDays(cid, scenes)
+    const storyboard = book.storyboard(cid)
+    const instruction = (opts.instruction ?? '').trim()
+    const modeLabel = effectiveMode === 'expand' ? '一键扩写' : '一键精简'
+
+    const nodes: WorkflowNodeSpec[] = [
+      {
+        nodeKey: 'length_adjust',
+        role: 'writer',
+        label: `执笔 · ${modeLabel}（目标 ${budget.min}–${budget.max} 字）`,
+        run: async (ctx) => {
+          ctx.setActivity(
+            effectiveMode === 'expand'
+              ? `执笔正在充实细节与动作描写，将本章从 ${beforeWords} 字扩写至 ${budget.min}–${budget.max} 字…`
+              : `执笔正在提纯叙事节奏与删减赘笔，将本章从 ${beforeWords} 字精简至 ${budget.min}–${budget.max} 字…`,
+          )
+          const mustHitLines = storyboard.storyboards
+            .filter((b) => b.priority === 'must_hit')
+            .map((b) => `- ${b.title}：${b.detail}`)
+          const combinedInstruction = sanitizeRevisionDirective(
+            [
+              instruction,
+              mustHitLines.length ? '【须完整保留的本章必达分镜】\n' + mustHitLines.join('\n') : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            secrets,
+          ).value
+
+          const { payload } = buildLengthAdjustPayload(
+            book,
+            cid,
+            scenes,
+            days,
+            baseText,
+            budget,
+            beforeWords,
+            effectiveMode,
+            combinedInstruction,
+          )
+          const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
+            ctx,
+            maxTokens: roleMaxTokens.writer,
+            writerMode: 'length',
+          })
+          const afterWords = wordCount(text)
+          return {
+            mode: effectiveMode,
+            text,
+            baseText,
+            appliedAnnotationIds: [],
+            beforeWords,
+            afterWords,
+            target: budget.target,
+            min: budget.min,
+            max: budget.max,
+            inRange: afterWords >= budget.min && afterWords <= budget.max,
+          }
+        },
+      },
+    ]
+
+    return {
+      kind: 'length_adjust',
+      chapter: cid,
+      chapterWriteLock: cid,
+      input: { mode: effectiveMode, instruction },
+      nodes,
+      onComplete: (results) => results.get('length_adjust') ?? {},
+    }
+  }
+
+  startLengthAdjust(
+    book: Book,
+    cid: string,
+    opts: { mode?: 'auto' | 'expand' | 'condense'; instruction?: string } = {},
+  ): { graphId: string; done: Promise<void> } {
+    this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter', 'length_adjust'])
+    const spec = this.buildLengthAdjustSpec(book, cid, opts)
     return this.scheduler.startGraph(book, spec)
   }
 
@@ -1999,7 +2109,7 @@ export class Orchestrator {
   ) {
     const graph = input.graphId ? this.scheduler.getGraph(book, input.graphId) : undefined
     if (graph && (graph.chapter !== cid || graph.status !== 'done' || graph.summary.resolution ||
-        !['draft_generate', 'revise_local', 'revise_chapter'].includes(graph.kind)))
+        !['draft_generate', 'revise_local', 'revise_chapter', 'length_adjust'].includes(graph.kind)))
       fail(409, '候选稿状态已变化，请重新比较')
     if (graph?.kind === 'draft_generate') {
       if (graph.summary.appliedToDraft || graph.summary.text !== input.text) fail(409, '初稿已更新，请重新比较')
@@ -2031,7 +2141,8 @@ export class Orchestrator {
     }
     let effectiveMode = input.mode
     if (graph) {
-      effectiveMode ??= graph.kind === 'revise_chapter' ? 'chapter' : 'local'
+      effectiveMode ??=
+        graph.kind === 'revise_chapter' || graph.kind === 'length_adjust' ? 'chapter' : 'local'
       this.scheduler.updateGraphSummary(book, graph.id, {
         ...graph.summary, resolution: 'applied', appliedAt: Date.now(),
       })
@@ -2048,7 +2159,7 @@ export class Orchestrator {
   discardRevision(book: Book, cid: string, graphId: string) {
     const g = this.scheduler.getGraph(book, graphId)
     if (g.chapter !== cid || g.status !== 'done' || g.summary.resolution ||
-        !(g.kind === 'revise_local' || g.kind === 'revise_chapter' || (g.kind === 'draft_generate' && g.summary.appliedToDraft === false))) {
+        !(g.kind === 'revise_local' || g.kind === 'revise_chapter' || g.kind === 'length_adjust' || (g.kind === 'draft_generate' && g.summary.appliedToDraft === false))) {
       fail(400, '无效的修订任务')
     }
     this.scheduler.updateGraphSummary(book, graphId, {
@@ -3109,6 +3220,14 @@ export class Orchestrator {
       return sameNodeKeys
         ? this.scheduler.retryGraph(book, g.id, spec)
         : this.scheduler.startGraph(book, spec)
+    }
+    if (g.kind === 'length_adjust') {
+      const mode =
+        g.input?.mode === 'expand' || g.input?.mode === 'condense' ? g.input.mode : 'auto'
+      return this.startLengthAdjust(book, ch.id, {
+        mode,
+        instruction: String(g.input?.instruction ?? ''),
+      })
     }
     if (
       g.kind === 'archive_outline' ||

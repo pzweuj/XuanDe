@@ -824,6 +824,7 @@ export const workflowKindNames: Record<string, string> = {
   annotations_review: 'AI 复审挂载批注',
   revise_local: '局部并行修订',
   revise_chapter: '整章统筹修订',
+  length_adjust: '定幅扩精',
   complete_archive: '完章静默归档入库',
   archive_outline: '从归档概括小纲',
   archive_storyboard: '从归档拆分分镜',

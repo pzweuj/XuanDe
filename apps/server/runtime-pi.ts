@@ -923,7 +923,7 @@ export async function runAgent<T = string>(
     return (
       `上游模型连接在响应完成前意外中断（${sanitizeKey(raw)}；模型 ${config.model} · 协议 ${config.protocol} · 耗时 ${elapsedSec}s` +
       ` · 思考 ${thinkingChars} 字 / 输出 ${outputChars} 字）。` +
-      '常见原因：网关或反向代理提前断开长连接、或模型服务端过载，可在主编指挥台 Debug 面板查看明细并重试。'
+      '常见原因：网关或反向代理提前断开长连接、或模型服务端过载，可在「设置 → 运行状态 → 诊断与报文」查看明细并重试。'
     )
   }
 
