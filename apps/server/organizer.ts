@@ -980,7 +980,7 @@ export class AssetOrganizer {
           : this.settings.hasRoleModel('planner')
             ? 'planner'
             : null
-    if (!role) fail(400, '请先在模型设置里配置网关和模型，或在「MCP 接入」开启外部 Agent 接管')
+    if (!role) fail(400, '请先在「模型设置」中配置网关和模型')
     const cfg = this.settings.profile(role)
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
     const thinkingLevel = this.settings.roleThinking('organizer')

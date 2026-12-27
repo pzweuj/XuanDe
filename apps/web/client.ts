@@ -483,12 +483,10 @@ export interface Book {
 }
 export type GatewayProtocol = 'chat' | 'responses'
 export const protocolNames = { chat: 'Chat Completions', responses: 'Responses' }
-export type GatewayRequestFrom = 'server' | 'client' | 'mcp' | 'bridge'
+export type GatewayRequestFrom = 'server' | 'client'
 export const requestFromNames: Record<GatewayRequestFrom, string> = {
   server: '服务端',
   client: '客户端（浏览器）',
-  mcp: 'MCP 外部 Agent',
-  bridge: '本地 CLI 桥接',
 }
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high'
 export const thinkingLevelNames: Record<ThinkingLevel, string> = {
@@ -519,56 +517,17 @@ export interface McpSessionItem {
   keyName: string
   clientName: string
   clientVersion: string
-  supportsSampling: boolean
-  hasSseStream: boolean
   connectedAt: number
   lastSeenAt: number
 }
-export interface BridgeWorkerItem {
-  id: string
-  workerId: string
-  keyId: string
-  keyName: string
-  mode: 'claude' | 'codex' | 'openai' | 'custom'
-  label: string
-  models: string[]
-  connectedAt: number
-  lastSeenAt: number
-  activeTasks: number
-}
-export const HIDDEN_EXTERNAL_MODEL_ID = '__xuande_external_agent__'
-export type ExternalTakeoverMode = 'off' | 'fallback' | 'all'
 export interface ExternalTakeoverConfig {
-  mode: ExternalTakeoverMode
-  target: string
+  mode: 'off' | 'fallback' | 'all'
   roles: Array<keyof typeof roleNames>
-}
-export interface McpPendingTaskItem {
-  taskId: string
-  target: string
-  model: string
-  modelName: string
-  role?: string
-  isolatedSubagent?: boolean
-  stepLabel?: string
-  status: 'pending' | 'claimed'
-  createdAt: number
-  claimedAt: number | null
-  claimedBy: string | null
-  timeoutSec: number
-  promptPreview: string
-  toolCount: number
 }
 export interface McpStatusSnapshot {
   keys: McpKeyItem[]
   sessions: McpSessionItem[]
-  workers: BridgeWorkerItem[]
-  pendingTasks: McpPendingTaskItem[]
-  externalTakeover: ExternalTakeoverConfig
-  hiddenModelId?: string
   endpointPath: string
-  bridgePath: string
-  bridgeScriptPath: string
 }
 export interface ModelEntry {
   id: string

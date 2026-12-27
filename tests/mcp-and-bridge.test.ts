@@ -116,6 +116,20 @@ test('MCP Key 生命周期、鉴权与全功能写作闭环', { timeout: 20000 }
   const listPrompts = await mcpPost(app, createdKey.key, { jsonrpc: '2.0', id: 4, method: 'prompts/list' }, init.sessionId)
   assert.equal(listPrompts.body.result.prompts.length, 3)
   assert.ok(listPrompts.body.result.prompts.some((p: any) => p.name === 'xuande-editorial-orchestrator'))
+  const assistant = await mcpPost(app, createdKey.key, {
+    jsonrpc: '2.0', id: 'assistant', method: 'prompts/get',
+    params: { name: 'xuande-writing-assistant', arguments: { bookId: 'selected-book' } },
+  }, init.sessionId)
+  const guide = assistant.body.result.messages[0].content.text
+  assert.match(guide, /selected-book/)
+  for (const instructions of [init.body.result.instructions, guide]) {
+    for (const tool of ['chat_with_chief', 'start_workflow', 'manage_workflow', 'get_role_brief', 'save_draft', 'manage_annotations']) {
+      assert.ok(instructions.includes(tool), `missing guidance for ${tool}`)
+      assert.ok(listTools.body.result.tools.some((t: { name: string }) => t.name === tool))
+    }
+    assert.match(instructions, /子 Agent/)
+    assert.doesNotMatch(instructions, /configure_external_takeover|model_task_wait/)
+  }
 
   // Full writing lifecycle over MCP
   const bookRes = await callTool(app, createdKey.key, init.sessionId, 'create_book', { title: '玄德长篇测试' })

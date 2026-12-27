@@ -2643,7 +2643,7 @@ export class Orchestrator {
       fail(409, '本章已归档正文为空，无法概括小纲或拆分分镜')
     }
     if (!this.settings.hasRoleModel('planner')) {
-      fail(400, '尚未为「策划」角色绑定模型，请先在设置中配置或开启外部 Agent 接管')
+      fail(400, '请先在「Agent 设置」中为「策划」绑定模型')
     }
 
     const activeGraphs = this.scheduler
@@ -3073,7 +3073,7 @@ export class Orchestrator {
       if (g.input.revision !== ch.revision) fail(409, '已有新版，本次归档已跳过')
       if (!ch.revision) fail(409, '本章尚未定稿，请先点击「确认本章完成」')
       if (!this.settings.hasRoleModel('archivist')) {
-        fail(400, '尚未为「归档」角色绑定模型，请先在设置中配置或开启外部 Agent 接管')
+        fail(400, '请先在「Agent 设置」中为「归档」绑定模型')
       }
       return this.startSilentArchive(book, ch.id, ch.revision)
     }

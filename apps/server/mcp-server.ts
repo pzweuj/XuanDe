@@ -1779,7 +1779,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
     {
       name: 'start_workflow',
       description:
-        '触发 XuanDe 内置 AI 编辑部 DAG 工作流：立项蓝图（blueprint_generate）、批量章纲（blueprint_outlines）、单章初稿闭环（draft_generate）、三路 AI 复审（review_annotations）、确认式改稿（revise_execute）、章节归档（archive_chapter）或归档反推小纲/分镜（archive_reverse_sync）。返回 graphId / jobId 供 get_workflow 追踪。',
+        '触发 XuanDe 内置 AI 编辑部 DAG 工作流：立项蓝图（blueprint_generate）、批量章纲（blueprint_outlines）、单章初稿闭环（draft_generate）、三路 AI 复审（review_annotations）、确认式改稿（revise_execute）、章节归档（archive_chapter）或归档反推小纲/分镜（archive_reverse_sync）。使用 manage_workflow(action="get", bookId, graphId) 追踪工作流。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2187,11 +2187,18 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
   ]
 }
 
+const MCP_INSTRUCTIONS = [
+  'XuanDe 长篇小说创作工作台。用 list_books、get_book 定位作品与章节，按作者意图选择执行方式。',
+  '调用内置 Agent 时，用 get_runtime_status 检查相关角色的模型绑定。用 chat_with_chief 与主编对话，或用 start_workflow 发起任务（如 review_annotations 复审），用 manage_workflow 跟踪进度。',
+  '使用你自己的模型时，调用 get_role_brief 获取各角色材料并自行创建独立子 Agent，无需在 XuanDe 配置模型。执笔子 Agent 必须无历史，仅传入 writer 返回的 systemPrompt 和 payload。用 save_draft 写回工作稿，用 manage_annotations 写回审稿批注。作者确认定稿后用 finalize_chapter(skipArchive=true)，再由 archivist 子 Agent 提取归档内容，用 commit_archive 提交。',
+  '以上两种方式都由你发起任务，无需更改 XuanDe 的执行设置。',
+].join('\n')
+
 const MCP_PROMPTS = [
   {
     name: 'xuande-editorial-orchestrator',
     description:
-      '【推荐·免配置模型】将外部 Agent 设为 XuanDe 总控主编，按玄德防剧透隔离纪律自行创建子 Agent（执笔/审稿/归档）完成全闭环长篇写作，无需在 XuanDe 中配置任何模型。',
+      '使用本地 Agent 自身的模型创建独立子 Agent，分工完成执笔、审稿与归档，无需在 XuanDe 中配置模型。',
     arguments: [
       { name: 'bookId', description: '可选：当前目标作品 ID', required: false },
       { name: 'chapterId', description: '可选：当前目标章节 ID', required: false },
@@ -2199,7 +2206,7 @@ const MCP_PROMPTS = [
   },
   {
     name: 'xuande-writing-assistant',
-    description: '引导外部 Agent 作为 XuanDe 写作搭档：读取作品设定、分镜与上下文，执行高质量写作、批注精修或编排内置编辑部。',
+    description: '通过本地 Agent 调用 XuanDe 内置主编与编辑部，或使用自身模型创建子 Agent 完成写作任务。',
     arguments: [
       { name: 'bookId', description: '可选：当前目标作品 ID', required: false },
       { name: 'chapterId', description: '可选：当前目标章节 ID', required: false },
@@ -2319,8 +2326,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               name: 'xuande',
               version: appVersion,
             },
-            instructions:
-              'XuanDe 长篇小说创作工作台 MCP 服务。推荐使用「原生子 Agent 编排」免配模型闭环：你作为主编/策划直接调用 get_role_brief 获取角色规范与防剧透脱敏材料包，自行拉起干净的子 Agent 充当执笔（writer）、并行审稿（continuity/editor）与归档（archivist），再通过 save_draft / manage_annotations / finalize_chapter / commit_archive 落盘；若用户希望从 XuanDe 网页端免配模型直接点按钮触发，可开启 configure_external_takeover 并配合本地桥接或 model_task_wait 接单。',
+            instructions: MCP_INSTRUCTIONS,
           },
         },
       }
@@ -2479,7 +2485,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               role: 'user',
               content: {
                 type: 'text',
-                text: `你正在通过 MCP 操控 XuanDe 长篇小说创作工作台。${hint}\n请遵循流程：1) 先用 get_book / get_writing_context / get_role_brief 读取文风、大纲、分镜、正史与人物设定；2) 起草正文优先拉起干净无历史的执笔子 Agent 并传入 get_role_brief(role="writer") 的脱敏材料包，再用 save_draft 写入或局部修稿；3) 审稿结果写入 manage_annotations，定稿后可用 commit_archive 完成归档闭环。`,
+                text: `${MCP_INSTRUCTIONS}\n${hint}`,
               },
             },
           ],

@@ -1,6 +1,6 @@
 # XuanDe
 
-单用户中文长篇小说创作工作台，核心协作模式为 **「作者担任总导演，AI 编辑部并行执行」**。作者掌控全书方向、章节分镜、修订拍板与定稿权；AI 负责分场编译、隔离执笔、多维审稿与正史资产归档。应用运行在单个 Docker 容器内，既支持配置 OpenAI 兼容网关调用云端或本地模型，也支持通过 **MCP（Streamable HTTP）** 免配置模型直接接入 Claude Code、Codex、Antigravity 等外部 Agent 与本地 CLI 桥接。
+单用户中文长篇小说创作工作台，核心协作模式为 **「作者担任总导演，AI 编辑部并行执行」**。作者掌控全书方向、章节分镜、修订拍板与定稿权；AI 负责分场编译、隔离执笔、多维审稿与正史资产归档。应用运行在单个 Docker 容器内，既支持配置 OpenAI 兼容网关调用云端或本地模型，也支持通过 **MCP（Streamable HTTP）** 接入 Claude Code、Codex、Antigravity 等本地 Agent。
 
 ---
 
@@ -118,34 +118,32 @@ docker compose pull && docker compose up -d
 
 1. **配置模型或直接接入外部 Agent**：
    - **传统 API 网关**：点击右上角「设置 → 模型设置」，新增网关（填写 Base URL、API Key、并发上限与默认协议 `Chat Completions` 或 `Responses`）与模型并测试；首个模型会自动绑定全部 7 个协作角色，可在「Agent 设置」按角色调整模型、思考强度与专属提示词。
-   - **免配置模型（MCP 外部 Agent）**：若你已有 Claude Code、Codex、Antigravity 等外部 Agent，可跳过模型设置，直接进入「设置 → MCP 接入」生成密钥连接，详见下方说明。
+   - **本地 Agent 接入**。在「设置 → MCP 接入」生成配置并连接客户端。可以调用已配置模型的内置 Agent，也可以让支持子 Agent 的客户端使用自身模型，跳过 XuanDe 的模型设置。
 2. **访问与数据卷**：默认仅绑定宿主机回环 `127.0.0.1:3000`，局域网访问可改为 `0.0.0.0:3000` 或宿主机局域网 IP；HTTPS 反向代理后需开启 `COOKIE_SECURE: "true"` 并关闭代理缓冲；也可用 `XUANDE_PASSWORD_FILE` 通过 Docker Secret 注入密码。所有作品手稿、SQLite 数据库与用于加密 API Key 的 `secrets/gateway.key` 均保存在 `/data` 卷中，备份或迁移时请完整保留该数据目录。
 
 ---
 
-## MCP 接入与外部 Agent 协作（免配置模型）
+## MCP 接入与本地 Agent 协作
 
-XuanDe 提供标准的 **MCP Streamable HTTP** 端点（`/mcp`，通过 `Authorization: Bearer <MCP_KEY>` 鉴权）与本地 WebSocket CLI 桥接（`/api/mcp/bridge`）。在「设置 → MCP 接入」生成专用 Key 后，可直接在 Claude Code、Codex、Antigravity 等客户端中连接 XuanDe，支持两种零模型配置工作方式：
+进入「设置 → MCP 接入」，选择 Claude Code、Codex 或 Antigravity / JSON，点击「生成密钥和配置」，将配置复制到客户端。已有密钥可直接填入配置模板。XuanDe 通过 Streamable HTTP 提供 `/mcp` 端点，使用 `Authorization: Bearer <MCP_KEY>` 鉴权。
 
-### 方式一：外部 Agent 原生多子 Agent 编排（推荐 · 零模型配置）
+接入一次即可按任务选择执行方式。直接在本地 Agent 的对话中说出作品、章节和要求即可。
 
-无需在 XuanDe 中配置任何网关或模型，直接把 XuanDe 作为**权威状态库 + 防剧透脱敏编译器 + 网页端审阅台**：
+### 调用 XuanDe 内置 Agent
 
-- **主编与策划（外部主 Agent）**：调用 `get_role_brief(role="planner")` 读取全书大纲、隐藏词条、人物私密背景、分镜 `secretNote` 与生效决议，编译脱敏分场单写入 `update_chapter`，跨章约束记入 `manage_decisions`。
-- **防剧透隔离执笔（独立子 Agent）**：逐场（或对无依赖平行场次并发）调用 `get_role_brief(role="writer", bookId, chapterId, sceneId)` 获取经 `sanitizer` 物理脱敏后的 `systemPrompt` 与 `payload`，由外部主 Agent **自行拉起全新无历史的独立子 Agent** 写正文，再通过 `save_draft`（支持全量写入与 `replaceQuote` 局部精准替换）落盘。
-- **并行双路审稿（并行子 Agent）**：分别调用 `get_role_brief(role="continuity")` 与 `get_role_brief(role="editor")` 并行拉起两个子 Agent 审稿，将问题通过 `manage_annotations` 写入网页端批注轨道供作者审阅拍板。
-- **定稿与归档闭环（独立归档子 Agent）**：调用 `finalize_chapter(skipArchive=true)` 落盘定稿，结合 `get_role_brief(role="archivist")` 抽取场景切片、原文引文正史与人物/词条增量后，调用 `commit_archive` 一次性校验落库、复用自动资产合并（过滤路人、别名归一、可撤销审计日志）并将章节标为 `archive = 'ready'`。
-- 内置 `xuande-editorial-orchestrator` MCP Prompt，在「MCP 接入」页可一键复制编排引导词直接粘贴给外部 Agent。
+> 请调用 XuanDe 内置编辑部复审第三章，只写批注，保留原稿。
 
-### 方式二：隐藏内置模型自动接管（网页端直接点按钮）
+本地 Agent 用 `get_runtime_status` 确认相关角色已绑定可用模型。它可以通过 `chat_with_chief` 与主编讨论，也可以用 `start_workflow` 启动写稿、复审或归档任务，再用 `manage_workflow` 查询进度。
 
-若你习惯在 XuanDe 网页端直接点击「生成初稿」「AI 复审」「主编对话」或「确认本章完成（静默归档）」，但不想手动维护一堆假网关与模型卡片：
+### 本地 Agent 自建子 Agent
 
-1. 在「设置 → MCP 接入」中将 **外部 Agent 接管模式** 设为 `兜底接管未配置角色（推荐）` 或 `接管全部 7 个角色`（也可在「Agent 设置」按单角色单独选用「外部 Agent 自动接管」）。
-2. XuanDe 会通过系统级隐藏模型（不占用「模型设置」列表）执行任务，并自动按优先级路由：**在线本地 CLI 桥接（`xuande-bridge.mjs`，支持 `claude` / `codex` / 本地 OpenAI 网关） → MCP Sampling → MCP 接单队列（`model_task_wait` / `model_task_submit`）**；每个任务会附带 `role` 与 `isolatedSubagent` 标记以便接单端维持防剧透隔离。
-3. 内置**防自调死锁保护**：若外部 Agent 在同一 MCP 会话中误触发指向无在线执行器队列的内置工作流，服务端会立即拦截并引导其改用 `get_role_brief` + 自建子 Agent 流程。
+> 请用你自己的模型创建两个独立子 Agent，分别审查第三章的情节连贯性和文风，把意见写回 XuanDe 的批注。
 
-> 若希望在关闭外部 Agent 对话窗口时也能在网页端自动调用本机 `claude` / `codex` CLI 或本地 OpenAI 网关，可在「MCP 接入」页下载零依赖脚本 `xuande-bridge.mjs`（需 Node.js >= 22）并在本机运行，上线后会被隐藏模型自动发现。若部署在反向代理后，请同时为 `/api/mcp/bridge` 开启 WebSocket 转发。
+客户端需支持创建独立子 Agent。XuanDe 提供角色规范、作品材料和结果存储，无需配置模型。支持 MCP 提示词的客户端可使用 `xuande-editorial-orchestrator` 获取完整流程。
+
+- 本地 Agent 通过 `get_role_brief` 获取各角色的材料。执笔时只把 `writer` 返回的脱敏 `systemPrompt` 和 `payload` 交给全新、无主会话历史的子 Agent，汇总正文后用 `save_draft` 保存。
+- 复审时由 `continuity` 和 `editor` 分别检查连续性和文风，通过 `manage_annotations` 写回批注。
+- 作者确认定稿后，调用 `finalize_chapter(skipArchive=true)`，再由 `archivist` 子 Agent 提取正史和资产，通过 `commit_archive` 归档。
 
 ---
 
@@ -155,7 +153,6 @@ XuanDe 提供标准的 **MCP Streamable HTTP** 端点（`/mcp`，通过 `Authori
 
 - **服务端（默认）** 由 XuanDe 服务进程连接模型。已有网关升级后保持此模式，适合需要在关闭网页后继续执行的任务。
 - **客户端（当前浏览器）** 由发起任务的标签页连接模型，适用于只有本机能访问的网关。服务端仍负责准备提示词、调度工具和处理流式结果。请保持标签页打开，刷新或断开连接会中断调用，不会自动改由服务端请求。
-- **本地 CLI 桥接 / MCP 外部 Agent** 可在网关中显式配置 `bridge://<标识>` / `mcp://<标识>`，或直接开启上方「隐藏内置模型自动接管」免配置使用。
 
 客户端模式需在每个浏览器中确认地址并保存网关。无需 API Key 时可留空。浏览器密钥明文保存在本站的 localStorage 中，退出登录后仍保留，请只在可信设备使用。切回服务端或删除网关会移除当前浏览器的密钥。原服务端密钥不会下发，地址不变时切回服务端可继续使用。更换 Base URL 后需重新填写密钥。迁移包保留请求发起方，不含客户端密钥。
 

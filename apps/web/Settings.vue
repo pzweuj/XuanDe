@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref, reactive, watch } from 'vue'
 import {
-  HIDDEN_EXTERNAL_MODEL_ID,
   api,
   roleNames,
   thinkingLevelNames,
@@ -104,29 +103,30 @@ const modelGroups = computed(() => {
   }
   return [...groups.values()].filter((g) => g.models.length > 0)
 })
-const selectedTakeoverReason = computed<'all' | 'pinned' | 'fallback' | null>(() => {
-  const tk = data.value.externalTakeover
-  if (!tk) return null
-  if (tk.mode === 'all') return 'all'
-  if (tk.roles?.includes(selected.value)) return 'pinned'
-  if (tk.mode === 'fallback' && !data.value.bindings[selected.value]) return 'fallback'
-  return null
-})
-const selectedRoleSelectValue = computed(() => {
-  if (selectedTakeoverReason.value) return HIDDEN_EXTERNAL_MODEL_ID
-  return data.value.bindings[selected.value] ?? ''
-})
 const selectedModel = computed(() => {
-  if (selectedTakeoverReason.value) return undefined
-  const mid = data.value.bindings[selected.value]
-  return mid ? data.value.models.find((m) => m.id === mid) : undefined
+  const { externalTakeover, bindings, models } = data.value
+  if (externalTakeover?.mode === 'all' || externalTakeover?.roles.includes(selected.value)) return
+  return models.find((m) => m.id === bindings[selected.value])
+})
+const usesExternalModel = computed(() => {
+  const { externalTakeover, bindings } = data.value
+  return !selectedModel.value && Boolean(
+    bindings[selected.value] || externalTakeover?.roles.includes(selected.value) ||
+    externalTakeover?.mode === 'all' || externalTakeover?.mode === 'fallback',
+  )
 })
 function modelOptionLabel(m: ModelEntry) {
   const gw = gatewayMap.value.get(m.gateway)?.name
   return gw ? `[${gw}] ${m.name} · ${m.model}` : `${m.name} · ${m.model}`
 }
 async function refresh() {
-  data.value = await api('/settings')
+  // Older installations may have external gateways. Keep their bindings intact, but
+  // only offer ordinary HTTP gateways in the web editors.
+  type StoredGateway = Omit<GatewayEntry, 'requestFrom'> & { requestFrom: GatewayEntry['requestFrom'] | 'mcp' | 'bridge' }
+  const settings = await api<Omit<typeof data.value, 'gateways'> & { gateways: StoredGateway[] }>('/settings')
+  const gateways = settings.gateways.filter((g): g is GatewayEntry => g.requestFrom === 'server' || g.requestFrom === 'client')
+  const ids = new Set(gateways.map((g) => g.id))
+  data.value = { ...settings, gateways, models: settings.models.filter((m) => ids.has(m.gateway)) }
   dataLoaded.value = true
   emit('changed', Boolean(data.value.modelReady ?? data.value.models.length > 0))
 }
@@ -258,7 +258,7 @@ async function onMigrationImported(result: ImportMigrationResult) {
       <div class="heading-group">
         <h1>{{ pageTitles[tab] }}</h1>
         <span class="count" v-if="data.agents && tab !== 'migration' && tab !== 'mcp'">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
-        <span class="count" v-else-if="tab === 'mcp'">Streamable HTTP · 外部 Agent 接单 · 本地 CLI 桥接</span>
+        <span class="count" v-else-if="tab === 'mcp'">Streamable HTTP</span>
         <span class="count" v-else-if="tab === 'migration'">完整书库 · 章节归档状态 · 可选配置</span>
       </div>
       <div class="actions">
@@ -305,12 +305,12 @@ async function onMigrationImported(result: ImportMigrationResult) {
         <UiIcon name="layers" />
         <div>
           <strong>尚未配置可用 AI 模型</strong>
-          <p>可在「模型设置」新增 API 网关与模型，或在「MCP 接入」开启外部 Agent 免配置接管（直接使用隐藏内置路由）。</p>
+          <p>使用内置 Agent 可前往「模型设置」。若用本地 Agent 自建子 Agent，连接 MCP 即可跳过模型配置。</p>
         </div>
       </div>
       <div class="actions">
         <button type="button" @click="emit('switchTab', 'mcp')">
-          <UiIcon name="compass" />外部 Agent 接管
+          <UiIcon name="compass" />MCP 接入
         </button>
         <button type="button" class="primary" @click="emit('switchTab', 'models')">
           前往模型设置<UiIcon name="arrow-right" />
@@ -366,30 +366,14 @@ async function onMigrationImported(result: ImportMigrationResult) {
           <header class="card-head"><h3>执行配置</h3><p>选择此角色使用的模型与思考强度；角色系统提示词对应 Pi 的项目级 <code>AGENTS.md</code>，衔接在模型 <code>APPEND_SYSTEM.md</code> 之后。</p></header>
           <div class="card-fields">
             <label>角色使用的模型
-              <select id="role-model" :aria-label="roleNames[selected]" :value="selectedRoleSelectValue"
+              <select id="role-model" :aria-label="roleNames[selected]" :value="selectedModel?.id ?? ''"
                 :disabled="data.externalTakeover?.mode === 'all'" @change="bind(selected, $event)">
-                <option v-if="!selectedRoleSelectValue" value="">尚未绑定模型</option>
-                <optgroup label="外部 Agent（免配置隐藏模型）">
-                  <option :value="HIDDEN_EXTERNAL_MODEL_ID">
-                    外部 Agent 自动接管（目标：{{ data.externalTakeover?.target || 'default' }} · 本地桥接 / MCP）
-                  </option>
-                </optgroup>
+                <option v-if="!selectedModel" value="" disabled>{{ usesExternalModel ? '沿用已有外部模型' : '尚未绑定模型' }}</option>
                 <optgroup v-for="group in modelGroups" :key="group.id" :label="group.name">
                   <option v-for="m in group.models" :key="m.id" :value="m.id">{{ modelOptionLabel(m) }}</option>
                 </optgroup>
               </select>
-              <span v-if="selectedTakeoverReason" class="field-hint">
-                <template v-if="selectedTakeoverReason === 'all'">
-                  当前已在「MCP 接入」开启<strong>全局接管全部角色</strong>，执行时自动经由隐藏外部路由分发至本地 CLI 桥接或 MCP Agent（不占用「模型设置」列表）。
-                </template>
-                <template v-else-if="selectedTakeoverReason === 'fallback'">
-                  当前角色未绑定常规模型，已按「MCP 接入」的<strong>兜底接管</strong>策略自动交由外部 Agent 隐藏模型执行。
-                </template>
-                <template v-else>
-                  已将本角色单独指定为<strong>外部 Agent 免配置隐藏模型</strong>（自动优先路由至本地 CLI 桥接 → MCP Sampling → MCP 接单队列）。
-                </template>
-              </span>
-              <span v-else-if="selectedModel" class="field-hint">
+              <span v-if="selectedModel" class="field-hint">
                 所属网关：{{ gatewayMap.get(selectedModel.gateway)?.name ?? '未知网关' }}<template v-if="selectedModel.maxTokens"> · 输出上限 {{ selectedModel.maxTokens.toLocaleString() }} tok</template><template v-if="selectedModel.prompt?.trim()"> · 已启用模型 <code>APPEND_SYSTEM.md</code>（{{ selectedModel.prompt.trim().length }} 字）</template><template v-else> · 未配置模型 <code>APPEND_SYSTEM.md</code></template>
               </span>
             </label>
@@ -417,12 +401,7 @@ async function onMigrationImported(result: ImportMigrationResult) {
         <button @click="$el.querySelector('#role-prompt').focus()">系统提示词</button>
       </nav>
     </div>
-    <McpSettings
-      v-if="tab === 'mcp'"
-      @notice="emit('notice', $event)"
-      @changed="refresh"
-      @switch-tab="emit('switchTab', $event)"
-    />
+    <McpSettings v-if="tab === 'mcp'" @notice="emit('notice', $event)" />
     <MigrationPanel
       v-if="tab === 'migration'"
       @notice="emit('notice', $event)"

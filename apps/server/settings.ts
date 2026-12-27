@@ -605,7 +605,7 @@ export class Settings {
     if (takeover.mode === 'fallback') {
       return this.hiddenExternalModelConfig(takeover.target)
     }
-    fail(400, '请先在模型设置里配置网关和模型，或在「MCP 接入」开启外部 Agent 接管')
+    fail(400, '请先在「模型设置」中配置网关和模型')
   }
   resolve(mid: string): ModelConfig {
     if (mid === HIDDEN_EXTERNAL_MODEL_ID) {
