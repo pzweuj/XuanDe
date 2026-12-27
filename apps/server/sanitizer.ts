@@ -245,6 +245,30 @@ function stripForbiddenKeysDeep(
           .map((item) => stripForbiddenKeysDeep(item, secretSnippets, stats))
         continue
       }
+      if (k === 'styleReferences' && Array.isArray(v)) {
+        out[k] = v
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => {
+            const labelRes =
+              typeof item.label === 'string'
+                ? sanitizeTextForWriter(item.label, secretSnippets)
+                : { value: '', strippedCount: 0, warnings: [] }
+            const focusRes =
+              typeof item.focus === 'string'
+                ? sanitizeTextForWriter(item.focus, secretSnippets)
+                : { value: '', strippedCount: 0, warnings: [] }
+            stats.strippedCount += labelRes.strippedCount + focusRes.strippedCount
+            stats.warnings.push(...labelRes.warnings, ...focusRes.warnings)
+            return {
+              label: labelRes.value || '外部写作参考范例（仅学写法，非本书剧情）',
+              focus: focusRes.value || '综合参照其文笔语感、句式节奏与描写密度',
+              // Preserve external reference prose excerpt verbatim so current-book secret snippets never corrupt it
+              excerpt: typeof item.excerpt === 'string' ? item.excerpt : '',
+            }
+          })
+          .filter((item) => item.excerpt.trim().length > 0)
+        continue
+      }
       // Preserve draft / selection / previousExcerpt verbatim (already written prose)
       if (k === 'draft' || k === 'selection' || k === 'previousExcerpt' || k === 'contextBefore' || k === 'contextAfter') {
         out[k] = v

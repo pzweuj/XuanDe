@@ -70,6 +70,34 @@ export const loreSchema = z.object({
 })
 export type LoreProfile = z.infer<typeof loreSchema>
 
+export const STYLE_FOCUS_PRESETS = [
+  { key: 'prose', label: '文笔语感', prompt: '参照其行文语感、句式长短与节奏韵律' },
+  { key: 'dialogue', label: '对白拉扯', prompt: '参照其对白交锋、潜台词、停顿与留白' },
+  { key: 'action', label: '动作节奏', prompt: '参照其动作调度、短句推进与紧张感控制' },
+  { key: 'atmosphere', label: '环境氛围', prompt: '参照其感官白描、环境渲染与情绪渗透' },
+  { key: 'psychology', label: '心理克制', prompt: '参照其克制的心理表达，以动作细节代替直白心理说明' },
+  { key: 'pacing', label: '叙事推进', prompt: '参照其场景切入、信息释放节奏与收束力度' },
+] as const
+
+export type StyleFocusPresetKey = (typeof STYLE_FOCUS_PRESETS)[number]['key']
+
+export const styleReferencesModeSchema = z.enum(['inherit', 'custom', 'none'])
+export type StyleReferencesMode = z.infer<typeof styleReferencesModeSchema>
+
+export const styleReferenceSchema = z.object({
+  bookId: uid,
+  chapterId: uid,
+  bookTitle: z.string().max(240).optional().default(''),
+  chapterTitle: z.string().max(240).optional().default(''),
+  focusTags: z.array(z.string().trim().min(1).max(40)).max(6).default([]),
+  customFocus: z.string().trim().max(300).default(''),
+  excerptStart: z.number().int().nonnegative().optional(),
+  excerptEnd: z.number().int().positive().optional(),
+})
+export type StyleReference = z.infer<typeof styleReferenceSchema>
+
+export const styleReferenceListSchema = z.array(styleReferenceSchema).max(5)
+
 export const storyboardBeatSchema = z.object({
   id: z.string().trim().min(1).max(64).default(() => 'beat_' + id().slice(0, 8)),
   title: z.string().trim().min(1).max(240),
@@ -83,6 +111,8 @@ export type StoryboardBeat = z.infer<typeof storyboardBeatSchema>
 export const chapterStoryboardSchema = z.object({
   chapterIntent: z.string().max(12000).default(''),
   storyboards: z.array(storyboardBeatSchema).max(60).default([]),
+  styleReferencesMode: styleReferencesModeSchema.default('inherit'),
+  styleReferences: styleReferenceListSchema.default([]),
   updatedAt: z.number().int().default(() => Date.now()),
 })
 export type ChapterStoryboard = z.infer<typeof chapterStoryboardSchema>

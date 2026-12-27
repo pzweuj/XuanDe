@@ -5,8 +5,11 @@ import {
   apiGetDedup,
   type AnnotationItem,
   type RevisionPlanResult,
+  type StyleReference,
+  type StyleReferencesMode,
   type WorkflowGraph,
 } from './client'
+import StyleRefBar from './StyleRefBar.vue'
 import UiIcon from './UiIcon.vue'
 import WorkflowTraceCard from './WorkflowTraceCard.vue'
 
@@ -18,6 +21,7 @@ const props = defineProps<{
   draftVersion: string
   activeAnnotationId?: string
   pendingRevision?: WorkflowGraph | null
+  inheritedStyleReferences?: StyleReference[]
   paperTheme?: 'paper' | 'sepia' | 'night'
   readonly?: boolean
 }>()
@@ -85,6 +89,16 @@ const planning = ref(false)
 const executing = ref(false)
 const reviewing = ref(false)
 const extraInstruction = ref('')
+const revStyleMode = ref<StyleReferencesMode>('inherit')
+const revStyleRefs = ref<StyleReference[]>([])
+
+function onRevStyleRefUpdate(payload: { mode: StyleReferencesMode; refs: StyleReference[] }) {
+  revStyleMode.value = payload.mode
+  revStyleRefs.value = payload.refs.map((r) => ({
+    ...r,
+    focusTags: [...(r.focusTags || [])],
+  }))
+}
 
 function onMobileMediaChange(e: MediaQueryListEvent) {
   isMobile.value = e.matches
@@ -219,6 +233,8 @@ watch(
     confirmingDeleteId.value = ''
     mutationSeq.clear()
     pendingIds.value = {}
+    revStyleMode.value = 'inherit'
+    revStyleRefs.value = []
     void refresh(true)
     void syncActiveGraph()
   },
@@ -674,14 +690,20 @@ async function executeRevision(mode: 'local' | 'chapter' | 'auto_plan') {
   errorMsg.value = ''
   statusMsg.value = ''
   try {
+    const body: Record<string, unknown> = {
+      mode,
+      annotationIds: queuedAnnotations.value.map((a) => a.id),
+      instruction: extraInstruction.value.trim(),
+    }
+    if (revStyleMode.value === 'none') {
+      body.styleReferences = []
+    } else if (revStyleMode.value === 'custom') {
+      body.styleReferences = revStyleRefs.value
+    }
     const res = await api<{ graphId: string }>(
       `/books/${props.bookId}/chapters/${props.chapterId}/revise/execute`,
       'POST',
-      {
-        mode,
-        annotationIds: queuedAnnotations.value.map((a) => a.id),
-        instruction: extraInstruction.value.trim(),
-      },
+      body,
     )
     activeGraphId.value = res.graphId
     emit('graphDispatched', res.graphId)
@@ -1362,6 +1384,18 @@ function onGraphFailed(g: WorkflowGraph) {
               <UiIcon name="spark" />确认按建议执行
             </button>
           </div>
+
+          <StyleRefBar
+            placement="revision"
+            :book-id="bookId"
+            :chapter-id="chapterId"
+            :inherited-refs="inheritedStyleReferences || []"
+            :mode="revStyleMode"
+            :custom-refs="revStyleRefs"
+            :readonly="readonly || executing"
+            :paper-theme="paperTheme"
+            @update="onRevStyleRefUpdate"
+          />
 
           <input
             v-model="extraInstruction"

@@ -228,6 +228,53 @@ export interface Scene {
   beatIds?: string[]
   dependsOn?: string[]
 }
+export const STYLE_FOCUS_PRESETS = [
+  { key: 'prose', label: '文笔语感', desc: '句式长短与行文韵律' },
+  { key: 'dialogue', label: '对白拉扯', desc: '潜台词、停顿与交锋感' },
+  { key: 'action', label: '动作节奏', desc: '动作调度与短句推进' },
+  { key: 'atmosphere', label: '环境氛围', desc: '感官白描与情绪渲染' },
+  { key: 'psychology', label: '心理克制', desc: '以动作细节代心理说明' },
+  { key: 'pacing', label: '叙事推进', desc: '场景切入与信息释放节奏' },
+] as const
+
+export type StyleReferencesMode = 'inherit' | 'custom' | 'none'
+
+export interface StyleReference {
+  bookId: string
+  chapterId: string
+  bookTitle?: string
+  chapterTitle?: string
+  focusTags: string[]
+  customFocus: string
+  excerptStart?: number
+  excerptEnd?: number
+}
+
+export interface ReferenceChapterItem {
+  id: string
+  title: string
+  volume: string
+  wordCount: number
+  source: 'revision' | 'draft' | 'empty'
+}
+
+export interface ReferenceBookChapters {
+  id: string
+  title: string
+  chapters: ReferenceChapterItem[]
+}
+
+export interface ReferenceChapterPreview {
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  volume: string
+  source: 'revision' | 'draft' | 'empty'
+  wordCount: number
+  text: string
+}
+
 export interface StoryboardBeat {
   id: string
   title: string
@@ -239,6 +286,8 @@ export interface StoryboardBeat {
 export interface ChapterStoryboard {
   chapterIntent: string
   storyboards: StoryboardBeat[]
+  styleReferencesMode?: StyleReferencesMode
+  styleReferences?: StyleReference[]
   updatedAt: number
 }
 export interface AssetMeta {
@@ -278,6 +327,7 @@ export interface BookMeta {
   locked?: boolean
   lastChapterId?: string
   lastChapterAt?: number
+  styleReferences?: StyleReference[]
 }
 export interface WordBudget {
   target: number

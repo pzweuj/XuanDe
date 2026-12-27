@@ -25,6 +25,7 @@ import {
   material,
   resolveArchiveSegments,
   resolveChapterWordBudget,
+  resolveStyleReferences,
   SINGLE_PASS_ARCHIVE_MAX_CHARS,
   splitArchiveUnitInHalf,
   splitReviewChunks,
@@ -32,6 +33,7 @@ import {
   verifyFacts,
   type ArchivePart,
   type PreloadedMaterialContext,
+  type ReferenceChapterResolver,
 } from './context.js'
 import {
   buildArchiveBundleTool,
@@ -79,6 +81,7 @@ import {
   proposalItemSchema,
   scenesSchema,
   storyboardBeatSchema,
+  styleReferenceListSchema,
   type AnnotationRecord,
   type ChapterStoryboard,
   type ChiefMessageRecord,
@@ -86,6 +89,7 @@ import {
   type RecordFact,
   type Scene,
   type StoryboardBeat,
+  type StyleReference,
 } from './story.js'
 import { fail, hash, id, jsonResult, label, runParallelFailFast, transaction, uid } from './util.js'
 
@@ -229,6 +233,7 @@ export class Orchestrator {
     readonly scheduler: WorkflowScheduler,
     readonly blueprint: BlueprintService,
     readonly registry?: AgentRegistry,
+    readonly resolveReferenceChapter?: ReferenceChapterResolver,
   ) {}
 
   private async invokeRole<T = string>(
@@ -543,6 +548,7 @@ export class Orchestrator {
     scenes: Scene[],
     signal: AbortSignal,
     ctx?: NodeContext,
+    styleReferenceHints?: string[],
   ): Promise<z.infer<typeof reviewReportSchema>> {
     const chunks = splitReviewChunks(text)
     const isChunked = chunks.length > 1
@@ -586,6 +592,9 @@ export class Orchestrator {
       if (role === 'editor' && chapterWordBudget) {
         payload.chapterWordBudget = chapterWordBudget
         payload.actualWords = actualWords
+      }
+      if (role === 'editor' && styleReferenceHints?.length) {
+        payload.styleReferenceHints = styleReferenceHints
       }
       if (isChunked) {
         payload.chunk = { index: chunk.index + 1, total: chunk.total }
@@ -707,7 +716,12 @@ export class Orchestrator {
   private buildDraftPipelineSpec(
     book: Book,
     cid: string,
-    opts: { instruction?: string; reuseExistingScenes?: boolean; applyToDraft?: boolean } = {},
+    opts: {
+      instruction?: string
+      reuseExistingScenes?: boolean
+      applyToDraft?: boolean
+      styleReferences?: StyleReference[]
+    } = {},
   ): WorkflowGraphSpec {
     book.sync()
     const ch = book.chapter(cid)
@@ -717,6 +731,19 @@ export class Orchestrator {
     const secrets = collectBookSecrets(book, cid)
     const applyToDraft = opts.applyToDraft ?? true
     const initialDraft = book.draft(ch)
+    const resolvedRefs = resolveStyleReferences(
+      book,
+      cid,
+      opts.styleReferences,
+      this.resolveReferenceChapter,
+    )
+    const localResolvedRefs = resolveStyleReferences(
+      book,
+      cid,
+      opts.styleReferences,
+      this.resolveReferenceChapter,
+      { maxTotalChars: 3600, maxPerItemChars: 1800 },
+    )
 
     const resolveScenesFromCtx = (results: ReadonlyMap<string, Record<string, unknown>>): Scene[] => {
       const planned = results.get('plan_scenes')?.scenes
@@ -831,6 +858,9 @@ export class Orchestrator {
           if (Array.isArray(intelCanon.decisions) && intelCanon.decisions.length) {
             payload.decisions = intelCanon.decisions
           }
+          if (resolvedRefs.focusHints.length) {
+            payload.styleReferenceHints = resolvedRefs.focusHints
+          }
 
           const { data: rawPlan } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
             ctx,
@@ -874,6 +904,7 @@ export class Orchestrator {
             canonical: buildAliasMap(cards),
             chapterBudget: resolveChapterWordBudget(book, cid),
             tolerancePct: book.bookMeta().chapterWordTolerance ?? 20,
+            ...(resolvedRefs.writerItems.length ? { styleReferences: resolvedRefs.writerItems } : {}),
           }
 
           const sceneIds = new Set(compiledScenes.map((s) => s.id))
@@ -1095,6 +1126,7 @@ export class Orchestrator {
             compiledScenes,
             ctx.signal,
             ctx,
+            resolvedRefs.focusHints,
           )
           return {
             count: issues.length,
@@ -1274,6 +1306,9 @@ export class Orchestrator {
                     cid,
                     'writer',
                     {
+                      ...(localResolvedRefs.writerItems.length
+                        ? { styleReferences: localResolvedRefs.writerItems }
+                        : {}),
                       selection: blk.originalText,
                       contextBefore: blk.contextBefore,
                       contextAfter: blk.contextAfter,
@@ -1338,6 +1373,7 @@ export class Orchestrator {
               edit: i.edit,
             })),
             cleanInstruction,
+            resolvedRefs.writerItems,
           )
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
@@ -1394,6 +1430,7 @@ export class Orchestrator {
             compiledScenes,
             ctx.signal,
             ctx,
+            resolvedRefs.focusHints,
           )
           return { count: issues.length, issues }
         },
@@ -1537,6 +1574,7 @@ export class Orchestrator {
         instruction: opts.instruction ?? '',
         reuseExistingScenes: Boolean(opts.reuseExistingScenes),
         applyToDraft,
+        ...(opts.styleReferences !== undefined ? { styleReferences: opts.styleReferences } : {}),
       },
       nodes,
       onComplete: (results) => {
@@ -1557,6 +1595,7 @@ export class Orchestrator {
           beforeWords: wordCount(String(delivery.baseText ?? '')),
           afterWords: delivery.wordCount,
           sceneCount: scenesRes.length,
+          ...(resolvedRefs.summary.length ? { styleReferences: resolvedRefs.summary } : {}),
           text: finalDraft,
           baseText: delivery.baseText ?? '',
         }
@@ -1567,7 +1606,12 @@ export class Orchestrator {
   startDraftPipeline(
     book: Book,
     cid: string,
-    opts: { instruction?: string; reuseExistingScenes?: boolean; applyToDraft?: boolean } = {},
+    opts: {
+      instruction?: string
+      reuseExistingScenes?: boolean
+      applyToDraft?: boolean
+      styleReferences?: StyleReference[]
+    } = {},
   ): { graphId: string; done: Promise<void> } {
     this.assertNoRunningChapterGraph(book, cid, ['draft_generate'])
     const spec = this.buildDraftPipelineSpec(book, cid, opts)
@@ -1759,6 +1803,7 @@ export class Orchestrator {
       mode: 'local' | 'chapter' | 'auto_plan'
       annotationIds?: string[]
       instruction?: string
+      styleReferences?: StyleReference[]
     },
   ): WorkflowGraphSpec {
     book.sync(cid)
@@ -1780,6 +1825,15 @@ export class Orchestrator {
     const scenes: Scene[] = JSON.parse(ch.scenes)
     const days = book.sceneDays(cid, scenes)
     const appliedIds = selected.map((a) => a.id)
+    const resolvedRefs = resolveStyleReferences(
+      book,
+      cid,
+      opts.styleReferences,
+      this.resolveReferenceChapter,
+      effectiveMode === 'local'
+        ? { maxTotalChars: 3600, maxPerItemChars: 1800 }
+        : { maxTotalChars: 9000, maxPerItemChars: 4000 },
+    )
 
     if (effectiveMode === 'local') {
       const { blocks, unanchored } = mergeAnnotationSpans(baseText, selected)
@@ -1823,6 +1877,7 @@ export class Orchestrator {
           const payload: Record<string, unknown> = {
             ...(localChars.length ? { characters: localChars } : {}),
             ...(scenes.length ? { povHint: scenes[0].pov } : {}),
+            ...(resolvedRefs.writerItems.length ? { styleReferences: resolvedRefs.writerItems } : {}),
             selection: blk.originalText,
             contextBefore: blk.contextBefore,
             contextAfter: blk.contextAfter,
@@ -1878,6 +1933,7 @@ export class Orchestrator {
             appliedAnnotationIds: appliedIds,
             beforeWords: wordCount(baseText),
             afterWords: wordCount(finalText),
+            ...(resolvedRefs.summary.length ? { styleReferences: resolvedRefs.summary } : {}),
           }
         },
       }
@@ -1886,7 +1942,12 @@ export class Orchestrator {
         kind: 'revise_local',
         chapter: cid,
         chapterWriteLock: cid,
-        input: { mode: 'local', annotationIds: appliedIds, instruction },
+        input: {
+          mode: 'local',
+          annotationIds: appliedIds,
+          instruction,
+          ...(opts.styleReferences !== undefined ? { styleReferences: opts.styleReferences } : {}),
+        },
         nodes: [...blockNodes, stitchNode],
         onComplete: (results) => results.get('stitch_local') ?? {},
       }
@@ -1941,6 +2002,7 @@ export class Orchestrator {
             baseText,
             issues,
             combinedInstruction,
+            resolvedRefs.writerItems,
           )
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
@@ -1954,6 +2016,7 @@ export class Orchestrator {
             appliedAnnotationIds: appliedIds,
             beforeWords: wordCount(baseText),
             afterWords: wordCount(text),
+            ...(resolvedRefs.summary.length ? { styleReferences: resolvedRefs.summary } : {}),
           }
         },
       },
@@ -1963,7 +2026,12 @@ export class Orchestrator {
       kind: 'revise_chapter',
       chapter: cid,
       chapterWriteLock: cid,
-      input: { mode: 'chapter', annotationIds: appliedIds, instruction },
+      input: {
+        mode: 'chapter',
+        annotationIds: appliedIds,
+        instruction,
+        ...(opts.styleReferences !== undefined ? { styleReferences: opts.styleReferences } : {}),
+      },
       nodes,
       onComplete: (results) => results.get('chapter_rewrite') ?? {},
     }
@@ -1976,6 +2044,7 @@ export class Orchestrator {
       mode: 'local' | 'chapter' | 'auto_plan'
       annotationIds?: string[]
       instruction?: string
+      styleReferences?: StyleReference[]
     },
   ): { graphId: string; done: Promise<void> } {
     this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter', 'length_adjust'])
@@ -1986,7 +2055,11 @@ export class Orchestrator {
   private buildLengthAdjustSpec(
     book: Book,
     cid: string,
-    opts: { mode?: 'auto' | 'expand' | 'condense'; instruction?: string } = {},
+    opts: {
+      mode?: 'auto' | 'expand' | 'condense'
+      instruction?: string
+      styleReferences?: StyleReference[]
+    } = {},
   ): WorkflowGraphSpec {
     book.sync(cid)
     const ch = book.chapter(cid)
@@ -2014,6 +2087,12 @@ export class Orchestrator {
     const storyboard = book.storyboard(cid)
     const instruction = (opts.instruction ?? '').trim()
     const modeLabel = effectiveMode === 'expand' ? '一键扩写' : '一键精简'
+    const resolvedRefs = resolveStyleReferences(
+      book,
+      cid,
+      opts.styleReferences,
+      this.resolveReferenceChapter,
+    )
 
     const nodes: WorkflowNodeSpec[] = [
       {
@@ -2049,6 +2128,7 @@ export class Orchestrator {
             beforeWords,
             effectiveMode,
             combinedInstruction,
+            resolvedRefs.writerItems,
           )
           const { text } = await this.invokeRole(book, cid, 'writer', payload, ctx.signal, {
             ctx,
@@ -2067,6 +2147,7 @@ export class Orchestrator {
             min: budget.min,
             max: budget.max,
             inRange: afterWords >= budget.min && afterWords <= budget.max,
+            ...(resolvedRefs.summary.length ? { styleReferences: resolvedRefs.summary } : {}),
           }
         },
       },
@@ -2076,7 +2157,11 @@ export class Orchestrator {
       kind: 'length_adjust',
       chapter: cid,
       chapterWriteLock: cid,
-      input: { mode: effectiveMode, instruction },
+      input: {
+        mode: effectiveMode,
+        instruction,
+        ...(opts.styleReferences !== undefined ? { styleReferences: opts.styleReferences } : {}),
+      },
       nodes,
       onComplete: (results) => results.get('length_adjust') ?? {},
     }
@@ -2085,7 +2170,11 @@ export class Orchestrator {
   startLengthAdjust(
     book: Book,
     cid: string,
-    opts: { mode?: 'auto' | 'expand' | 'condense'; instruction?: string } = {},
+    opts: {
+      mode?: 'auto' | 'expand' | 'condense'
+      instruction?: string
+      styleReferences?: StyleReference[]
+    } = {},
   ): { graphId: string; done: Promise<void> } {
     this.assertNoRunningChapterGraph(book, cid, ['revise_local', 'revise_chapter', 'length_adjust'])
     const spec = this.buildLengthAdjustSpec(book, cid, opts)
@@ -3191,11 +3280,18 @@ export class Orchestrator {
     if (g.kind === 'annotations_review') {
       return this.startReviewAnnotations(book, ch.id)
     }
+    const savedStyleRefs = Array.isArray(g.input?.styleReferences)
+      ? (() => {
+          const parsed = styleReferenceListSchema.safeParse(g.input.styleReferences)
+          return parsed.success ? parsed.data : undefined
+        })()
+      : undefined
     if (g.kind === 'draft_generate') {
       const spec = this.buildDraftPipelineSpec(book, ch.id, {
         instruction: String(g.input?.instruction ?? ''),
         reuseExistingScenes: Boolean(g.input?.reuseExistingScenes),
         applyToDraft: g.input?.applyToDraft !== false,
+        styleReferences: savedStyleRefs,
       })
       const hasDoneNodes = g.nodes.some((n) => n.status === 'done')
       return hasDoneNodes
@@ -3211,6 +3307,7 @@ export class Orchestrator {
         mode,
         annotationIds,
         instruction: String(g.input?.instruction ?? ''),
+        styleReferences: savedStyleRefs,
       })
       const sameNodeKeys =
         g.kind === 'revise_local' &&
@@ -3227,6 +3324,7 @@ export class Orchestrator {
       return this.startLengthAdjust(book, ch.id, {
         mode,
         instruction: String(g.input?.instruction ?? ''),
+        styleReferences: savedStyleRefs,
       })
     }
     if (

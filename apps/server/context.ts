@@ -2,11 +2,13 @@ import { wordCount, type Book } from './storage.js'
 import {
   buildAliasMap,
   filterFacts,
+  STYLE_FOCUS_PRESETS,
   type CharacterProfile,
   type Fact,
   type LoreProfile,
   type RecordFact,
   type Scene,
+  type StyleReference,
 } from './story.js'
 import { fail, hash } from './util.js'
 
@@ -419,6 +421,225 @@ export function buildChiefPayload(
   return payload
 }
 
+export interface ResolvedReferenceChapter {
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  volume: string
+  source: 'revision' | 'draft'
+  text: string
+}
+
+export type ReferenceChapterResolver = (
+  bookId: string,
+  chapterId: string,
+) => ResolvedReferenceChapter | null
+
+export interface WriterStyleReferenceItem {
+  label: string
+  focus: string
+  excerpt: string
+}
+
+export interface StyleReferenceSummaryItem {
+  bookId: string
+  bookTitle: string
+  chapterId: string
+  chapterTitle: string
+  source: 'revision' | 'draft'
+  chars: number
+  truncated: boolean
+  focusTags: string[]
+  customFocus: string
+  excerptStart?: number
+  excerptEnd?: number
+}
+
+export interface ResolvedStyleReferences {
+  writerItems: WriterStyleReferenceItem[]
+  focusHints: string[]
+  summary: StyleReferenceSummaryItem[]
+  missing: Array<{ bookId: string; chapterId: string; bookTitle: string; chapterTitle: string }>
+}
+
+const STYLE_FOCUS_MAP = new Map<string, { label: string; prompt: string }>(
+  STYLE_FOCUS_PRESETS.flatMap((p) => [
+    [p.key, { label: p.label, prompt: p.prompt }],
+    [p.label, { label: p.label, prompt: p.prompt }],
+  ]),
+)
+
+function trimExcerptOnBoundary(text: string, maxChars: number): { text: string; truncated: boolean } {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return { text: clean, truncated: false }
+  const slice = clean.slice(0, maxChars)
+  const minKeep = Math.floor(maxChars * 0.6)
+  const lastBreak = Math.max(
+    slice.lastIndexOf('\n\n'),
+    slice.lastIndexOf('\n'),
+    slice.lastIndexOf('。'),
+    slice.lastIndexOf('！'),
+    slice.lastIndexOf('？'),
+  )
+  const cut = lastBreak >= minKeep ? slice.slice(0, lastBreak + 1).trimEnd() : slice.trimEnd()
+  return { text: cut + '\n……（节选止）', truncated: true }
+}
+
+export function formatStyleReferenceFocus(focusTags: string[], customFocus: string): {
+  focus: string
+  shortLabel: string
+} {
+  const prompts: string[] = []
+  const labels: string[] = []
+  for (const rawTag of focusTags ?? []) {
+    const tag = rawTag.trim()
+    if (!tag) continue
+    const preset = STYLE_FOCUS_MAP.get(tag)
+    if (preset) {
+      if (!prompts.includes(preset.prompt)) prompts.push(preset.prompt)
+      if (!labels.includes(preset.label)) labels.push(preset.label)
+    } else {
+      if (!prompts.includes(tag)) prompts.push(tag)
+      if (!labels.includes(tag)) labels.push(tag)
+    }
+  }
+  const custom = (customFocus ?? '').trim()
+  if (custom) {
+    prompts.push(custom)
+    labels.push(custom.slice(0, 24))
+  }
+  if (!prompts.length) {
+    return {
+      focus: '综合参照其文笔语感、句式节奏、描写密度与对白质感',
+      shortLabel: '综合文风',
+    }
+  }
+  return {
+    focus: prompts.join('；'),
+    shortLabel: labels.join(' · '),
+  }
+}
+
+export function resolveEffectiveStyleRefConfigs(
+  book: Book,
+  cid?: string,
+  overrideRefs?: StyleReference[],
+): StyleReference[] {
+  if (overrideRefs !== undefined) return overrideRefs
+  if (cid) {
+    try {
+      const sb = book.storyboard(cid)
+      if (sb.styleReferencesMode === 'none') return []
+      if (sb.styleReferencesMode === 'custom') return sb.styleReferences ?? []
+    } catch {
+      // fall through to book defaults
+    }
+  }
+  return book.bookMeta().styleReferences ?? []
+}
+
+export function resolveStyleReferences(
+  book: Book,
+  cid: string | undefined,
+  overrideRefs: StyleReference[] | undefined,
+  resolver?: ReferenceChapterResolver,
+  opts: { maxTotalChars?: number; maxPerItemChars?: number } = {},
+): ResolvedStyleReferences {
+  const configs = resolveEffectiveStyleRefConfigs(book, cid, overrideRefs)
+  if (!configs.length) {
+    return { writerItems: [], focusHints: [], summary: [], missing: [] }
+  }
+
+  const maxTotalChars = opts.maxTotalChars ?? 9000
+  const maxPerItemChars = opts.maxPerItemChars ?? 4000
+  const fallbackResolver: ReferenceChapterResolver = (bid, chId) => {
+    if (bid !== book.bookId) return null
+    try {
+      book.sync(chId)
+      const ch = book.chapter(chId)
+      const text = ch.revision ? book.revision(ch.revision) : book.draft(ch).text
+      if (!text.trim()) return null
+      return {
+        bookId: book.bookId,
+        bookTitle: book.title,
+        chapterId: ch.id,
+        chapterTitle: ch.title,
+        volume: ch.volume,
+        source: ch.revision ? 'revision' : 'draft',
+        text,
+      }
+    } catch {
+      return null
+    }
+  }
+  const readRef = resolver ?? fallbackResolver
+
+  const seen = new Set<string>()
+  const writerItems: WriterStyleReferenceItem[] = []
+  const focusHints: string[] = []
+  const summary: StyleReferenceSummaryItem[] = []
+  const missing: ResolvedStyleReferences['missing'] = []
+
+  let remainingBudget = maxTotalChars
+  for (const cfg of configs.slice(0, 5)) {
+    const dedupeKey = `${cfg.bookId}:${cfg.chapterId}:${cfg.excerptStart ?? ''}:${cfg.excerptEnd ?? ''}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    if (remainingBudget < 200) break
+
+    const loaded = readRef(cfg.bookId, cfg.chapterId)
+    if (!loaded || !loaded.text.trim()) {
+      missing.push({
+        bookId: cfg.bookId,
+        chapterId: cfg.chapterId,
+        bookTitle: cfg.bookTitle || '',
+        chapterTitle: cfg.chapterTitle || '',
+      })
+      continue
+    }
+
+    let rawExcerpt = loaded.text
+    if (
+      typeof cfg.excerptStart === 'number' &&
+      typeof cfg.excerptEnd === 'number' &&
+      cfg.excerptEnd > cfg.excerptStart &&
+      cfg.excerptStart < loaded.text.length
+    ) {
+      const sliced = loaded.text.slice(cfg.excerptStart, Math.min(loaded.text.length, cfg.excerptEnd)).trim()
+      if (sliced) rawExcerpt = sliced
+    }
+
+    const itemBudget = Math.min(maxPerItemChars, remainingBudget)
+    const trimmed = trimExcerptOnBoundary(rawExcerpt, itemBudget)
+    remainingBudget -= trimmed.text.length
+
+    const { focus, shortLabel } = formatStyleReferenceFocus(cfg.focusTags, cfg.customFocus)
+    const idx = writerItems.length + 1
+    writerItems.push({
+      label: `外部写作参考范例 #${idx}（仅学写法，非本书剧情）`,
+      focus,
+      excerpt: trimmed.text,
+    })
+    focusHints.push(`参考范例 #${idx}（${shortLabel}）：${focus}`)
+    summary.push({
+      bookId: loaded.bookId,
+      bookTitle: loaded.bookTitle,
+      chapterId: loaded.chapterId,
+      chapterTitle: loaded.chapterTitle,
+      source: loaded.source,
+      chars: trimmed.text.length,
+      truncated: trimmed.truncated,
+      focusTags: cfg.focusTags ?? [],
+      customFocus: cfg.customFocus ?? '',
+      ...(cfg.excerptStart !== undefined ? { excerptStart: cfg.excerptStart } : {}),
+      ...(cfg.excerptEnd !== undefined ? { excerptEnd: cfg.excerptEnd } : {}),
+    })
+  }
+
+  return { writerItems, focusHints, summary, missing }
+}
+
 export interface PreloadedMaterialContext {
   records?: ReturnType<Book['facts']>
   cards?: ReturnType<Book['characters']>
@@ -426,6 +647,7 @@ export interface PreloadedMaterialContext {
   canonical?: Map<string, string>
   chapterBudget?: WordBudget | null
   tolerancePct?: number
+  styleReferences?: WriterStyleReferenceItem[]
 }
 
 export function material(
@@ -525,12 +747,14 @@ export function material(
   }
   if (characters.length) pack.characters = characters
   if (lore.length) pack.lore = lore
+  if (preloaded?.styleReferences?.length) pack.styleReferences = preloaded.styleReferences
   if (previousExcerpt.trim()) pack.previousExcerpt = previousExcerpt.trim()
   return pack as {
     scene: { pov: string; time: string; goal: string; characters: string[]; visible: string[] }
     facts: ReturnType<typeof filterFacts>
     characters?: Record<string, unknown>[]
     lore?: { title: string; category: string; summary: string }[]
+    styleReferences?: WriterStyleReferenceItem[]
     previousExcerpt?: string
   }
 }
@@ -632,6 +856,7 @@ export function buildRevisionPayload(
   sourceText: string,
   issues: ReviseIssueInput[],
   instruction = '',
+  styleReferences: WriterStyleReferenceItem[] = [],
 ) {
   const ch = book.chapter(cid)
   const chapterWordBudget = resolveChapterWordBudget(book, cid)
@@ -683,6 +908,7 @@ export function buildRevisionPayload(
   if (sceneMaterials.length) payload.scenes = sceneMaterials
   if (charMap.size) payload.characters = [...charMap.values()]
   if (loreMap.size) payload.lore = [...loreMap.values()]
+  if (styleReferences.length) payload.styleReferences = styleReferences
   payload.draft = sourceText
   if (chapterWordBudget) {
     payload.chapterWordBudget = {
@@ -714,6 +940,7 @@ export function buildLengthAdjustPayload(
   actualWords: number,
   mode: 'expand' | 'condense',
   instruction = '',
+  styleReferences: WriterStyleReferenceItem[] = [],
 ) {
   const ch = book.chapter(cid)
   const { sceneMaterials, charMap, loreMap, usedSources } = collectIsolatedChapterContext(
@@ -740,6 +967,7 @@ export function buildLengthAdjustPayload(
   if (sceneMaterials.length) payload.scenes = sceneMaterials
   if (charMap.size) payload.characters = [...charMap.values()]
   if (loreMap.size) payload.lore = [...loreMap.values()]
+  if (styleReferences.length) payload.styleReferences = styleReferences
   payload.draft = sourceText
   payload.lengthAdjust = {
     mode,

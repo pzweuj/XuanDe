@@ -12,7 +12,9 @@ import {
   markConflictingFactsPending,
   material,
   resolveArchiveSegments,
+  resolveStyleReferences,
   verifyFacts,
+  type ReferenceChapterResolver,
 } from './context.js'
 import type { ExternalModelHub } from './external-models.js'
 import { archiveReverseSyncTargetSchema, type Orchestrator } from './orchestrator.js'
@@ -39,6 +41,7 @@ import {
   parseCombinedArchiveAnswer,
   scenesSchema,
   storyboardBeatSchema,
+  styleReferenceListSchema,
   type Scene,
 } from './story.js'
 import { APP_VERSION, atomic, fail, hash, id, label, prose, transaction, uid } from './util.js'
@@ -777,6 +780,11 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             default: 'scene',
             description: '可选（role=writer）：执笔模式（scene 分场起草 / local 局部改写 / chapter 整章重写 / length 定幅扩精）',
           },
+          styleReferences: {
+            type: 'array',
+            description:
+              '可选（role=writer）：临时覆盖跨书写作参考章节列表 [{bookId, chapterId, focusTags?, customFocus?, excerptStart?, excerptEnd?}]；省略则自动沿用本章或全书默认参考。',
+          },
         },
         required: ['role'],
       },
@@ -842,6 +850,39 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             if (!ch) fail(400, '获取执笔（writer）材料包时请提供 chapterId 或 chapterTitle')
             const details = b.details(ch.id)
             const secrets = collectBookSecrets(b, ch.id)
+            const overrideRefs =
+              args.styleReferences !== undefined
+                ? styleReferenceListSchema.parse(args.styleReferences)
+                : undefined
+            const refResolver: ReferenceChapterResolver = (bid, chId) => {
+              try {
+                const tb = library.get(bid)
+                tb.sync(chId)
+                const tc = tb.chapter(chId)
+                const txt = tc.revision ? tb.revision(tc.revision) : tb.draft(tc).text
+                if (!txt.trim()) return null
+                return {
+                  bookId: tb.bookId,
+                  bookTitle: tb.title,
+                  chapterId: tc.id,
+                  chapterTitle: tc.title,
+                  volume: tc.volume,
+                  source: tc.revision ? 'revision' : 'draft',
+                  text: txt,
+                }
+              } catch {
+                return null
+              }
+            }
+            const resolvedRefs = resolveStyleReferences(
+              b,
+              ch.id,
+              overrideRefs,
+              refResolver,
+              writerMode === 'local'
+                ? { maxTotalChars: 3600, maxPerItemChars: 1800 }
+                : { maxTotalChars: 9000, maxPerItemChars: 4000 },
+            )
             if (typeof args.sceneId === 'string' && args.sceneId.trim()) {
               const idx = details.scenes.findIndex((s) => s.id === args.sceneId)
               if (idx < 0) fail(404, '指定场景不存在')
@@ -853,6 +894,9 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
                 [],
                 '',
                 details.scenes.length,
+                resolvedRefs.writerItems.length
+                  ? { styleReferences: resolvedRefs.writerItems }
+                  : undefined,
               )
               const san = sanitizeWriterPayload(rawMat as Record<string, unknown>, secrets)
               payload = san.value
@@ -866,6 +910,9 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
                   targetWords: ch.targetWords ?? b.bookMeta().chapterTargetWords ?? null,
                 },
                 writerMode,
+                ...(resolvedRefs.writerItems.length
+                  ? { styleReferences: resolvedRefs.writerItems }
+                  : {}),
                 scenes: details.scenes,
                 draft: details.draft.text,
                 openAnnotations: listReconciledAnnotations(b, ch.id)
@@ -1802,7 +1849,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           params: {
             type: 'object',
             description:
-              '工作流参数：draft_generate({instruction,reuseExistingScenes,applyToDraft})；revise_execute({mode,annotationIds,instruction})；blueprint_generate({masterOutline,targetVolumes,targetChapters,chapterTargetWords})；blueprint_outlines({volumeName,chapterIds,instruction,overwriteExisting})；archive_reverse_sync({target})。',
+              '工作流参数：draft_generate({instruction,reuseExistingScenes,applyToDraft,styleReferences})；revise_execute({mode,annotationIds,instruction,styleReferences})；blueprint_generate({masterOutline,targetVolumes,targetChapters,chapterTargetWords})；blueprint_outlines({volumeName,chapterIds,instruction,overwriteExisting})；archive_reverse_sync({target})。',
           },
         },
         required: ['bookId', 'kind'],
@@ -1831,12 +1878,17 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           typeof args.chapterTitle === 'string' ? args.chapterTitle : undefined,
         )
         b.touchChapter(ch.id)
+        const parsedStyleRefs =
+          p.styleReferences !== undefined
+            ? styleReferenceListSchema.parse(p.styleReferences)
+            : undefined
         if (kind === 'draft_generate') {
           assertNoExternalDeadlock(['planner', 'writer'], ctx)
           return orchestrator.startDraftPipeline(b, ch.id, {
             instruction: typeof p.instruction === 'string' ? p.instruction : undefined,
             reuseExistingScenes: typeof p.reuseExistingScenes === 'boolean' ? p.reuseExistingScenes : undefined,
             applyToDraft: typeof p.applyToDraft === 'boolean' ? p.applyToDraft : undefined,
+            styleReferences: parsedStyleRefs,
           })
         }
         if (kind === 'review_annotations') {
@@ -1849,6 +1901,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             mode: (p.mode as 'local' | 'chapter' | 'auto_plan') ?? 'auto_plan',
             annotationIds: Array.isArray(p.annotationIds) ? p.annotationIds.map(String) : undefined,
             instruction: typeof p.instruction === 'string' ? p.instruction : undefined,
+            styleReferences: parsedStyleRefs,
           })
         }
         if (kind === 'archive_chapter') {

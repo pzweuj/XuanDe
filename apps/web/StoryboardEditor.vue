@@ -9,8 +9,11 @@ import {
   type ChapterStoryboard,
   type Scene,
   type StoryboardBeat,
+  type StyleReference,
+  type StyleReferencesMode,
   type WorkflowGraph,
 } from './client'
+import StyleRefBar from './StyleRefBar.vue'
 import UiIcon from './UiIcon.vue'
 
 type ReverseSyncTarget = 'outline' | 'storyboard'
@@ -24,9 +27,11 @@ const props = defineProps<{
   archiving?: boolean
   outline: string
   storyboard?: ChapterStoryboard
+  bookStyleReferences?: StyleReference[]
   scenes: Scene[]
   generating?: boolean
   readonly?: boolean
+  paperTheme?: 'paper' | 'sepia' | 'night'
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +49,15 @@ const outlineSaving = ref(false)
 
 const chapterIntent = ref(props.storyboard?.chapterIntent || '')
 const beats = ref<StoryboardBeat[]>((props.storyboard?.storyboards || []).map((b) => ({ ...b })))
+const styleReferencesMode = ref<StyleReferencesMode>(
+  props.storyboard?.styleReferencesMode || 'inherit',
+)
+const styleReferences = ref<StyleReference[]>(
+  (props.storyboard?.styleReferences || []).map((r) => ({
+    ...r,
+    focusTags: [...(r.focusTags || [])],
+  })),
+)
 const saving = ref(false)
 const dirty = ref(false)
 const statusMsg = ref('')
@@ -220,6 +234,11 @@ async function refreshStoryboardFromServer() {
   )
   chapterIntent.value = sb.chapterIntent || ''
   beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
+  styleReferencesMode.value = sb.styleReferencesMode || 'inherit'
+  styleReferences.value = (sb.styleReferences || []).map((r) => ({
+    ...r,
+    focusTags: [...(r.focusTags || [])],
+  }))
   dirty.value = false
   emit('saved', sb)
 }
@@ -322,6 +341,11 @@ async function loadChapterData(softReload = false) {
     if (!softReload || (!dirty.value && !storyboardSyncRunning.value)) {
       chapterIntent.value = sb.chapterIntent || ''
       beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
+      styleReferencesMode.value = sb.styleReferencesMode || 'inherit'
+      styleReferences.value = (sb.styleReferences || []).map((r) => ({
+        ...r,
+        focusTags: [...(r.focusTags || [])],
+      }))
       dirty.value = false
     }
     if (!softReload || (!outlineDirty.value && !outlineSyncRunning.value)) {
@@ -467,6 +491,8 @@ async function saveStoryboard(silent = false, keepalive = false) {
       {
         chapterIntent: chapterIntent.value,
         storyboards: cleanedBeats,
+        styleReferencesMode: styleReferencesMode.value,
+        styleReferences: styleReferences.value,
       },
       { keepalive },
     )
@@ -474,6 +500,11 @@ async function saveStoryboard(silent = false, keepalive = false) {
       beats.value = saved.storyboards.map((b) => ({ ...b }))
       statusMsg.value = '导演分镜已保存'
     }
+    styleReferencesMode.value = saved.styleReferencesMode || 'inherit'
+    styleReferences.value = (saved.styleReferences || []).map((r) => ({
+      ...r,
+      focusTags: [...(r.focusTags || [])],
+    }))
     dirty.value = false
     emit('saved', saved)
   } catch (e: any) {
@@ -560,6 +591,16 @@ async function cancelSyncGraph(graph: WorkflowGraph | null) {
   } finally {
     cancellingGraphId.value = ''
   }
+}
+
+async function onStyleRefUpdate(payload: { mode: StyleReferencesMode; refs: StyleReference[] }) {
+  styleReferencesMode.value = payload.mode
+  styleReferences.value = payload.refs.map((r) => ({
+    ...r,
+    focusTags: [...(r.focusTags || [])],
+  }))
+  dirty.value = true
+  await saveStoryboard(true)
 }
 
 async function saveAllAndGenerate() {
@@ -835,6 +876,19 @@ async function saveAllAndGenerate() {
             </div>
           </article>
         </div>
+
+        <StyleRefBar
+          v-if="!readonly || (bookStyleReferences?.length || styleReferences.length)"
+          placement="chapter"
+          :book-id="bookId"
+          :chapter-id="chapterId"
+          :inherited-refs="bookStyleReferences || []"
+          :mode="styleReferencesMode"
+          :custom-refs="styleReferences"
+          :readonly="readonly || generating || storyboardSyncRunning"
+          :paper-theme="paperTheme"
+          @update="onStyleRefUpdate"
+        />
 
         <footer v-if="!readonly" class="v2-sb-cta-bar">
           <div class="v2-sb-cta-hint">

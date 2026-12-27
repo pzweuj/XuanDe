@@ -8,6 +8,7 @@ import {
   loreSchema,
   mergeCharacterCustomFields,
   normalizeProposalData,
+  styleReferenceListSchema,
   type AnnotationRecord,
   type AnnotationSource,
   type AnnotationStatus,
@@ -21,6 +22,7 @@ import {
   type LoreProfile,
   type RecordFact,
   type Scene,
+  type StyleReference,
 } from './story.js'
 
 export function wordCount(text: string) {
@@ -384,6 +386,7 @@ export class Book {
     locked: boolean
     lastChapterId: string
     lastChapterAt: number
+    styleReferences: StyleReference[]
   } {
     const rows = this.db.prepare('SELECT key,value FROM book_meta').all() as {
       key: string
@@ -393,6 +396,14 @@ export class Book {
     const rawTol = Number(map.chapterWordTolerance)
     const chapterWordTolerance =
       Number.isFinite(rawTol) && rawTol >= 5 && rawTol <= 50 ? Math.round(rawTol) : 20
+    let styleReferences: StyleReference[] = []
+    if (map.styleReferences) {
+      try {
+        styleReferences = styleReferenceListSchema.parse(JSON.parse(map.styleReferences))
+      } catch {
+        styleReferences = []
+      }
+    }
     return {
       synopsis: map.synopsis ?? '',
       genre: map.genre ?? '',
@@ -402,6 +413,7 @@ export class Book {
       locked: map.locked === '1',
       lastChapterId: map.lastChapterId ?? '',
       lastChapterAt: Number(map.lastChapterAt || 0) || 0,
+      styleReferences,
     }
   }
   touchChapter(cid: string, at = Date.now()) {
@@ -420,6 +432,7 @@ export class Book {
     chapterTargetWords?: number
     chapterWordTolerance?: number
     locked?: boolean
+    styleReferences?: StyleReference[]
   }) {
     transaction(this.db, () => {
       if (input.synopsis !== undefined)
@@ -445,6 +458,12 @@ export class Book {
         this.db
           .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
           .run('locked', input.locked ? '1' : '0')
+      if (input.styleReferences !== undefined) {
+        const clean = styleReferenceListSchema.parse(input.styleReferences)
+        this.db
+          .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
+          .run('styleReferences', JSON.stringify(clean))
+      }
     })
     return this.bookMeta()
   }
@@ -2247,18 +2266,34 @@ export class Book {
   storyboard(cid: string): ChapterStoryboard {
     this.chapter(cid)
     const raw = read(this.storyboardPath(cid))
-    if (!raw) return { chapterIntent: '', storyboards: [], updatedAt: 0 }
+    if (!raw)
+      return {
+        chapterIntent: '',
+        storyboards: [],
+        styleReferencesMode: 'inherit',
+        styleReferences: [],
+        updatedAt: 0,
+      }
     try {
       return chapterStoryboardSchema.parse(JSON.parse(raw))
     } catch {
-      return { chapterIntent: '', storyboards: [], updatedAt: 0 }
+      return {
+        chapterIntent: '',
+        storyboards: [],
+        styleReferencesMode: 'inherit',
+        styleReferences: [],
+        updatedAt: 0,
+      }
     }
   }
   saveStoryboard(cid: string, input: Partial<ChapterStoryboard>): ChapterStoryboard {
     this.chapter(cid)
+    const existing = this.storyboard(cid)
     const parsed = chapterStoryboardSchema.parse({
-      chapterIntent: input.chapterIntent ?? '',
-      storyboards: input.storyboards ?? [],
+      chapterIntent: input.chapterIntent ?? existing.chapterIntent,
+      storyboards: input.storyboards ?? existing.storyboards,
+      styleReferencesMode: input.styleReferencesMode ?? existing.styleReferencesMode,
+      styleReferences: input.styleReferences ?? existing.styleReferences,
       updatedAt: Date.now(),
     })
     atomic(this.storyboardPath(cid), JSON.stringify(parsed, null, 2))

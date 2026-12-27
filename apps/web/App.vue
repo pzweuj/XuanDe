@@ -31,9 +31,12 @@ import {
   type Draft,
   type LoreEntry,
   type Notes,
+  type StyleReference,
+  type StyleReferencesMode,
   type WorkflowGraph,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import StyleRefBar from './StyleRefBar.vue'
 import Assistant from './Assistant.vue'
 import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
@@ -2349,6 +2352,37 @@ async function discardPendingRevision(targetGraph?: WorkflowGraph | null) {
   }
 }
 
+async function saveBookStyleReferences(payload: {
+  mode: StyleReferencesMode
+  refs: StyleReference[]
+}) {
+  if (!book.value || bookLocked.value) return
+  try {
+    const res = await api<{ styleReferences: StyleReference[]; meta: Book['meta'] }>(
+      `/books/${book.value.id}/style-references`,
+      'PUT',
+      { styleReferences: payload.refs },
+    )
+    if (book.value) {
+      book.value.meta = { ...book.value.meta, ...res.meta, styleReferences: res.styleReferences }
+    }
+    notice(
+      res.styleReferences.length
+        ? `已保存全书默认写作参考（${res.styleReferences.length} 篇）`
+        : '已清空全书默认写作参考',
+    )
+  } catch (e) {
+    caught(e)
+  }
+}
+
+const effectiveChapterStyleRefs = computed<StyleReference[]>(() => {
+  const sb = detail.value?.storyboard
+  if (sb?.styleReferencesMode === 'none') return []
+  if (sb?.styleReferencesMode === 'custom') return sb.styleReferences ?? []
+  return book.value?.meta?.styleReferences ?? []
+})
+
 async function startV2DraftGenerate(instruction = '') {
   if (!book.value || !detail.value || draftGenerating.value || bookLocked.value) return
   draftGenerating.value = true
@@ -3965,9 +3999,11 @@ function archiveRange() {
             :archiving="currentChapterArchiving"
             :outline="detail.outline"
             :storyboard="detail.storyboard"
+            :book-style-references="book.meta?.styleReferences ?? []"
             :scenes="detail.scenes"
             :generating="draftGenerating"
             :readonly="bookLocked"
+            :paper-theme="paperTheme"
             @saved="(sb) => { if (detail) detail.storyboard = sb }"
             @outline-saved="(val) => { if (detail) detail.outline = val }"
             @generate-draft="startV2DraftGenerate"
@@ -4204,6 +4240,7 @@ function archiveRange() {
               :draft-version="detail.draft.version"
               :active-annotation-id="activeAnnotationId"
               :pending-revision="pendingRevisionGraph"
+              :inherited-style-references="effectiveChapterStyleRefs"
               :paper-theme="paperTheme"
               :readonly="bookLocked"
               @locate="locateAnnotationQuote"
@@ -4602,6 +4639,15 @@ function archiveRange() {
                 {{ countWords(formNotes[noteTab as keyof Notes]).toLocaleString() }} 字
                 <span v-if="!bookLocked && notesChanged"> · 有未保存修改</span>
               </small>
+              <StyleRefBar
+                v-if="noteTab === 'style' && book"
+                placement="book"
+                :book-id="book.id"
+                :custom-refs="book.meta?.styleReferences ?? []"
+                :readonly="bookLocked"
+                :paper-theme="paperTheme"
+                @update="saveBookStyleReferences"
+              />
             </div>
           </div>
 

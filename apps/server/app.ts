@@ -11,7 +11,7 @@ import { brotliCompress, brotliCompressSync, constants as zlibConstants, gzip, g
 const brotliCompressAsync = promisify(brotliCompress)
 const gzipAsync = promisify(gzip)
 import { z, ZodError } from 'zod'
-import { Library, type Book } from './storage.js'
+import { Library, wordCount, type Book } from './storage.js'
 import {
   HIDDEN_EXTERNAL_MODEL_ID,
   Settings,
@@ -45,7 +45,7 @@ import {
 } from './migration.js'
 import { generate, systemText } from './runtime-pi.js'
 import { instructions } from './role-prompts.js'
-import { material, sourceStamp } from './context.js'
+import { material, sourceStamp, type ReferenceChapterResolver } from './context.js'
 import {
   annotationStatuses,
   chapterStoryboardSchema,
@@ -58,6 +58,7 @@ import {
   loreSchema,
   manualFactSchema,
   scenesSchema,
+  styleReferenceListSchema,
 } from './story.js'
 import { atomic, closeDb, fail, hash, id, label, prose, transaction, uid } from './util.js'
 
@@ -90,7 +91,33 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     agentRegistry = new AgentRegistry(settings, scheduler),
     jobs = new Jobs(settings, scheduler, agentRegistry),
     blueprint = new BlueprintService(settings, scheduler, agentRegistry),
-    orchestrator = new Orchestrator(settings, scheduler, blueprint, agentRegistry),
+    resolveReferenceChapter: ReferenceChapterResolver = (bid, chId) => {
+      try {
+        const targetBook = library.get(bid)
+        targetBook.sync(chId)
+        const ch = targetBook.chapter(chId)
+        const text = ch.revision ? targetBook.revision(ch.revision) : targetBook.draft(ch).text
+        if (!text.trim()) return null
+        return {
+          bookId: targetBook.bookId,
+          bookTitle: targetBook.title,
+          chapterId: ch.id,
+          chapterTitle: ch.title,
+          volume: ch.volume,
+          source: ch.revision ? 'revision' : 'draft',
+          text,
+        }
+      } catch {
+        return null
+      }
+    },
+    orchestrator = new Orchestrator(
+      settings,
+      scheduler,
+      blueprint,
+      agentRegistry,
+      resolveReferenceChapter,
+    ),
     organizer = new AssetOrganizer(settings, agentRegistry, { gatewayPool: scheduler.gatewayPool })
   const activeSseClosers = new Set<() => void>()
   settings.attachExternalHub(externalHub)
@@ -511,6 +538,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
           .refine((n) => n === 0 || (n >= 200 && n <= 50000), '单章基准字数需为 0（不限）或 200–50000')
           .optional(),
         chapterWordTolerance: z.number().int().min(5).max(50).optional(),
+        styleReferences: styleReferenceListSchema.optional(),
       })
       .parse(r.body)
     if (v.title !== undefined) b.rename(v.title)
@@ -520,8 +548,50 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       targetWords: v.targetWords,
       chapterTargetWords: v.chapterTargetWords,
       chapterWordTolerance: v.chapterWordTolerance,
+      styleReferences: v.styleReferences,
     })
     return { id: b.bookId, title: b.title, meta }
+  })
+  app.put(bp + '/style-references', async (r) => {
+    const b = book(r)
+    const { styleReferences } = z
+      .object({ styleReferences: styleReferenceListSchema })
+      .parse(r.body ?? {})
+    const meta = b.saveBookMeta({ styleReferences })
+    return { styleReferences: meta.styleReferences, meta }
+  })
+  app.get(bp + '/reference-chapters', async (r) => {
+    const b = book(r)
+    b.sync()
+    const summaries = b.chapterSummaries()
+    return {
+      id: b.bookId,
+      title: b.title,
+      chapters: summaries.map((c) => ({
+        id: c.id,
+        title: c.title,
+        volume: c.volume,
+        wordCount: c.wordCount,
+        source: c.revision ? 'revision' : c.wordCount > 0 ? 'draft' : 'empty',
+      })),
+    }
+  })
+  app.get(cp + '/reference-preview', async (r) => {
+    const b = book(r)
+    const chId = cid(r)
+    b.sync(chId)
+    const ch = b.chapter(chId)
+    const text = ch.revision ? b.revision(ch.revision) : b.draft(ch).text
+    return {
+      bookId: b.bookId,
+      bookTitle: b.title,
+      chapterId: ch.id,
+      chapterTitle: ch.title,
+      volume: ch.volume,
+      source: ch.revision ? 'revision' : text.trim() ? 'draft' : 'empty',
+      wordCount: wordCount(text),
+      text,
+    }
   })
   app.put(bp + '/lock', async (r) => {
     const b = book(r)
@@ -1210,6 +1280,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         instruction: z.string().max(12000).optional(),
         reuseExistingScenes: z.boolean().optional(),
         applyToDraft: z.boolean().optional(),
+        styleReferences: styleReferenceListSchema.optional(),
       })
       .parse(r.body ?? {})
     const { graphId } = orchestrator.startDraftPipeline(b, chId, body)
@@ -1354,6 +1425,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         mode: z.enum(['local', 'chapter', 'auto_plan']).default('auto_plan'),
         annotationIds: z.array(uid).max(200).optional(),
         instruction: z.string().max(12000).optional(),
+        styleReferences: styleReferenceListSchema.optional(),
       })
       .parse(r.body ?? {})
     const b = book(r), chId = cid(r)
@@ -1366,6 +1438,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       .object({
         mode: z.enum(['auto', 'expand', 'condense']).default('auto'),
         instruction: z.string().max(4000).optional(),
+        styleReferences: styleReferenceListSchema.optional(),
       })
       .parse(r.body ?? {})
     const b = book(r), chId = cid(r)
