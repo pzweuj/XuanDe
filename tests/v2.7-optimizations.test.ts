@@ -15,7 +15,7 @@ import { Library } from '../apps/server/storage.js'
 import { buildApp } from '../apps/server/app.js'
 
 test('v2.7.0 version & util.ts: APP_VERSION、jsonResult 容错与防截断误提取', () => {
-  assert.equal(APP_VERSION, '3.0.1')
+  assert.equal(APP_VERSION, '3.0.2')
 
   // Unclosed <think> followed by JSON should still parse cleanly
   assert.deepEqual(
