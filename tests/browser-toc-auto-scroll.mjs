@@ -154,6 +154,28 @@ try {
   await waitFrames(mobilePage, 4)
   const vis5 = await getTocVisibility(mobilePage, ch70)
   assert.ok(vis5.ok && vis5.scrollTop > 0, `Mobile first TOC drawer open failed: ${JSON.stringify(vis5)}`)
+  const mobileLayerCheck = await mobilePage.evaluate(() => {
+    const nav = document.querySelector('.app-nav')
+    const backdrop = document.querySelector('.mobile-nav-backdrop')
+    const tools = document.querySelector('.editor-tools-host')
+    if (!nav || !backdrop || !tools) return { ok: false, reason: 'missing elements' }
+    const navRect = nav.getBoundingClientRect()
+    const toolsRect = tools.getBoundingClientRect()
+    const y = Math.round((toolsRect.top + toolsRect.bottom) / 2)
+    const navHit = document.elementFromPoint(Math.round(navRect.left + 20), y)
+    const backdropX = Math.round(Math.min(window.innerWidth - 10, navRect.right + 20))
+    const backdropHit = document.elementFromPoint(backdropX, y)
+    return {
+      ok: Boolean(navHit && nav.contains(navHit) && backdropHit === backdrop),
+      navHitTag: navHit?.tagName,
+      navHitClass: String(navHit?.className ?? ''),
+      backdropHitClass: String(backdropHit?.className ?? ''),
+    }
+  })
+  assert.ok(
+    mobileLayerCheck.ok,
+    `Mobile TOC drawer/backdrop should stack above writing toolbar: ${JSON.stringify(mobileLayerCheck)}`,
+  )
 
   // Mobile switch to ch50, close drawer, open via hamburger button -> locates ch50
   await mobilePage.goto(`${url}/?book=${book.bookId}&view=manuscript&chapter=${ch50}`)

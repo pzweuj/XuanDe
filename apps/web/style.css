@@ -1959,7 +1959,7 @@ small,
     bottom: 12px;
     width: min(420px, calc(100vw - 24px));
     height: auto;
-    z-index: 60;
+    z-index: 30;
     box-shadow: 0 18px 48px rgba(15, 23, 42, 0.24);
   }
 }
@@ -2242,7 +2242,7 @@ summary {
     left: 50%;
     bottom: calc(44px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
-    z-index: 20;
+    z-index: 50;
     margin: 0;
     max-width: min(88vw, 360px);
     padding: 6px 14px;
@@ -2265,7 +2265,7 @@ summary {
     display: block;
     position: fixed;
     inset: calc(40px + env(safe-area-inset-top, 0px)) 0 0 0;
-    z-index: 4;
+    z-index: 40;
     background: var(--backdrop);
     backdrop-filter: blur(1px);
   }
@@ -2275,7 +2275,7 @@ summary {
     top: calc(40px + env(safe-area-inset-top, 0px));
     bottom: 0;
     left: 0;
-    z-index: 5;
+    z-index: 45;
     background: var(--bg);
     width: min(282px, 86vw);
     border-right: 1px solid var(--line);

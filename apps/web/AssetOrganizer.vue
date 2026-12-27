@@ -1145,7 +1145,7 @@ async function applyPlan() {
 .org-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 60;
   background: var(--backdrop);
   backdrop-filter: blur(2px);
   display: grid;
