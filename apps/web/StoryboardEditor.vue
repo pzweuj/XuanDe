@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
   apiGetDedup,
@@ -46,6 +46,9 @@ const outlineText = ref(props.outline || '')
 const outlineVersion = ref('')
 const outlineDirty = ref(false)
 const outlineSaving = ref(false)
+const outlineInputRef = ref<HTMLTextAreaElement | null>(null)
+let lastAutoOutlineHeight: number | null = null
+let manualOutlineHeight = false
 
 const chapterIntent = ref(props.storyboard?.chapterIntent || '')
 const beats = ref<StoryboardBeat[]>((props.storyboard?.storyboards || []).map((b) => ({ ...b })))
@@ -153,6 +156,43 @@ const storyboardLiveText = computed(() =>
   ),
 )
 
+function syncOutlineHeight(forceReset = false) {
+  const el = outlineInputRef.value
+  if (!el) return
+  if (forceReset) {
+    manualOutlineHeight = false
+    lastAutoOutlineHeight = null
+    el.style.height = ''
+  } else if (
+    lastAutoOutlineHeight !== null &&
+    el.style.height &&
+    Math.abs(el.offsetHeight - lastAutoOutlineHeight) > 6
+  ) {
+    manualOutlineHeight = true
+  }
+  if (manualOutlineHeight) return
+
+  const style = window.getComputedStyle(el)
+  const minH = Number.parseFloat(style.minHeight) || 280
+  const maxH = Number.parseFloat(style.maxHeight) || Number.POSITIVE_INFINITY
+  const borderY =
+    (Number.parseFloat(style.borderTopWidth) || 0) +
+    (Number.parseFloat(style.borderBottomWidth) || 0)
+  el.style.height = 'auto'
+  const desired = Math.ceil(el.scrollHeight + borderY)
+  const clamped = Math.max(minH, Math.min(maxH, desired))
+  el.style.height = `${clamped}px`
+  lastAutoOutlineHeight = el.offsetHeight
+}
+
+function scheduleOutlineResize(forceReset = false) {
+  void nextTick(() => syncOutlineHeight(forceReset))
+}
+
+function onWindowResize() {
+  if (!manualOutlineHeight) syncOutlineHeight(false)
+}
+
 function clearTimers() {
   if (outlineTimer !== undefined) {
     window.clearTimeout(outlineTimer)
@@ -178,6 +218,8 @@ function onKeydown(e: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onWindowResize)
+  scheduleOutlineResize(true)
 })
 
 async function flushPendingSaves(keepalive = false) {
@@ -194,6 +236,7 @@ async function flushPendingSaves(keepalive = false) {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onWindowResize)
   void flushPendingSaves(true)
   clearSyncSubscriptions()
 })
@@ -361,7 +404,7 @@ async function loadChapterData(softReload = false) {
       ).catch(() => [] as WorkflowGraph[]),
     ])
     if (seq !== loadSeq || props.bookId !== targetBook || props.chapterId !== targetChapter) return
-    if (!softReload || (!dirty.value && !storyboardSyncRunning.value)) {
+    if (!dirty.value && !storyboardSyncRunning.value) {
       chapterIntent.value = sb.chapterIntent || ''
       beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
       styleReferencesMode.value = sb.styleReferencesMode || 'inherit'
@@ -371,10 +414,12 @@ async function loadChapterData(softReload = false) {
       }))
       dirty.value = false
     }
-    if (!softReload || (!outlineDirty.value && !outlineSyncRunning.value)) {
+    if (!outlineDirty.value && !outlineSyncRunning.value) {
       outlineText.value = ol.text || ''
       outlineVersion.value = ol.version || ''
       outlineDirty.value = false
+    } else if (!outlineVersion.value && ol.version) {
+      outlineVersion.value = ol.version
     }
     if (!softReload) {
       statusMsg.value = ''
@@ -397,9 +442,16 @@ async function loadChapterData(softReload = false) {
 
 watch(
   () => [props.bookId, props.chapterId],
-  () => void loadChapterData(false),
+  () => {
+    scheduleOutlineResize(true)
+    void loadChapterData(false)
+  },
   { immediate: true },
 )
+
+watch(outlineText, () => {
+  scheduleOutlineResize(false)
+})
 
 watch(
   () => [props.bookId, props.chapterId, props.outline] as const,
@@ -703,9 +755,10 @@ async function saveAllAndGenerate() {
         </div>
 
         <textarea
+          ref="outlineInputRef"
           v-model="outlineText"
           class="v2-sb-outline-input"
-          rows="12"
+          rows="16"
           :readonly="readonly || outlineSyncRunning"
           placeholder="记录本章在全书中的核心事件、冲突推进与章末落点…"
           aria-label="分镜视图本章小纲"

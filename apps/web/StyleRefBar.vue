@@ -322,6 +322,8 @@ const pickerSubtitle = computed(() => {
 }
 
 .srb-inline {
+  min-width: 0;
+  max-width: 100%;
   border-radius: 9px;
   border: 1px dashed var(--line-dashed);
   background: var(--paper);
@@ -339,6 +341,7 @@ const pickerSubtitle = computed(() => {
   padding: 5px 8px;
 }
 .srb-inline-top {
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -346,8 +349,10 @@ const pickerSubtitle = computed(() => {
   flex-wrap: wrap;
 }
 .srb-inline-label {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
   font-size: 12px;
   color: var(--ink-soft);
@@ -369,6 +374,7 @@ const pickerSubtitle = computed(() => {
 .srb-inline-ops {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .srb-link-btn {
@@ -402,6 +408,8 @@ const pickerSubtitle = computed(() => {
   color: var(--accent);
 }
 .srb-chip-list {
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -413,6 +421,7 @@ const pickerSubtitle = computed(() => {
 .srb-chip {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
   max-width: 100%;
   border-radius: 999px;
   border: 1px solid var(--info-border);
@@ -484,6 +493,8 @@ const pickerSubtitle = computed(() => {
 
 @media (max-width: 850px) {
   .srb-chip-compact {
+    width: 100%;
+    min-width: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
     padding-bottom: 2px;
@@ -491,6 +502,7 @@ const pickerSubtitle = computed(() => {
   }
   .srb-chip {
     flex-shrink: 0;
+    max-width: 100%;
   }
   .srb-pick-btn {
     min-height: 30px;

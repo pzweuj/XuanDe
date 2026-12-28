@@ -1195,6 +1195,20 @@ small,
 .editor[data-paper-theme='night'] .paper .link {
   color: #a9b3be;
 }
+.editor[data-paper-theme='night'] .statusbar-chapter-nav .ch-step-btn {
+  background: #25282d;
+  border-color: #363b42;
+  color: #d6d3cb;
+}
+.editor[data-paper-theme='night'] .statusbar-chapter-nav .ch-step-btn:hover:not(:disabled) {
+  background: #2f343c;
+  border-color: #4a515d;
+  color: #ece9e1;
+}
+.editor[data-paper-theme='night'] .statusbar-chapter-nav .ch-step-new {
+  color: #93c5fd;
+  border-color: rgba(125, 185, 245, 0.45);
+}
 .editor-tools,
 .statusbar {
   padding: 0.56rem 1.2rem;
@@ -1202,29 +1216,63 @@ small,
   font-size: 0.82rem;
   color: var(--muted);
 }
-.editor-tools-nav {
+.statusbar-chapter-nav {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 6px;
   flex: none;
+  min-width: 0;
 }
 .ch-step-btn {
-  padding: 4px 6px;
-  min-width: 28px;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  min-width: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.ch-step-btn:hover:not(:disabled) {
+  background: var(--hover-bg);
+  border-color: var(--line-strong);
+}
+.ch-step-btn:disabled {
+  opacity: 0.42;
 }
 .ch-step-btn .ui-icon {
   width: 14px;
   height: 14px;
+  flex: none;
 }
 .ch-step-new {
   color: var(--accent);
+  border-color: var(--info-border);
+  background: var(--info-soft-bg);
+}
+.ch-step-new:hover:not(:disabled) {
+  background: var(--info-bg);
+}
+.ch-step-edge {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 0 4px;
 }
 .chapter-pos-chip {
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
-  padding: 0 3px;
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
 }
 .editor-tools-actions {
   gap: 0.42rem;
@@ -1319,12 +1367,40 @@ small,
 .statusbar {
   border-top: 1px solid var(--line);
   border-bottom: 0;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 14px;
+}
+.statusbar .status-words {
+  justify-self: start;
+  min-width: 0;
+}
+.statusbar .statusbar-chapter-nav {
+  justify-self: center;
+}
+.statusbar .statusbar-actions {
+  justify-self: end;
 }
 .statusbar button {
   color: var(--muted);
   font-size: 0.8rem;
+}
+.statusbar .ch-step-btn {
+  color: var(--ink);
+  font-size: 12px;
+}
+.statusbar .ch-step-btn.ch-step-new {
+  color: var(--accent);
+}
+@media (max-width: 1240px) and (min-width: 851px) {
+  .statusbar {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 8px 10px;
+  }
+  .statusbar .statusbar-chapter-nav {
+    justify-self: end;
+  }
 }
 .status-words {
   display: inline-flex;
@@ -2240,7 +2316,7 @@ summary {
   .workspace-status {
     position: fixed;
     left: 50%;
-    bottom: calc(44px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(86px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
     z-index: 50;
     margin: 0;
@@ -2321,16 +2397,6 @@ summary {
   .editor-tools {
     padding: 4px 8px;
     gap: 5px;
-  }
-  .editor-tools-nav {
-    gap: 2px;
-  }
-  .chapter-pos-chip {
-    display: none;
-  }
-  .ch-step-btn {
-    padding: 3px 5px;
-    min-width: 24px;
   }
   .editor-tools .actions {
     flex: 1;
@@ -2422,13 +2488,19 @@ summary {
     font-size: 14px;
   }
   .statusbar {
-    padding: 0.34rem 0.7rem calc(0.34rem + env(safe-area-inset-bottom, 0px));
-    flex-wrap: nowrap;
-    gap: 6px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 0;
+    gap: 0;
     font-size: 12px;
   }
   .status-words {
-    flex: 1;
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: stretch;
+    width: 100%;
+    padding: 5px 6px 5px 10px;
     flex-wrap: nowrap;
     gap: 6px;
     min-width: 0;
@@ -2441,6 +2513,44 @@ summary {
   .status-words > span {
     white-space: nowrap;
     flex: none;
+  }
+  .statusbar-actions {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    padding: 5px 10px 5px 4px;
+  }
+  .statusbar-chapter-nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: stretch;
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--line);
+    background: var(--sheet);
+  }
+  .statusbar-chapter-nav .ch-step-btn {
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .statusbar-chapter-nav .chapter-pos-chip {
+    display: inline-block;
+    font-size: 12px;
+    text-align: center;
+    padding: 0 4px;
+  }
+  .statusbar-chapter-nav .ch-step-edge {
+    text-align: center;
+    font-size: 12px;
   }
   .word-budget-pill {
     flex: none;
@@ -2616,7 +2726,25 @@ summary {
     font-size: 0.98rem;
   }
   .statusbar {
-    padding: 0.24rem 0.75rem calc(0.24rem + env(safe-area-inset-bottom, 0px));
+    padding: 0;
+  }
+  .status-words {
+    padding: 3px 6px 3px 8px;
+  }
+  .statusbar-actions {
+    padding: 3px 8px 3px 4px;
+  }
+  .statusbar-chapter-nav {
+    padding: 3px 8px calc(3px + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+  }
+  .statusbar-chapter-nav .ch-step-btn {
+    height: 28px;
+    font-size: 12px;
+  }
+  .v2-sb-outline-input {
+    min-height: 180px;
+    max-height: 46dvh;
   }
 }
 
@@ -2982,6 +3110,8 @@ summary {
 }
 .v2-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 5px;
   margin-bottom: 10px;
 }
@@ -3136,20 +3266,23 @@ summary {
 /* Storyboard Director Workspace */
 .v2-storyboard-workspace {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 18px 22px;
   background: var(--paper);
 }
 .v2-sb-columns {
   display: grid;
-  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.22fr);
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
   gap: 18px;
   align-items: start;
+  min-width: 0;
 }
 @media (max-width: 980px) {
   .v2-sb-columns {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .v2-sb-outline-col,
@@ -3159,6 +3292,9 @@ summary {
   border-radius: 10px;
   padding: 14px 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
   gap: 10px;
 }
 .v2-nowrap-btn {
@@ -3246,15 +3382,18 @@ summary {
 }
 .v2-sb-outline-input {
   width: 100%;
-  min-height: 240px;
-  padding: 10px;
+  min-height: clamp(360px, 52dvh, 640px);
+  max-height: 76dvh;
+  padding: 12px 14px;
   border: 1px solid var(--line-input);
   border-radius: 7px;
   background: var(--paper);
-  line-height: 1.65;
+  font-size: 0.94rem;
+  line-height: 1.75;
   resize: vertical;
 }
 .v2-machine-scenes {
+  min-width: 0;
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
@@ -3270,6 +3409,8 @@ summary {
 }
 .v2-machine-scenes-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 8px;
   margin-top: 8px;
 }
@@ -3280,10 +3421,14 @@ summary {
   border: 1px solid var(--line);
   font-size: 0.83rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
 .v2-scene-card-top {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
 }
@@ -3297,16 +3442,19 @@ summary {
 }
 .v2-beats-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
 }
 .v2-beats-title {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
 }
 .v2-beats-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 10px;
 }
 .v2-beat-card {
@@ -3315,6 +3463,8 @@ summary {
   padding: 10px;
   background: var(--paper);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 7px;
 }
 .v2-beat-top {
@@ -3350,7 +3500,7 @@ summary {
 }
 .v2-beat-title {
   flex: 1;
-  min-width: 110px;
+  min-width: 0;
   padding: 5px 8px;
   border: 1px solid var(--line-input);
   border-radius: 5px;
@@ -4719,12 +4869,6 @@ summary {
   --topbar-control-h: 34px;
   gap: 10px;
 }
-.v2-clean-topbar .ch-step-btn {
-  height: var(--topbar-control-h);
-  min-width: 32px;
-  padding: 0 6px;
-  line-height: 1;
-}
 .v2-clean-topbar .editor-tools-actions > button {
   height: var(--topbar-control-h);
   padding: 0 11px;
@@ -5698,6 +5842,7 @@ summary {
   margin-left: auto;
   flex-wrap: nowrap;
 }
+.v2-clean-topbar .v2-mode-switch-prominent + .v2-chief-drawer-toggle,
 .v2-clean-topbar .v2-mode-switch-prominent + .v2-more-wrap {
   margin-left: auto;
 }
@@ -5729,19 +5874,21 @@ summary {
 @container editor-tools (max-width: 920px) {
   .editor-tools.v2-clean-topbar {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
     padding: 0.48rem 0.9rem;
-    gap: 7px 10px;
-  }
-  .editor-tools.v2-clean-topbar .editor-tools-nav {
-    grid-column: 1;
-    grid-row: 1;
+    gap: 7px 8px;
   }
   .editor-tools.v2-clean-topbar .v2-mode-switch-prominent {
-    grid-column: 2;
+    grid-column: 1;
     grid-row: 1;
     justify-self: start;
+  }
+  .editor-tools.v2-clean-topbar .v2-chief-drawer-toggle {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    margin-left: 0;
   }
   .editor-tools.v2-clean-topbar .v2-more-wrap {
     grid-column: 3;
@@ -5798,10 +5945,7 @@ summary {
     padding: 0 7px;
   }
 }
-@container editor-tools (max-width: 460px) {
-  .editor-tools.v2-clean-topbar .chapter-pos-chip {
-    display: none;
-  }
+@container editor-tools (max-width: 340px) {
   .editor-tools.v2-clean-topbar .v2-mode-switch-prominent button .ui-icon {
     display: none;
   }
@@ -6310,25 +6454,17 @@ summary {
 
   /* Issue 2: Mobile Editor Topbar — 2-row grid layout, Mode Switch + More strictly on Row 1 */
   .editor-tools.v2-clean-topbar {
-    --topbar-control-h: 30px;
+    --topbar-control-h: 32px;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     padding: 5px 8px;
-    gap: 5px;
-  }
-  .editor-tools.v2-clean-topbar .editor-tools-nav {
-    grid-column: 1;
-    grid-row: 1;
-  }
-  .editor-tools.v2-clean-topbar .ch-step-btn {
-    height: var(--topbar-control-h);
-    min-width: 28px;
-    padding: 0 5px;
+    gap: 6px;
   }
   .v2-mode-switch-prominent {
-    grid-column: 2;
+    grid-column: 1;
     grid-row: 1;
+    justify-self: stretch;
     min-width: 0;
     height: var(--topbar-control-h);
     display: grid;
@@ -6340,10 +6476,10 @@ summary {
   .v2-mode-switch-prominent button {
     height: 100%;
     justify-content: center;
-    padding: 0 6px !important;
-    font-size: 12px !important;
+    padding: 0 8px !important;
+    font-size: 12.5px !important;
     line-height: 1;
-    gap: 3px;
+    gap: 4px;
     white-space: nowrap;
     min-width: 0;
   }
@@ -6358,7 +6494,7 @@ summary {
     font-size: 10px;
   }
   .v2-clean-topbar .v2-more-wrap {
-    grid-column: 3;
+    grid-column: 2;
     grid-row: 1;
     flex: none;
     margin-left: 0;
@@ -6434,9 +6570,9 @@ summary {
     font-size: 11.5px;
   }
 
-  /* Issue 3: Mobile Storyboard & Outline — clean spacing, zero wrapped giant buttons */
+  /* Issue 3: Mobile Storyboard & Outline — clean spacing, adaptive width, generous outline window */
   .v2-storyboard-workspace {
-    padding: 10px 10px calc(18px + env(safe-area-inset-bottom, 0px));
+    padding: 10px 10px 18px;
   }
   .v2-sb-columns {
     gap: 12px;
@@ -6459,10 +6595,12 @@ summary {
     line-height: 1.35;
   }
   .v2-sb-outline-input {
-    height: 165px;
-    min-height: 120px;
-    font-size: 15px;
-    padding: 8px 10px;
+    height: auto;
+    min-height: clamp(260px, 42dvh, 420px);
+    max-height: 66dvh;
+    font-size: 15.5px;
+    line-height: 1.72;
+    padding: 10px 12px;
   }
   .v2-beats-header {
     gap: 8px;
@@ -6703,7 +6841,6 @@ summary {
 }
 
 @media (max-width: 520px) {
-  .v2-mode-switch-prominent button .ui-icon,
   .v2-more-label {
     display: none;
   }

@@ -3795,42 +3795,6 @@ function archiveRange() {
 
           <div class="editor-tools-host">
           <header class="editor-tools v2-clean-topbar">
-            <div class="editor-tools-nav">
-              <button
-                type="button"
-                class="ch-step-btn"
-                :disabled="!prevChapter"
-                :title="prevChapter ? `上一章：${prevChapter.title}` : '已是第一章'"
-                aria-label="上一章"
-                @click="prevChapter && selectChapter(prevChapter.id, { preserveChapterMode: true })"
-              >
-                <UiIcon name="chevron-left" />
-              </button>
-              <span v-if="book && chapterIndex >= 0" class="chapter-pos-chip">
-                第 {{ chapterIndex + 1 }}/{{ book.chapters.length }} 章
-              </span>
-              <button
-                v-if="nextChapter"
-                type="button"
-                class="ch-step-btn"
-                :title="`下一章：${nextChapter.title}`"
-                aria-label="下一章"
-                @click="selectChapter(nextChapter.id, { preserveChapterMode: true })"
-              >
-                <UiIcon name="chevron-right" />
-              </button>
-              <button
-                v-else-if="!bookLocked"
-                type="button"
-                class="ch-step-btn ch-step-new"
-                title="新建下一章"
-                aria-label="新建下一章"
-                @click="nameItem('新建章节')"
-              >
-                <UiIcon name="plus" />
-              </button>
-            </div>
-
             <div class="v2-mode-switch v2-mode-switch-prominent" role="tablist" aria-label="创作模式切换">
               <button
                 type="button"
@@ -4364,6 +4328,49 @@ function archiveRange() {
                 }}</span>
               </button>
             </div>
+            <nav
+              v-if="book && chapterIndex >= 0"
+              class="statusbar-chapter-nav"
+              aria-label="章节切换"
+            >
+              <button
+                type="button"
+                class="ch-step-btn"
+                :disabled="!prevChapter"
+                :title="prevChapter ? `上一章：${prevChapter.title}` : '已是第一章'"
+                aria-label="上一章"
+                @click="prevChapter && selectChapter(prevChapter.id, { preserveChapterMode: true })"
+              >
+                <UiIcon name="chevron-left" />
+                <span class="ch-step-label">上一章</span>
+              </button>
+              <span class="chapter-pos-chip">
+                第 {{ chapterIndex + 1 }}/{{ book.chapters.length }} 章
+              </span>
+              <button
+                v-if="nextChapter"
+                type="button"
+                class="ch-step-btn"
+                :title="`下一章：${nextChapter.title}`"
+                aria-label="下一章"
+                @click="selectChapter(nextChapter.id, { preserveChapterMode: true })"
+              >
+                <span class="ch-step-label">下一章</span>
+                <UiIcon name="chevron-right" />
+              </button>
+              <button
+                v-else-if="!bookLocked"
+                type="button"
+                class="ch-step-btn ch-step-new"
+                title="新建下一章"
+                aria-label="新建下一章"
+                @click="nameItem('新建章节')"
+              >
+                <UiIcon name="plus" />
+                <span class="ch-step-label">新建下一章</span>
+              </button>
+              <span v-else class="ch-step-edge">已至末章</span>
+            </nav>
             <div class="statusbar-actions">
               <button
                 v-if="chapterMode === 'prose'"
