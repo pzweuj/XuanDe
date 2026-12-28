@@ -218,9 +218,12 @@ function scheduleStoryboardSave() {
 
 async function refreshOutlineFromServer() {
   if (!props.bookId || !props.chapterId) return
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
   const ol = await api<{ text: string; version: string }>(
-    `/books/${props.bookId}/chapters/${props.chapterId}/outline`,
+    `/books/${targetBook}/chapters/${targetChapter}/outline`,
   )
+  if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
   outlineText.value = ol.text || ''
   outlineVersion.value = ol.version || ''
   outlineDirty.value = false
@@ -229,9 +232,12 @@ async function refreshOutlineFromServer() {
 
 async function refreshStoryboardFromServer() {
   if (!props.bookId || !props.chapterId) return
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
   const sb = await api<ChapterStoryboard>(
-    `/books/${props.bookId}/chapters/${props.chapterId}/storyboard`,
+    `/books/${targetBook}/chapters/${targetChapter}/storyboard`,
   )
+  if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
   chapterIntent.value = sb.chapterIntent || ''
   beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
   styleReferencesMode.value = sb.styleReferencesMode || 'inherit'
@@ -317,6 +323,22 @@ function trackReverseSyncGraph(
   syncSubscriptions.set(graphId, stop)
 }
 
+function hydrateFromProps() {
+  outlineText.value = props.outline || ''
+  outlineVersion.value = ''
+  outlineDirty.value = false
+  chapterIntent.value = props.storyboard?.chapterIntent || ''
+  beats.value = (props.storyboard?.storyboards || []).map((b) => ({ ...b }))
+  styleReferencesMode.value = props.storyboard?.styleReferencesMode || 'inherit'
+  styleReferences.value = (props.storyboard?.styleReferences || []).map((r) => ({
+    ...r,
+    focusTags: [...(r.focusTags || [])],
+  }))
+  dirty.value = false
+  statusMsg.value = ''
+  errorMsg.value = ''
+}
+
 async function loadChapterData(softReload = false) {
   if (!softReload) {
     clearTimers()
@@ -324,6 +346,7 @@ async function loadChapterData(softReload = false) {
     confirmSyncTarget.value = null
     outlineSyncStarting.value = false
     storyboardSyncStarting.value = false
+    hydrateFromProps()
   }
   if (!props.bookId || !props.chapterId) return
   const targetBook = props.bookId
@@ -379,8 +402,9 @@ watch(
 )
 
 watch(
-  () => props.outline,
-  (next) => {
+  () => [props.bookId, props.chapterId, props.outline] as const,
+  ([bookId, chapterId, next], [prevBookId, prevChapterId]) => {
+    if (bookId !== prevBookId || chapterId !== prevChapterId) return
     if (!outlineDirty.value && !outlineSaving.value && !outlineSyncRunning.value && next !== outlineText.value) {
       void refreshOutlineFromServer().catch(() => {})
     }
@@ -388,8 +412,9 @@ watch(
 )
 
 watch(
-  () => props.storyboard?.updatedAt,
-  (next, prev) => {
+  () => [props.bookId, props.chapterId, props.storyboard?.updatedAt] as const,
+  ([bookId, chapterId, next], [prevBookId, prevChapterId, prev]) => {
+    if (bookId !== prevBookId || chapterId !== prevChapterId) return
     if (next && next !== prev && !dirty.value && !saving.value && !storyboardSyncRunning.value) {
       void refreshStoryboardFromServer().catch(() => {})
     }
@@ -451,18 +476,23 @@ async function saveOutline(silent = false, keepalive = false) {
   }
   outlineSaving.value = true
   errorMsg.value = ''
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
+  const savedText = outlineText.value
   try {
     const res = await api<{ version: string }>(
-      `/books/${props.bookId}/chapters/${props.chapterId}/outline`,
+      `/books/${targetBook}/chapters/${targetChapter}/outline`,
       'PUT',
-      { text: outlineText.value, version: outlineVersion.value },
+      { text: savedText, version: outlineVersion.value },
       { keepalive },
     )
+    if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     outlineVersion.value = res.version
     outlineDirty.value = false
     if (!silent) statusMsg.value = '本章小纲已保存'
-    emit('outlineSaved', outlineText.value)
+    emit('outlineSaved', savedText)
   } catch (e: any) {
+    if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     errorMsg.value = e?.message || '保存小纲失败'
   } finally {
     outlineSaving.value = false
@@ -477,6 +507,8 @@ async function saveStoryboard(silent = false, keepalive = false) {
   }
   saving.value = true
   errorMsg.value = ''
+  const targetBook = props.bookId
+  const targetChapter = props.chapterId
   try {
     const cleanedBeats = beats.value
       .filter((b) => b.title.trim() || b.detail.trim())
@@ -486,7 +518,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
         title: b.title.trim() || `分镜 ${i + 1}`,
       }))
     const saved = await api<ChapterStoryboard>(
-      `/books/${props.bookId}/chapters/${props.chapterId}/storyboard`,
+      `/books/${targetBook}/chapters/${targetChapter}/storyboard`,
       'PUT',
       {
         chapterIntent: chapterIntent.value,
@@ -496,6 +528,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
       },
       { keepalive },
     )
+    if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     if (!silent) {
       beats.value = saved.storyboards.map((b) => ({ ...b }))
       statusMsg.value = '导演分镜已保存'
@@ -508,6 +541,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
     dirty.value = false
     emit('saved', saved)
   } catch (e: any) {
+    if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     errorMsg.value = e?.message || '保存分镜失败'
   } finally {
     saving.value = false

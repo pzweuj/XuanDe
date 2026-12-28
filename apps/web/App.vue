@@ -104,7 +104,7 @@ const panel = ref<InstanceType<typeof Assistant>>()
 const assetChiefOpen = ref(false)
 const assetChiefRef = ref<InstanceType<typeof ChiefChat>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
-const storyboardEditorRef = ref<{ reload: () => Promise<void>; flush?: () => void; hasUnsaved?: () => boolean } | null>(null)
+const storyboardEditorRef = ref<{ reload: () => Promise<void>; flush?: () => Promise<void> | void; hasUnsaved?: () => boolean } | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const reviewSelectMode = ref(false)
 const reviewSelectionRange = ref<{ start: number; end: number }>({ start: 0, end: 0 })
@@ -1518,7 +1518,7 @@ async function loadChapterPendingRevision(bookId: string, chapterId: string) {
   }
 }
 
-function setDetail(d: Detail) {
+function setDetail(d: Detail, opts?: { preserveChapterMode?: boolean }) {
   const switchedChapter = detail.value?.id !== d.id
   if (switchedChapter) {
     cancelPendingProseScrollRestore()
@@ -1536,7 +1536,9 @@ function setDetail(d: Detail) {
     revisionModalGraph.value = null
     openAnnotationCount.value = d.openAnnotationCount ?? 0
     // Smart V2 default: blank chapter opens Director Storyboard; existing prose opens Manuscript & Annotations
-    chapterMode.value = d.draft.text.trim() ? 'prose' : 'storyboard'
+    if (!opts?.preserveChapterMode) {
+      chapterMode.value = d.draft.text.trim() ? 'prose' : 'storyboard'
+    }
     showAnnotationRail.value = !isMobileViewport() && (d.openAnnotationCount ?? 0) > 0
   }
   detail.value = d
@@ -1554,14 +1556,14 @@ function setDetail(d: Detail) {
     void loadChapterPendingRevision(book.value.id, d.id)
   }
 }
-async function openChapter(id: string, opts?: { syncActive?: boolean }) {
+async function openChapter(id: string, opts?: { syncActive?: boolean; preserveChapterMode?: boolean }) {
   await flushIfNeeded()
   const seq = ++chapterReqSeq
   chapterLoading.value = true
   try {
     const d = await api<Detail>(bp.value + '/chapters/' + id)
     if (seq !== chapterReqSeq) return
-    setDetail(d)
+    setDetail(d, { preserveChapterMode: opts?.preserveChapterMode })
     const bid = book.value!.id
     localStorage.setItem('xuande.chapter.' + bid, id)
     if (opts?.syncActive !== false) {
@@ -1685,6 +1687,9 @@ async function flush(): Promise<Draft> {
 }
 async function flushIfNeeded() {
   if (detail.value && (saving || text.value !== detail.value.draft.text)) await flush()
+  if (!bookLocked.value && storyboardEditorRef.value?.hasUnsaved?.()) {
+    await storyboardEditorRef.value.flush?.()
+  }
 }
 function changed() {
   if (bookLocked.value) return
@@ -3059,10 +3064,10 @@ async function handleBookDeleted() {
   }
   notice('作品已删除')
 }
-async function selectChapter(id: string) {
+async function selectChapter(id: string, opts?: { preserveChapterMode?: boolean }) {
   await flushIfNeeded()
   showPage('', false)
-  await openChapter(id)
+  await openChapter(id, opts)
 }
 async function jumpToChapter(chapterId: string, quote?: string) {
   await selectChapter(chapterId)
@@ -3400,7 +3405,17 @@ function archiveRange() {
             class="chapter"
             :class="{ selected: !settingsPage && !agentsPage && !workPage && detail?.id === ch.id }"
             :title="chapterStateTitle(ch)"
-            @click="selectChapter(ch.id)"
+            @click="
+              selectChapter(ch.id, {
+                preserveChapterMode:
+                  !settingsPage &&
+                  !agentsPage &&
+                  !workPage &&
+                  !isReadingView &&
+                  Boolean(detail) &&
+                  chapterMode === 'storyboard',
+              })
+            "
           >
             <span class="ch-nav-name">
               <i class="status-dot" :data-state="ch.archive" aria-hidden="true"></i>
@@ -3787,7 +3802,7 @@ function archiveRange() {
                 :disabled="!prevChapter"
                 :title="prevChapter ? `上一章：${prevChapter.title}` : '已是第一章'"
                 aria-label="上一章"
-                @click="prevChapter && selectChapter(prevChapter.id)"
+                @click="prevChapter && selectChapter(prevChapter.id, { preserveChapterMode: true })"
               >
                 <UiIcon name="chevron-left" />
               </button>
@@ -3800,7 +3815,7 @@ function archiveRange() {
                 class="ch-step-btn"
                 :title="`下一章：${nextChapter.title}`"
                 aria-label="下一章"
-                @click="selectChapter(nextChapter.id)"
+                @click="selectChapter(nextChapter.id, { preserveChapterMode: true })"
               >
                 <UiIcon name="chevron-right" />
               </button>
