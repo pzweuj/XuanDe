@@ -8,7 +8,8 @@ export interface RequestLog {
   payload: any
   raw: string
 }
-export async function gateway(reply: (request: RequestLog) => string | Promise<string>) {
+type GatewayReply = string | { text: string; finishReason: 'length' }
+export async function gateway(reply: (request: RequestLog) => GatewayReply | Promise<GatewayReply>) {
   const calls: RequestLog[] = []
   const server = createServer(async (req, res) => {
     if (req.headers.origin) {
@@ -34,14 +35,15 @@ export async function gateway(reply: (request: RequestLog) => string | Promise<s
     const request = { url, raw, body, payload, headers: req.headers }
     calls.push(request)
     try {
-      const text = await reply(request)
+      const result = await reply(request)
+      const text = typeof result === 'string' ? result : result.text
       if (res.destroyed) return
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       if (url.endsWith('/responses')) respond(res, text)
       else {
         for (const [delta, finish_reason] of [
           [{ role: 'assistant', content: text }, null],
-          [{}, 'stop'],
+          [{}, typeof result === 'string' ? 'stop' : result.finishReason],
         ]) {
           res.write(
             'data: ' +

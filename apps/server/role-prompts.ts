@@ -2,11 +2,10 @@ import type { Role } from './settings.js'
 
 export const promptVersion = '7'
 
-export type WriterMode = 'scene' | 'local' | 'chapter' | 'length'
+export type WriterMode = 'scene' | 'draft' | 'local' | 'chapter' | 'length'
 
-const WRITER_BASE_PROMPT = `你是一名中文长篇小说作家，负责执笔。你只能根据本次提供的场景材料、指定视角和作品文风进行创作。每场是一次独立委托，只使用这次给你的信息。
-
-【创作纪律】
+const WRITER_INTRO = '你是一名中文长篇小说作家，负责执笔。你只能根据本次提供的场景材料、指定视角和作品文风进行创作。'
+const WRITER_RULES = `【创作纪律】
 一、默认读者已经阅读此前各章。已经建立的人物、关系、事件、背景和情感变化，无须在人物每次出场时重新介绍。
 二、过去通过当下的影响进入正文。让人物在眼前的决定、停顿、动作或对白中体现变化；只有当前目标确实需要时才写回忆。
 三、核对位置、身体状况、持有物、关系、目标和情绪。材料中的 facts 是行动约束，无须逐条明写。时间已经跳转时，以新一场的材料为准；材料没有交代的变化可以留白。
@@ -24,6 +23,8 @@ const WRITER_BASE_PROMPT = `你是一名中文长篇小说作家，负责执笔�
   4. 禁用播音腔点评与强行意境收尾：少用“不是……而是……”“不A，不B，但绝不C”式旁白总结，不在场末用“在摇曳的灯光下宛如……”“某种平衡被打破”之类抒情定格收束。
 十二、若材料提供 styleReferences（外部写作参考范例），仅用于参照其文笔语感、句式长短、描写密度、对白留白、动作与叙事节奏（优先贴合每条范例的 focus 侧重说明）。严禁借用范例中的任何人物姓名、称谓、地名、专有名词、世界观设定或具体情节桥段，绝不可将其视为本书前文或正史依据。`
 
+const WRITER_BASE_PROMPT = `${WRITER_INTRO}每场是一次独立委托，只使用这次给你的信息。\n\n${WRITER_RULES}`
+
 const WRITER_LOCAL_ADDON = `【选区改写】
 收到 selection 时，仅替换所选文字，保留未被要求改动的事实、时态、视角及段落衔接。按本场允许的修订动作调整用词、删减或替换局部。切勿复述 contextBefore 结尾或 contextAfter 开头的内容，只输出可直接替换 selection 的正文片段，不附计划、解释、总结或审稿意见。`
 
@@ -39,6 +40,7 @@ const WRITER_LENGTH_ADDON = `【定幅扩写与精简】
 export function resolveWriterRolePrompt(customPrompt: string | undefined, mode: WriterMode): string {
   const trimmed = (customPrompt ?? '').trim()
   if (trimmed && trimmed !== instructions.writer.trim()) return trimmed
+  if (mode === 'draft') return `${WRITER_INTRO}本次委托是完整一章。按顺序写完所有场次，各场的视角与事实约束仅限当场使用。\n\n${WRITER_RULES}`
   if (mode === 'scene') return `${WRITER_BASE_PROMPT}\n\n只输出可直接进入手稿的本场正文，不附计划、标题、解释或总结。`
   if (mode === 'local') return `${WRITER_BASE_PROMPT}\n\n${WRITER_LOCAL_ADDON}`
   if (mode === 'chapter') return `${WRITER_BASE_PROMPT}\n\n${WRITER_CHAPTER_ADDON}`

@@ -14,6 +14,7 @@ import {
   buildArchiveExistingAssets,
   buildArchiveExtractionUnits,
   buildArchiveSources,
+  buildChapterDraftPayload,
   buildContinuityAssets,
   buildLengthAdjustPayload,
   buildPlannerPayload,
@@ -94,6 +95,14 @@ import {
 import { fail, hash, id, jsonResult, label, runParallelFailFast, transaction, uid } from './util.js'
 
 export const MAX_AUTO_REPAIR_ROUNDS = 1
+
+interface DraftOptions {
+  mode?: 'quick' | 'full'
+  instruction?: string
+  reuseExistingScenes?: boolean
+  applyToDraft?: boolean
+  styleReferences?: StyleReference[]
+}
 
 const editActions = [
   '压缩已经交代的内容',
@@ -401,6 +410,7 @@ export class Orchestrator {
         cacheRetention: isEphemeralWriter ? 'none' : 'short',
         sessionId,
         disableContinuation: isEphemeralWriter,
+        rejectTruncatedDraft: opts.writerMode === 'draft',
         tools: isEphemeralWriter ? [] : opts.tools,
         maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
         allowEmptyWithTools: opts.allowEmptyWithTools,
@@ -691,19 +701,6 @@ export class Orchestrator {
     })
   }
 
-  /**
-   * Stage 3: Author-triggered Single-Chapter Draft Generation (Mode B Full Closed Loop).
-   * DAG:
-   *   wait_archive
-   *     -> (intel_canon || intel_assets)
-   *     -> plan_scenes (Planner compiles sanitized SceneSpec[] from outline + storyboard + decisions)
-   *     -> draft_scenes (Ephemeral Writer group: sequential for causal scenes, parallel for independent tracks)
-   *     -> (review_continuity || review_editor || review_storyboard)
-   *     -> adjudicate_repair (Chief gate: triggers at most 1 round of auto-repair on hard defects)
-   *     -> auto_repair (Writer: skipped if clean)
-   *     -> (review_final_continuity || review_final_editor || review_final_storyboard) [Mode B: skipped if no repair]
-   *     -> deliver_draft (saves working draft / candidate + mounts 100%-anchored AI annotations)
-   */
   private assertNoRunningChapterGraph(book: Book, cid: string, kinds: string[]) {
     const running = this.scheduler
       .listGraphs(book, cid, 20, true)
@@ -716,14 +713,11 @@ export class Orchestrator {
   private buildDraftPipelineSpec(
     book: Book,
     cid: string,
-    opts: {
-      instruction?: string
-      reuseExistingScenes?: boolean
-      applyToDraft?: boolean
-      styleReferences?: StyleReference[]
-    } = {},
+    opts: DraftOptions = {},
   ): WorkflowGraphSpec {
     book.sync()
+    const mode = opts.mode ?? 'quick'
+    const full = mode === 'full'
     const ch = book.chapter(cid)
     const storyboard = book.storyboard(cid)
     const outline = book.chapterOutline(cid)
@@ -737,13 +731,6 @@ export class Orchestrator {
       opts.styleReferences,
       this.resolveReferenceChapter,
     )
-    const localResolvedRefs = resolveStyleReferences(
-      book,
-      cid,
-      opts.styleReferences,
-      this.resolveReferenceChapter,
-      { maxTotalChars: 3600, maxPerItemChars: 1800 },
-    )
 
     const resolveScenesFromCtx = (results: ReadonlyMap<string, Record<string, unknown>>): Scene[] => {
       const planned = results.get('plan_scenes')?.scenes
@@ -756,17 +743,26 @@ export class Orchestrator {
       return typeof drafted === 'string' ? drafted : ''
     }
 
-    const nodes: WorkflowNodeSpec[] = [
+    const waitForArchives = (ctx: NodeContext) =>
+      this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
+        ctx.setActivity(`等待前章正史归档完成（${titles.join('、')}）…`)
+      })
+    const readDecisions = () =>
+      book.activeDecisionsForChapter(cid).map(({ id, scope, category, content }) => ({
+        id, scope, category, content,
+      }))
+    const readPrevious = () => {
+      const prev = book.earlier(cid).at(-1)
+      return prev ? book.revision(prev.revision).slice(-1200) : ''
+    }
+
+    // Keep the original full graph's node keys and dependencies for resumable workflows.
+    const preparation: WorkflowNodeSpec[] = [
       {
         nodeKey: 'wait_archive',
         role: 'chief',
         label: '检查并等待前章正史归档',
-        run: async (ctx) => {
-          const waited = await this.scheduler.waitForEarlierArchives(book, cid, ctx.signal, (titles) => {
-            ctx.setActivity(`等待前章正史归档完成（${titles.join('、')}）…`)
-          })
-          return { waited }
-        },
+        run: async (ctx) => ({ waited: await waitForArchives(ctx) }),
       },
       {
         nodeKey: 'intel_canon',
@@ -779,17 +775,12 @@ export class Orchestrator {
           const openThreads = accepted.filter(
             (f) => f.action !== 'end' && (f.kind === 'disclosure' || f.kind === 'open_action'),
           )
-          const decisions = book.activeDecisionsForChapter(cid)
+          const decisions = readDecisions()
           return {
             factCount: accepted.length,
             openThreadCount: openThreads.length,
             decisionCount: decisions.length,
-            decisions: decisions.map((d) => ({
-              id: d.id,
-              scope: d.scope,
-              category: d.category,
-              content: d.content,
-            })),
+            decisions,
           }
         },
       },
@@ -810,8 +801,7 @@ export class Orchestrator {
           const matchedLore = book
             .lore()
             .filter((l) => [l.title, ...l.aliases, ...l.tags].some((k) => k.trim() && focus.includes(k.trim())))
-          const earlier = book.earlier(cid)
-          const prevExcerpt = earlier.at(-1) ? book.revision(earlier.at(-1)!.revision).slice(-1200) : ''
+          const prevExcerpt = readPrevious()
           return {
             matchedCharacters: matchedChars.map((c) => c.name),
             matchedLore: matchedLore.map((l) => l.title),
@@ -820,19 +810,21 @@ export class Orchestrator {
           }
         },
       },
+    ]
+    const drafting: WorkflowNodeSpec[] = [
       {
         nodeKey: 'plan_scenes',
         role: 'planner',
-        label: '策划 · 编译防剧透执行分场单（SceneSpec）',
-        dependsOn: ['intel_canon', 'intel_assets'],
+        label: '策划 · 整理脱敏分场',
+        dependsOn: full ? ['intel_canon', 'intel_assets'] : [],
         run: async (ctx) => {
+          if (!full) await waitForArchives(ctx)
           if (opts.reuseExistingScenes && existingScenes.length > 0) {
             const compiled = existingScenes.map((s) => sanitizeSceneForWriter(s, secrets).value)
             return { reused: true, sceneCount: compiled.length, scenes: compiled }
           }
           ctx.setActivity('策划正在结合本章小纲、分镜卡片与生效决议编译脱敏分场单…')
-          const intelCanon = ctx.results.get('intel_canon') ?? {}
-          const intelAssets = ctx.results.get('intel_assets') ?? {}
+          const decisions = ctx.results.get('intel_canon')?.decisions ?? readDecisions()
           const intentParts = [
             opts.instruction?.trim() ? `作者补充指示：${opts.instruction.trim()}` : '',
             storyboard.chapterIntent.trim() ? `本章核心想法与禁区：${storyboard.chapterIntent.trim()}` : '',
@@ -853,19 +845,19 @@ export class Orchestrator {
             intent: intentParts.join('\n\n') || outline || `撰写章节「${ch.title}」`,
             scenes: existingScenes,
             history: [],
-            previous: String(intelAssets.prevExcerpt ?? ''),
+            previous: String(ctx.results.get('intel_assets')?.prevExcerpt ?? readPrevious()),
           })
-          if (Array.isArray(intelCanon.decisions) && intelCanon.decisions.length) {
-            payload.decisions = intelCanon.decisions
-          }
+          if (!full) delete payload.assetHint
+          if (Array.isArray(decisions) && decisions.length) payload.decisions = decisions
           if (resolvedRefs.focusHints.length) {
             payload.styleReferenceHints = resolvedRefs.focusHints
           }
 
           const { data: rawPlan } = await this.invokeRole(book, cid, 'planner', payload, ctx.signal, {
             ctx,
-            tools: buildResearchTools(book, cid, 'all'),
-            allowRetryWithTools: true,
+            ...(full
+              ? { tools: buildResearchTools(book, cid, 'all'), allowRetryWithTools: true }
+              : { maxThinkingLevel: 'low' as const }),
             validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
           })
 
@@ -886,10 +878,29 @@ export class Orchestrator {
       {
         nodeKey: 'draft_scenes',
         role: 'writer',
-        label: '执笔群 · 按拓扑执行起草（无状态隔离）',
+        label: full ? '执笔群 · 分场起草' : '执笔 · 整章起草',
         dependsOn: ['plan_scenes'],
         run: async (ctx) => {
           const compiledScenes = resolveScenesFromCtx(ctx.results)
+          if (!full) {
+            ctx.setActivity('执笔正在撰写本章正文…')
+            const { payload, usedSources } = buildChapterDraftPayload(
+              book, cid, compiledScenes, resolvedRefs.writerItems,
+            )
+            const sanitized = sanitizeWriterPayload(payload, collectBookSecrets(book, cid)).value
+            const { text } = await this.invokeRole(book, cid, 'writer', sanitized, ctx.signal, {
+              ctx,
+              alreadySanitized: true,
+              writerMode: 'draft',
+            })
+            return {
+              sceneCount: compiledScenes.length,
+              wordCount: wordCount(text),
+              writerMaterials: [sanitized],
+              draftText: text,
+              usedSources: usedSources.map((source) => ({ source, excerpt: text.slice(0, 120) })),
+            }
+          }
           const days = book.sceneDays(cid, compiledScenes)
           const tempFacts: RecordFact[] = []
           const outputs: string[] = new Array(compiledScenes.length).fill('')
@@ -1084,6 +1095,8 @@ export class Orchestrator {
           }
         },
       },
+    ]
+    const reviews: WorkflowNodeSpec[] = [
       {
         nodeKey: 'review_continuity',
         role: 'continuity',
@@ -1297,6 +1310,10 @@ export class Orchestrator {
             }))
             const { blocks } = mergeAnnotationSpans(draftText, syntheticAnns)
             if (blocks.length > 0) {
+              const localResolvedRefs = resolveStyleReferences(
+                book, cid, opts.styleReferences, this.resolveReferenceChapter,
+                { maxTotalChars: 3600, maxPerItemChars: 1800 },
+              )
               const reps = await runParallelFailFast(
                 ctx.signal,
                 blocks.map((blk) => async (blkSignal) => {
@@ -1458,11 +1475,15 @@ export class Orchestrator {
           return { count: checks.length, checks }
         },
       },
+    ]
+    const deliveryNodes: WorkflowNodeSpec[] = [
       {
         nodeKey: 'deliver_draft',
         role: 'chief',
-        label: '交付初稿并挂载正文批注',
-        dependsOn: ['review_final_continuity', 'review_final_editor', 'review_final_storyboard'],
+        label: full ? '交付初稿并挂载正文批注' : '交付初稿',
+        dependsOn: full
+          ? ['review_final_continuity', 'review_final_editor', 'review_final_storyboard']
+          : ['draft_scenes'],
         run: async (ctx) => {
           const compiledScenes = resolveScenesFromCtx(ctx.results)
           const currentDraft = resolveDraftFromCtx(ctx.results)
@@ -1546,7 +1567,7 @@ export class Orchestrator {
               })),
           ]
 
-          const mounted = applied ? mountReviewAnnotations(book, cid, ctx.graphId, reportsToMount) : []
+          const mounted = applied && full ? mountReviewAnnotations(book, cid, ctx.graphId, reportsToMount) : []
 
           return {
             appliedToDraft: applied,
@@ -1571,12 +1592,13 @@ export class Orchestrator {
       chapter: cid,
       chapterWriteLock: cid,
       input: {
+        mode,
         instruction: opts.instruction ?? '',
         reuseExistingScenes: Boolean(opts.reuseExistingScenes),
         applyToDraft,
         ...(opts.styleReferences !== undefined ? { styleReferences: opts.styleReferences } : {}),
       },
-      nodes,
+      nodes: full ? [...preparation, ...drafting, ...reviews, ...deliveryNodes] : [...drafting, ...deliveryNodes],
       onComplete: (results) => {
         const delivery = results.get('deliver_draft') ?? {}
         const scenesRes = resolveScenesFromCtx(results)
@@ -1584,6 +1606,7 @@ export class Orchestrator {
         const adj = results.get('adjudicate_repair') ?? {}
         const repaired = adj.needsRepair === true
         return {
+          mode,
           wordCount: delivery.wordCount ?? wordCount(finalDraft),
           repairTriggered: repaired,
           repairRounds: repaired ? Number(results.get('auto_repair')?.round ?? 1) : 0,
@@ -1606,12 +1629,7 @@ export class Orchestrator {
   startDraftPipeline(
     book: Book,
     cid: string,
-    opts: {
-      instruction?: string
-      reuseExistingScenes?: boolean
-      applyToDraft?: boolean
-      styleReferences?: StyleReference[]
-    } = {},
+    opts: DraftOptions = {},
   ): { graphId: string; done: Promise<void> } {
     this.assertNoRunningChapterGraph(book, cid, ['draft_generate'])
     const spec = this.buildDraftPipelineSpec(book, cid, opts)
@@ -2211,7 +2229,7 @@ export class Orchestrator {
             .run(JSON.stringify(candidate.scenes), cid, candidate.originalScenes)
           for (const d of candidate.sources)
             book.db.prepare('INSERT OR IGNORE INTO dependencies VALUES(?,?,?)').run(cid, d.source, d.excerpt)
-          mountReviewAnnotations(book, cid, graph.id, candidate.reports)
+          if (graph.summary.mode !== 'quick') mountReviewAnnotations(book, cid, graph.id, candidate.reports)
         }
         this.scheduler.updateGraphSummary(book, graph.id, { ...graph.summary, resolution: 'applied', appliedAt: Date.now() })
       })
@@ -3288,6 +3306,8 @@ export class Orchestrator {
       : undefined
     if (g.kind === 'draft_generate') {
       const spec = this.buildDraftPipelineSpec(book, ch.id, {
+        // Graphs created before quick drafting always used the full pipeline.
+        mode: g.input?.mode === 'quick' ? 'quick' : 'full',
         instruction: String(g.input?.instruction ?? ''),
         reuseExistingScenes: Boolean(g.input?.reuseExistingScenes),
         applyToDraft: g.input?.applyToDraft !== false,

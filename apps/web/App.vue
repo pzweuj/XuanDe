@@ -33,6 +33,7 @@ import {
   type Notes,
   type StyleReference,
   type StyleReferencesMode,
+  type DraftMode,
   type WorkflowGraph,
 } from './client'
 import UiIcon from './UiIcon.vue'
@@ -2388,7 +2389,7 @@ const effectiveChapterStyleRefs = computed<StyleReference[]>(() => {
   return book.value?.meta?.styleReferences ?? []
 })
 
-async function startV2DraftGenerate(instruction = '') {
+async function startV2DraftGenerate(mode: DraftMode) {
   if (!book.value || !detail.value || draftGenerating.value || bookLocked.value) return
   draftGenerating.value = true
   try {
@@ -2398,13 +2399,13 @@ async function startV2DraftGenerate(instruction = '') {
     const res = await api<{ graphId: string }>(
       `/books/${book.value.id}/chapters/${detail.value.id}/draft/generate`,
       'POST',
-      { instruction, applyToDraft: true },
+      { mode, applyToDraft: true },
     )
     setActiveChapterGraph(detail.value.id, res.graphId)
     trackChapterGraph(book.value.id, detail.value.id, res.graphId)
     chapterMode.value = 'prose'
     mobilePane.value = '正文'
-    notice('已启动单章初稿方式 B 全闭环工作流')
+    notice(mode === 'quick' ? '已开始快速起草，写完即交付' : '已开始分场起草，审稿后交付')
   } catch (e) {
     caught(e)
   } finally {
@@ -2733,7 +2734,7 @@ async function onV2WorkflowDone(graph: WorkflowGraph) {
       return
     }
     chapterMode.value = 'prose'
-    showAnnotationRail.value = true
+    if (graph.summary?.mode !== 'quick') showAnnotationRail.value = true
     await nextTick()
     annotationRailRef.value?.refresh?.()
     if (book.value && detail.value) void loadChapterAnnotations(book.value.id, detail.value.id)
@@ -4848,7 +4849,7 @@ function archiveRange() {
                 revisionModalGraph.kind === 'revise_local'
                   ? '应用后将自动把已处理批注标记为「已解决」'
                   : revisionModalGraph.kind === 'draft_generate'
-                    ? '应用后写入初稿，并挂载对应批注与引用'
+                    ? (revisionModalGraph.summary?.mode === 'quick' ? '应用后写入初稿和分场，可按需复审' : '应用后写入初稿，并挂载对应批注与引用')
                     : revisionModalGraph.kind === 'length_adjust'
                       ? '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'
                       : '应用后将更新草稿正文，并清理本轮旧 AI 批注高亮'

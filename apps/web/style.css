@@ -3554,6 +3554,9 @@ summary {
   gap: 12px;
   flex-wrap: wrap;
 }
+.v2-sb-cta-bar select {
+  width: auto;
+}
 .v2-sb-cta-hint {
   flex: 1;
   min-width: 200px;

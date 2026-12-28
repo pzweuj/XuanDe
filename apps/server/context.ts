@@ -848,6 +848,26 @@ function collectIsolatedChapterContext(
   return { sceneMaterials, charMap, loreMap, usedSources }
 }
 
+export function buildChapterDraftPayload(
+  book: Book,
+  cid: string,
+  scenes: Scene[],
+  styleReferences: WriterStyleReferenceItem[],
+) {
+  const { sceneMaterials, charMap, loreMap, usedSources } = collectIsolatedChapterContext(
+    book, cid, scenes, book.sceneDays(cid, scenes), '',
+  )
+  const payload = stripEmpty({
+    scenes: sceneMaterials,
+    characters: [...charMap.values()],
+    lore: [...loreMap.values()],
+    styleReferences,
+    chapterWordBudget: resolveChapterWordBudget(book, cid),
+    task: '按 scenes 顺序一次写完本章全部场景。每场只使用该场视角可知的信息，承接前场动作与状态，自然过渡。以 chapterWordBudget 为全章篇幅目标，分场字数仅供分配节奏。只输出完整章节正文，不附标题、场次编号、提纲或说明。',
+  })
+  return { payload, usedSources: [...usedSources] }
+}
+
 export function buildRevisionPayload(
   book: Book,
   cid: string,

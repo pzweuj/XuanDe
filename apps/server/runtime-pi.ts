@@ -402,6 +402,7 @@ export interface RunAgentOptions<T = string> {
   cacheRetention?: CacheRetention
   sessionId?: string
   disableContinuation?: boolean
+  rejectTruncatedDraft?: boolean
   tools?: AgentTool<any>[]
   maxTurns?: number
   allowEmptyWithTools?: boolean
@@ -1161,6 +1162,9 @@ export async function runAgent<T = string>(
       )
     }
 
+    if (options.rejectTruncatedDraft && lastStopReason === 'length') {
+      throw new Error('整章初稿达到模型输出上限，正文已截断。请调高最大输出 tokens 或改用分场起草。')
+    }
     if (!options.validate) {
       return { text: turnText, data: turnText as unknown as T, toolTrace, usage }
     }

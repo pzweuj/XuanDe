@@ -150,7 +150,7 @@ const mock = await gateway(({ payload }) => {
     return '主编已查明前文脉络：青玉佩当前在沈砚手中，建议在第二章继续推进掌柜线索。'
   }
   // Stage 3: Writer drafting OR auto-repair
-  if (payload?.scene || payload?.draft) {
+  if (payload?.scene || payload?.scenes || payload?.draft) {
     return '雨夜茶馆寂静。\n\n沈砚将青玉佩放在桌上。\n\n掌柜左手小指的旧疤微微一颤。'
   }
   return '已处理。'
@@ -211,6 +211,8 @@ try {
   await page.getByLabel('分镜 1 标题').fill('茶馆试探')
   await page.getByLabel('分镜 1 详情').fill('沈砚出示青玉佩，观察掌柜左手小指旧疤')
   await page.getByLabel('分镜 1 幕后备注').fill('绝密：掌柜是前朝死士')
+  assert.equal(await page.getByLabel('起草方式').inputValue(), 'quick')
+  await page.getByLabel('起草方式').selectOption('full')
   await page.getByRole('button', { name: '开始生成本章初稿' }).click()
 
   // Wait for Mode B pipeline delivery & mounted annotations (without forcing Chief drawer open)!
@@ -290,13 +292,13 @@ try {
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
 
-  // Render the same running graph in the pinned panel and in a historic chat bubble.
+  // The pinned graph is deduplicated from chat, so use two distinct running graphs.
   const book = library.get(library.list()[0].id)
   const chapter = book.chapters()[0]
   const held = Promise.withResolvers()
   const activity = '正在逐段核对前章人物关系与本章伏笔。'.repeat(5)
   const identifier = 'upstream_request_'.repeat(18)
-  const trace = scheduler.startGraph(book, {
+  const startTrace = () => scheduler.startGraph(book, {
     kind: 'annotations_review', chapter: chapter.id,
     nodes: [
       ...['editor', 'continuity'].map(role => ({
@@ -307,16 +309,19 @@ try {
         run: async () => { throw new Error('查阅失败：' + identifier) } },
     ],
   })
+  const traces = [startTrace(), startTrace()]
   try {
-    book.addChiefMessage({ role: 'chief', scope: 'chapter', scopeId: chapter.id,
-      content: '本章审稿进度', workflowId: trace.graphId })
+    for (const trace of traces) {
+      book.addChiefMessage({ role: 'chief', scope: 'chapter', scopeId: chapter.id,
+        content: '本章审稿进度', workflowId: trace.graphId })
+    }
     await page.evaluate(() => {
       localStorage.setItem('xuande.assistantWidth', '370')
       localStorage.setItem('xuande.assistantVisible', '1')
     })
     await page.goto(url + '/?view=manuscript&book=' + book.bookId)
     await page.locator('.mobile-tabs').getByRole('button', { name: '主编' }).click()
-    const cards = page.locator('.wf-trace-card:visible').filter({ hasText: activity })
+    const cards = page.locator('.v2-chief-chat .wf-trace-card:visible').filter({ hasText: activity })
     for (const width of [320, 375, 430, 1280]) {
       await page.setViewportSize({ width, height: 844 })
       await cards.nth(1).waitFor()
@@ -333,7 +338,7 @@ try {
           const rect = selector => el.querySelector(selector).getBoundingClientRect()
           return { width: el.clientWidth, overflow: el.scrollWidth - el.clientWidth,
             titleBottom: rect('.node-running .wf-node-label').bottom,
-            activityTop: rect('.node-running .wf-node-live').top,
+            activityTop: rect('.node-running .wf-node-subline.is-live').top,
             pageOverflow: document.documentElement.scrollWidth - innerWidth }
         })
         assert.ok(metrics.width > 160 && metrics.width < 480, JSON.stringify({ width, ...metrics }))
@@ -341,7 +346,7 @@ try {
         assert.ok(metrics.activityTop >= metrics.titleBottom - 1, '进度应在标题的下一行')
       }
     }
-  } finally { held.resolve(); await trace.done }
+  } finally { held.resolve(); await Promise.all(traces.map(trace => trace.done)) }
 
   const pending = orchestrator.startDraftPipeline(book, chapter.id, { applyToDraft: false })
   await pending.done

@@ -52,7 +52,7 @@ test('跨书写作参考全链路：书级默认继承、章级/单次覆盖、�
     }
 
     // 5. Scene draft writer
-    if (payload?.scene) {
+    if (payload?.scene || payload?.scenes) {
       capturedCalls.push({ roleGuess: 'writer_scene', payload })
       return '雨幕低垂，沈砚穿过青石长街，在拐角与灰衣人错身而过，掌心多了一张微潮的纸条。'
     }
@@ -178,6 +178,7 @@ test('跨书写作参考全链路：书级默认继承、章级/单次覆盖、�
   const gen1 = (
     await req('POST', `/api/books/${targetBook.id}/chapters/${targetCh.id}/draft/generate`, {
       instruction: '写一场雨夜街头接头',
+      mode: 'full',
     })
   ).json()
   const g1 = await waitGraph(targetBook.id, gen1.graphId)
@@ -270,6 +271,7 @@ test('跨书写作参考全链路：书级默认继承、章级/单次覆盖、�
   const g4 = await waitGraph(targetBook.id, genDisabled.graphId)
   assert.equal(g4.status, 'done')
   const sceneNoRef = capturedCalls.find((c) => c.roleGuess === 'writer_scene')
+  assert.ok(sceneNoRef?.payload.scenes.length)
   assert.equal(sceneNoRef?.payload?.styleReferences, undefined)
 })
 

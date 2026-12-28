@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { buildApp } from '../apps/server/app.js'
 import { gateway } from './gateway.js'
 
-test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修 + 方式B并行终审）与路径B（无硬伤跳过自修终审）', async (t) => {
+test('单章初稿：快速整章起草、分场审稿与自修、并发编辑保护和重试', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'xuande-v2-draft-'))
   let mode: 'defect_then_clean' | 'clean_first_try' = 'defect_then_clean'
   let reviewContinuityCalls = 0
@@ -14,8 +14,8 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
   let writerRepairCalls = 0
 
   let pauseWriter: (() => Promise<void>) | undefined
+  let truncateDraft = false
   const mock = await gateway(async ({ payload }) => {
-    if (payload?.scene && pauseWriter) await pauseWriter()
     // 1. Planner compiles SceneSpec[] (with parallel tracks: dependsOn: [])
     if (payload?.task?.includes('beatIds')) {
       return JSON.stringify([
@@ -133,6 +133,7 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
 
     // 5. Writer scene drafting
     if (payload?.scene) {
+      if (pauseWriter) await pauseWriter()
       if (payload.scene.pov === '沈砚') {
         if (mode === 'defect_then_clean') {
           return '雨夜茶馆寂静。沈砚左手拿刀拍在桌上。'
@@ -140,6 +141,11 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
         return '雨夜茶馆寂静。沈砚用右手将青玉佩压在案上，掌柜左手小指的旧疤微微一颤。'
       }
       return '后巷灯影晃动，陆青横刀拦住了马车。'
+    }
+    if (payload?.scenes) {
+      if (pauseWriter) await pauseWriter()
+      if (truncateDraft) return { text: '沈砚刚要开口，', finishReason: 'length' as const }
+      return '沈砚把青玉佩压在案上。\n\n后巷灯影晃动，陆青横刀拦住了马车。'
     }
     return '[]'
   })
@@ -180,7 +186,7 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
 
   // === Path A: Hard defects trigger 1 round auto-repair + Mode B parallel final review ===
   mode = 'defect_then_clean'
-  const rA = await req('POST', `${bp}/chapters/${ch1.id}/draft/generate`, {})
+  const rA = await req('POST', `${bp}/chapters/${ch1.id}/draft/generate`, { mode: 'full' })
   await scheduler.waitGraph(rA.graphId)
   const gA = await req('GET', `${bp}/workflows/${rA.graphId}`)
   assert.equal(gA.status, 'done')
@@ -223,7 +229,7 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
     ],
   })
 
-  const rB = await req('POST', `${bp}/chapters/${ch2.id}/draft/generate`, {})
+  const rB = await req('POST', `${bp}/chapters/${ch2.id}/draft/generate`, { mode: 'full' })
   await scheduler.waitGraph(rB.graphId)
   const gB = await req('GET', `${bp}/workflows/${rB.graphId}`)
   assert.equal(gB.status, 'done')
@@ -242,7 +248,7 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
   const resume = Promise.withResolvers<void>()
   pauseWriter = () => { started.resolve(); return resume.promise }
   const cp = `${bp}/chapters/${ch2.id}`
-  const graph = await req('POST', cp + '/draft/generate', {})
+  const graph = await req('POST', cp + '/draft/generate', { mode: 'full' })
   await started.promise
   const old = book.draft(book.chapter(ch2.id))
   const edited = await req('PUT', cp + '/draft', { ...old, text: '作者在生成期间的手改。' })
@@ -264,4 +270,72 @@ test('V2 单章初稿方式 B 全闭环：路径A（硬伤触发最多1轮自修
   const applied = await req('GET', bp + '/workflows/' + graph.graphId)
   assert.equal(applied.summary.resolution, 'applied')
   assert.equal(applied.summary.text, candidate.summary.text)
+
+  // Default drafting must stay at one planner request and one writer request even with multiple scenes.
+  pauseWriter = undefined
+  const ch3 = await req('POST', `${bp}/chapters`, { title: '第三章 茶馆再会', volume: '第一卷' })
+  const quickPath = `${bp}/chapters/${ch3.id}`
+  book.saveOutlineUnchecked(ch3.id, '沈砚试探掌柜，陆青在后巷截车。')
+  await req('PUT', quickPath + '/target-words', { targetWords: 3000 })
+  mock.calls.length = 0
+  const quick = await req('POST', quickPath + '/draft/generate', {})
+  await scheduler.waitGraph(quick.graphId)
+  const result = await req('GET', bp + '/workflows/' + quick.graphId)
+  assert.equal(result.status, 'done')
+  assert.deepEqual(result.nodes.map((n: any) => n.nodeKey), ['plan_scenes', 'draft_scenes', 'deliver_draft'])
+  assert.equal(result.summary.mode, 'quick')
+  assert.equal(result.summary.mountedAnnotationCount, 0)
+  assert.equal(result.summary.repairTriggered, false)
+  assert.equal(result.summary.appliedToDraft, true)
+  assert.equal(mock.calls.length, 2)
+  const [plan, draft] = mock.calls
+  assert.equal(plan.payload.chapterOutline, '沈砚试探掌柜，陆青在后巷截车。')
+  assert.ok(mock.calls.every((c) => !c.body.tools?.length))
+  assert.deepEqual(draft.payload.scenes.map((s: any) => s.pov), ['沈砚', '陆青'])
+  assert.deepEqual(result.nodes[1].result.writerMaterials, [draft.payload])
+  assert.equal(draft.payload.chapterWordBudget.target, 3000)
+  assert.equal(JSON.parse(book.chapter(ch3.id).scenes).length, 2)
+  const prose = book.draft(book.chapter(ch3.id)).text
+  assert.equal(prose, '沈砚把青玉佩压在案上。\n\n后巷灯影晃动，陆青横刀拦住了马车。')
+
+  // A reused scene plan needs no model work before the writer. Concurrent edits still win.
+  mock.calls.length = 0
+  const writing = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  pauseWriter = () => { writing.resolve(); return finish.promise }
+  const reused = await req('POST', quickPath + '/draft/generate', { reuseExistingScenes: true })
+  await writing.promise
+  await req('PUT', quickPath + '/draft', { ...book.draft(book.chapter(ch3.id)), text: '作者改稿。' })
+  finish.resolve()
+  await scheduler.waitGraph(reused.graphId)
+  assert.equal(mock.calls.length, 1)
+  const pending = await req('GET', bp + '/workflows/' + reused.graphId)
+  assert.equal(pending.summary.appliedToDraft, false)
+  assert.equal(pending.summary.text, prose)
+  assert.equal(book.draft(book.chapter(ch3.id)).text, '作者改稿。')
+
+  // Never install a chapter that hit the model's token limit. Retry only the failed writer.
+  truncateDraft = true
+  pauseWriter = undefined
+  const truncated = await req('POST', quickPath + '/draft/generate', {})
+  await scheduler.waitGraph(truncated.graphId)
+  const failed = await req('GET', bp + '/workflows/' + truncated.graphId)
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.summary.error, /截断/)
+  assert.equal(book.draft(book.chapter(ch3.id)).text, '作者改稿。')
+  truncateDraft = false
+  mock.calls.length = 0
+  const retry = await req('POST', bp + '/workflows/' + truncated.graphId + '/retry', {})
+  await scheduler.waitGraph(retry.graphId)
+  const retried = await req('GET', bp + '/workflows/' + retry.graphId)
+  assert.equal(retried.status, 'done')
+  assert.equal(retried.summary.mode, 'quick')
+  assert.equal(mock.calls.length, 1)
+  assert.equal(book.draft(book.chapter(ch3.id)).text, prose)
+
+  const review = await req('POST', quickPath + '/annotations/review', {})
+  await scheduler.waitGraph(review.graphId)
+  const reviewed = await req('GET', bp + '/workflows/' + review.graphId)
+  assert.equal(reviewed.status, 'done')
+  assert.ok(reviewed.summary.mountedCount > 0)
 })

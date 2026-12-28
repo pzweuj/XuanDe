@@ -107,7 +107,7 @@ test('V2 写手物理防火墙：分镜 secretNote、隐藏词条、人物私密
       ])
     }
     if (payload?.allowedEdits) return '[]'
-    if (payload?.scene || payload?.selection || payload?.draft) {
+    if (payload?.scene || payload?.scenes || payload?.selection || payload?.draft) {
       writerRawCalls.push(raw)
       return '夜雨敲窗，茶杯微微晃动。沈砚收回视线。'
     }

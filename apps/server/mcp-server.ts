@@ -1826,7 +1826,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
     {
       name: 'start_workflow',
       description:
-        '触发 XuanDe 内置 AI 编辑部 DAG 工作流：立项蓝图（blueprint_generate）、批量章纲（blueprint_outlines）、单章初稿闭环（draft_generate）、三路 AI 复审（review_annotations）、确认式改稿（revise_execute）、章节归档（archive_chapter）或归档反推小纲/分镜（archive_reverse_sync）。使用 manage_workflow(action="get", bookId, graphId) 追踪工作流。',
+        '触发 XuanDe 内置 AI 编辑部 DAG 工作流：立项蓝图（blueprint_generate）、批量章纲（blueprint_outlines）、单章初稿（draft_generate）、三路 AI 复审（review_annotations）、确认式改稿（revise_execute）、章节归档（archive_chapter）或归档反推小纲/分镜（archive_reverse_sync）。使用 manage_workflow(action="get", bookId, graphId) 追踪工作流。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1849,7 +1849,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           params: {
             type: 'object',
             description:
-              '工作流参数：draft_generate({instruction,reuseExistingScenes,applyToDraft,styleReferences})；revise_execute({mode,annotationIds,instruction,styleReferences})；blueprint_generate({masterOutline,targetVolumes,targetChapters,chapterTargetWords})；blueprint_outlines({volumeName,chapterIds,instruction,overwriteExisting})；archive_reverse_sync({target})。',
+              '工作流参数：draft_generate({mode,instruction,reuseExistingScenes,applyToDraft,styleReferences})，mode 默认 quick 整章起草，full 分场起草并审稿自修；revise_execute({mode,annotationIds,instruction,styleReferences})；blueprint_generate({masterOutline,targetVolumes,targetChapters,chapterTargetWords})；blueprint_outlines({volumeName,chapterIds,instruction,overwriteExisting})；archive_reverse_sync({target})。',
           },
         },
         required: ['bookId', 'kind'],
@@ -1885,6 +1885,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         if (kind === 'draft_generate') {
           assertNoExternalDeadlock(['planner', 'writer'], ctx)
           return orchestrator.startDraftPipeline(b, ch.id, {
+            mode: z.enum(['quick', 'full']).optional().parse(p.mode),
             instruction: typeof p.instruction === 'string' ? p.instruction : undefined,
             reuseExistingScenes: typeof p.reuseExistingScenes === 'boolean' ? p.reuseExistingScenes : undefined,
             applyToDraft: typeof p.applyToDraft === 'boolean' ? p.applyToDraft : undefined,

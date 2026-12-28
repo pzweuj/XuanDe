@@ -79,7 +79,7 @@ const mock = await gateway(({ payload }) => {
   if (payload?.storyboards && payload?.draft)
     return JSON.stringify([])
   if (
-    payload?.task?.includes('每场') ||
+    (payload?.task?.includes('每场') && !payload?.scenes) ||
     payload?.task?.includes('beatIds') ||
     payload?.task?.includes('分场单')
   )
@@ -95,7 +95,7 @@ const mock = await gateway(({ payload }) => {
       },
     ])
   if (payload?.allowedEdits) return '[]'
-  if (payload?.scene || payload?.revisionDirective || payload?.repairDirectives || payload?.draft)
+  if (payload?.scene || payload?.scenes || payload?.revisionDirective || payload?.repairDirectives || payload?.draft)
     return '夜雨拍打着黑水渡的木栈道。林远把旧船票摊在桌面，指节因手背的血口微微一滞。\n\n苏晴只扫了一眼，便将茶盏推向账册边缘。'
   return '建议先用渡口潮声起笔，让林远摸到旧船票时自然带出旧伤，再切入苏晴的试探。'
 })
@@ -186,7 +186,7 @@ try {
 
   // 3. Build rich Literary Assets: Characters + Lore + Volume Summary
   await page.locator('.app-nav').getByRole('button', { name: '人物设定', exact: true }).click()
-  await page.getByRole('button', { name: '新增人物卡' }).click()
+  await page.getByRole('button', { name: '新增人物卡' }).first().click()
   await page.getByLabel('人物姓名').fill('林远')
   await page.getByLabel('身份', { exact: true }).fill('黑水渡资深船工')
   await page.getByLabel('角色定位').selectOption('protagonist')
@@ -199,7 +199,7 @@ try {
   await page.getByRole('button', { name: '保存人物卡' }).click()
   await page.getByRole('article', { name: '林远' }).waitFor()
 
-  await page.getByRole('button', { name: '新增人物卡' }).click()
+  await page.getByRole('button', { name: '新增人物卡' }).first().click()
   await page.getByLabel('人物姓名').fill('苏晴')
   await page.getByLabel('身份', { exact: true }).fill('茶棚女东家')
   await page.getByLabel('角色定位').selectOption('major')
@@ -274,19 +274,29 @@ try {
   await page.getByText('找到', { exact: false }).waitFor()
   await shot('07-global-search')
 
-  // Jump to chapter 2, edit storyboard, trigger V2 Mode B generation & inspect pure Chief desk!
+  // Draft directly from the latest outline and storyboard with the default two requests.
   await page.locator('.app-nav').getByRole('button', { name: /第二章 账房试探/ }).click()
   await page.getByRole('tab', { name: /分镜与小纲/ }).click()
   await page.getByLabel('本章核心想法').fill('林远和苏晴在茶棚交锋，控制节奏。')
+  assert.equal(await page.getByLabel('起草方式').inputValue(), 'quick')
+  const outline = '林远与苏晴在茶棚核对旧船票。'
+  await page.getByLabel('分镜视图本章小纲').fill(outline)
+  const beforeDraft = mock.calls.length
   await page.getByRole('button', { name: '开始生成本章初稿' }).click()
   await page.waitForFunction(
     () => document.querySelector('textarea[aria-label="章节正文"]')?.value.includes('木栈道'),
   )
+  const drafting = mock.calls.slice(beforeDraft)
+  assert.equal(drafting.length, 2)
+  assert.equal(drafting[0].payload.chapterOutline, outline)
+  assert.match(drafting[0].payload.intent, /茶棚交锋/)
+  assert.ok(drafting[1].payload.scenes.length)
   await shot('08-manuscript-v2')
 
   // Mobile 390px overflow check across Literary Asset Center
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: '主导航' }).click()
+  await page.getByRole('button', { name: /文学资产/, expanded: false }).click()
   await page.locator('.app-nav').getByRole('button', { name: '正史台账', exact: true }).click()
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await shot('11-mobile-canon')

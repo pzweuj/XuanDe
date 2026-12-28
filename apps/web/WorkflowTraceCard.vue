@@ -483,7 +483,7 @@ async function cancel() {
               </div>
             </div>
             <div v-else-if="node.result?.writerMaterials" class="wf-sub-block">
-              <strong>执笔脱敏底料验密（{{ node.result.writerMaterials.length }} 场）</strong>
+              <strong>执笔脱敏材料（{{ node.result.sceneCount ?? node.result.writerMaterials.length }} 场）</strong>
               <pre class="wf-json">{{ JSON.stringify(node.result.writerMaterials, null, 2) }}</pre>
             </div>
             <pre v-else-if="Object.keys(node.result || {}).length" class="wf-json">{{
@@ -497,8 +497,11 @@ async function cancel() {
         <div class="wf-summary-metrics">
           <span>字数：<strong>{{ graph.summary.wordCount ?? 0 }}</strong></span>
           <span>分场：<strong>{{ graph.summary.sceneCount ?? 0 }}</strong></span>
-          <span>自修：<strong>{{ graph.summary.repairTriggered ? '已自修 1 轮 + 方式B终审' : '无硬伤直通' }}</strong></span>
-          <span>挂载批注：<strong>{{ graph.summary.mountedAnnotationCount ?? 0 }}</strong> 条</span>
+          <span v-if="graph.summary.mode === 'quick'">快速起草 · 未审稿</span>
+          <template v-else>
+            <span>自修：<strong>{{ graph.summary.repairTriggered ? '已修订 1 轮并复核' : '初审未发现硬伤' }}</strong></span>
+            <span>挂载批注：<strong>{{ graph.summary.mountedAnnotationCount ?? 0 }}</strong> 条</span>
+          </template>
         </div>
         <div v-if="graph.summary.repairSummary" class="wf-summary-note">
           {{ graph.summary.repairSummary }}

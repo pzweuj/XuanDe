@@ -918,7 +918,7 @@ export function buildChiefTools(
       name: 'dispatch_draft',
       label: '派发初稿生成工作流',
       description:
-        '仅在作者明确要求开始起草或生成初稿时调用：启动单章初稿方式 B 全闭环 DAG 工作流。绝不可擅自起草。',
+        '仅在作者明确要求开始起草或生成初稿时调用。策划脱敏分场后由执笔一次写完整章，不自动审稿或自修。绝不可擅自起草。',
       parameters: {
         type: 'object',
         properties: {

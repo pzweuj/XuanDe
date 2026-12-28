@@ -7,6 +7,7 @@ import {
   states,
   subscribeWorkflowGraph,
   type ChapterStoryboard,
+  type DraftMode,
   type Scene,
   type StoryboardBeat,
   type StyleReference,
@@ -37,7 +38,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   saved: [sb: ChapterStoryboard]
   outlineSaved: [text: string]
-  generateDraft: [instruction: string]
+  generateDraft: [mode: DraftMode]
   reverseSyncStarted: [graphId: string, target: ReverseSyncTarget]
   reverseSyncDone: [graph: WorkflowGraph]
 }>()
@@ -45,7 +46,7 @@ const emit = defineEmits<{
 const outlineText = ref(props.outline || '')
 const outlineVersion = ref('')
 const outlineDirty = ref(false)
-const outlineSaving = ref(false)
+const outlineSaving = ref<Promise<{ version: string }> | null>(null)
 const outlineInputRef = ref<HTMLTextAreaElement | null>(null)
 let lastAutoOutlineHeight: number | null = null
 let manualOutlineHeight = false
@@ -61,11 +62,13 @@ const styleReferences = ref<StyleReference[]>(
     focusTags: [...(r.focusTags || [])],
   })),
 )
-const saving = ref(false)
+const saving = ref<Promise<ChapterStoryboard> | null>(null)
+let storyboardEdit = 0
 const dirty = ref(false)
 const statusMsg = ref('')
 const errorMsg = ref('')
 const showMachineScenes = ref(false)
+const draftMode = ref<DraftMode>('quick')
 const dragIndex = ref<number | null>(null)
 
 const outlineSyncStarting = ref(false)
@@ -251,6 +254,7 @@ function scheduleOutlineSave() {
 }
 
 function scheduleStoryboardSave() {
+  storyboardEdit++
   dirty.value = true
   if (sbTimer !== undefined) window.clearTimeout(sbTimer)
   sbTimer = window.setTimeout(() => {
@@ -261,12 +265,13 @@ function scheduleStoryboardSave() {
 
 async function refreshOutlineFromServer() {
   if (!props.bookId || !props.chapterId) return
+  const previous = outlineText.value
   const targetBook = props.bookId
   const targetChapter = props.chapterId
   const ol = await api<{ text: string; version: string }>(
     `/books/${targetBook}/chapters/${targetChapter}/outline`,
   )
-  if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
+  if (props.bookId !== targetBook || props.chapterId !== targetChapter || previous !== outlineText.value) return
   outlineText.value = ol.text || ''
   outlineVersion.value = ol.version || ''
   outlineDirty.value = false
@@ -275,12 +280,13 @@ async function refreshOutlineFromServer() {
 
 async function refreshStoryboardFromServer() {
   if (!props.bookId || !props.chapterId) return
+  const edit = storyboardEdit
   const targetBook = props.bookId
   const targetChapter = props.chapterId
   const sb = await api<ChapterStoryboard>(
     `/books/${targetBook}/chapters/${targetChapter}/storyboard`,
   )
-  if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
+  if (props.bookId !== targetBook || props.chapterId !== targetChapter || edit !== storyboardEdit) return
   chapterIntent.value = sb.chapterIntent || ''
   beats.value = (sb.storyboards || []).map((b) => ({ ...b }))
   styleReferencesMode.value = sb.styleReferencesMode || 'inherit'
@@ -443,6 +449,7 @@ async function loadChapterData(softReload = false) {
 watch(
   () => [props.bookId, props.chapterId],
   () => {
+    draftMode.value = 'quick'
     scheduleOutlineResize(true)
     void loadChapterData(false)
   },
@@ -482,6 +489,7 @@ defineExpose({
 const mustHitCount = computed(() => beats.value.filter((b) => b.priority === 'must_hit').length)
 
 function addBeat() {
+  storyboardEdit++
   beats.value.push({
     id: 'beat_' + clientId().slice(0, 8),
     title: '',
@@ -526,28 +534,28 @@ async function saveOutline(silent = false, keepalive = false) {
     window.clearTimeout(outlineTimer)
     outlineTimer = undefined
   }
-  outlineSaving.value = true
   errorMsg.value = ''
   const targetBook = props.bookId
   const targetChapter = props.chapterId
   const savedText = outlineText.value
   try {
-    const res = await api<{ version: string }>(
+    outlineSaving.value = api<{ version: string }>(
       `/books/${targetBook}/chapters/${targetChapter}/outline`,
       'PUT',
       { text: savedText, version: outlineVersion.value },
       { keepalive },
     )
+    const res = await outlineSaving.value
     if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     outlineVersion.value = res.version
-    outlineDirty.value = false
+    outlineDirty.value = outlineText.value !== savedText
     if (!silent) statusMsg.value = '本章小纲已保存'
     emit('outlineSaved', savedText)
   } catch (e: any) {
     if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     errorMsg.value = e?.message || '保存小纲失败'
   } finally {
-    outlineSaving.value = false
+    outlineSaving.value = null
   }
 }
 
@@ -557,7 +565,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
     window.clearTimeout(sbTimer)
     sbTimer = undefined
   }
-  saving.value = true
+  const edit = storyboardEdit
   errorMsg.value = ''
   const targetBook = props.bookId
   const targetChapter = props.chapterId
@@ -569,7 +577,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
         id: b.id || 'beat_' + clientId().slice(0, 8),
         title: b.title.trim() || `分镜 ${i + 1}`,
       }))
-    const saved = await api<ChapterStoryboard>(
+    saving.value = api<ChapterStoryboard>(
       `/books/${targetBook}/chapters/${targetChapter}/storyboard`,
       'PUT',
       {
@@ -580,7 +588,8 @@ async function saveStoryboard(silent = false, keepalive = false) {
       },
       { keepalive },
     )
-    if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
+    const saved = await saving.value
+    if (props.bookId !== targetBook || props.chapterId !== targetChapter || edit !== storyboardEdit) return
     if (!silent) {
       beats.value = saved.storyboards.map((b) => ({ ...b }))
       statusMsg.value = '导演分镜已保存'
@@ -596,7 +605,7 @@ async function saveStoryboard(silent = false, keepalive = false) {
     if (props.bookId !== targetBook || props.chapterId !== targetChapter) return
     errorMsg.value = e?.message || '保存分镜失败'
   } finally {
-    saving.value = false
+    saving.value = null
   }
 }
 
@@ -680,6 +689,7 @@ async function cancelSyncGraph(graph: WorkflowGraph | null) {
 }
 
 async function onStyleRefUpdate(payload: { mode: StyleReferencesMode; refs: StyleReference[] }) {
+  storyboardEdit++
   styleReferencesMode.value = payload.mode
   styleReferences.value = payload.refs.map((r) => ({
     ...r,
@@ -690,10 +700,13 @@ async function onStyleRefUpdate(payload: { mode: StyleReferencesMode; refs: Styl
 }
 
 async function saveAllAndGenerate() {
-  clearTimers()
-  if (outlineDirty.value) await saveOutline(true)
-  if (dirty.value) await saveStoryboard(true)
-  emit('generateDraft', '')
+  const chapter = props.chapterId
+  // Clicking the button can blur an editor and start its autosave before the click handler runs.
+  await Promise.allSettled([outlineSaving.value, saving.value])
+  if (props.chapterId !== chapter) return
+  await flushPendingSaves()
+  if (props.chapterId !== chapter || outlineDirty.value || dirty.value) return
+  emit('generateDraft', draftMode.value)
 }
 </script>
 
@@ -733,7 +746,7 @@ async function saveAllAndGenerate() {
             <button
               type="button"
               class="v2-mini-btn v2-nowrap-btn"
-              :disabled="!outlineDirty || outlineSaving || outlineSyncRunning"
+              :disabled="!outlineDirty || !!outlineSaving || outlineSyncRunning"
               @click="saveOutline(false)"
             >
               <UiIcon name="save" />{{ outlineSaving ? '保存中…' : outlineDirty ? '保存小纲' : '已保存' }}
@@ -816,7 +829,7 @@ async function saveAllAndGenerate() {
             <button
               type="button"
               class="v2-mini-btn v2-nowrap-btn"
-              :disabled="saving || storyboardSyncRunning"
+              :disabled="!!saving || storyboardSyncRunning"
               @click="saveStoryboard(false)"
             >
               <UiIcon name="save" />{{ saving ? '保存中…' : dirty ? '保存分镜' : '已保存' }}
@@ -864,7 +877,7 @@ async function saveAllAndGenerate() {
         </div>
 
         <p v-if="!beats.length" class="v2-empty">
-          还没有细节分镜卡片。你可以点击「新增分镜卡片」写下必达的动作、台词、物件或反转点，系统会在初稿内审时逐条核对是否落地；已归档章节也可点击上方「从归档拆分分镜」自动反推。
+          可直接按小纲起草，也可以点击「新增分镜卡片」写下必达的动作、台词、物件或反转点。审稿时会逐条核对。已归档章节也可点击「从归档拆分分镜」自动反推。
         </p>
 
         <div class="v2-beats-list">
@@ -978,8 +991,14 @@ async function saveAllAndGenerate() {
         />
 
         <footer v-if="!readonly" class="v2-sb-cta-bar">
+          <select v-model="draftMode" aria-label="起草方式" :disabled="generating">
+            <option value="quick">快速起草</option>
+            <option value="full">分场起草并审稿</option>
+          </select>
           <div class="v2-sb-cta-hint">
-            手动触发才起草：自动执行「并行考据 → 策划编译脱敏分场 → 执笔群起草 → 3路并行初审 → 硬伤最多自修1轮 → 方式B并行终审 → 交付并挂载批注」。
+            {{ draftMode === 'quick'
+              ? '策划整理脱敏分场后，执笔一次写完整章。需要批注时，可在正文页点击「AI 复审」。'
+              : '逐场写作后检查连续性、文笔和分镜。发现硬伤时自动修订一轮，复核后交付正文和批注。' }}
           </div>
           <button
             type="button"
@@ -987,7 +1006,7 @@ async function saveAllAndGenerate() {
             :disabled="generating || outlineSyncRunning || storyboardSyncRunning"
             @click="saveAllAndGenerate"
           >
-            <UiIcon name="spark" />{{ generating ? '编辑部正在执行初稿闭环…' : '开始生成本章初稿' }}
+            <UiIcon name="spark" />{{ generating ? '正在生成初稿…' : '开始生成本章初稿' }}
           </button>
         </footer>
       </div>

@@ -238,6 +238,7 @@ export const STYLE_FOCUS_PRESETS = [
 ] as const
 
 export type StyleReferencesMode = 'inherit' | 'custom' | 'none'
+export type DraftMode = 'quick' | 'full'
 
 export interface StyleReference {
   bookId: string
@@ -870,7 +871,7 @@ export const decisionScopeNames: Record<EditorialDecision['scope'], string> = {
 export const workflowKindNames: Record<string, string> = {
   blueprint: '立项蓝图生成',
   blueprint_outlines: '批量小纲生成',
-  draft_generate: '初稿方式B闭环',
+  draft_generate: '章节初稿',
   annotations_review: 'AI 复审挂载批注',
   revise_local: '局部并行修订',
   revise_chapter: '整章统筹修订',

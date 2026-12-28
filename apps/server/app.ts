@@ -1272,11 +1272,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return { graphId, target: body.target }
   })
 
-  // 3. Single-Chapter Draft Generation (Stage 3: Author-triggered Mode B Full Closed Loop)
+  // 3. Single-chapter drafting, with optional full review and repair.
   app.post(cp + '/draft/generate', async (r) => {
     const b = book(r), chId = cid(r)
     const body = z
       .object({
+        mode: z.enum(['quick', 'full']).optional(),
         instruction: z.string().max(12000).optional(),
         reuseExistingScenes: z.boolean().optional(),
         applyToDraft: z.boolean().optional(),
