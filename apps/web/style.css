@@ -6496,7 +6496,7 @@ summary {
     padding: 0 4px;
     font-size: 10px;
   }
-  .v2-clean-topbar .v2-more-wrap {
+  .editor-tools.v2-clean-topbar .v2-more-wrap {
     grid-column: 2;
     grid-row: 1;
     flex: none;
@@ -6851,16 +6851,36 @@ summary {
     min-width: var(--topbar-control-h);
     padding: 0 6px;
   }
+  .editor-tools.v2-clean-topbar .editor-tools-actions,
+  .finalized-revise-actions {
+    width: 100%;
+    gap: 4px;
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .editor-tools.v2-clean-topbar .editor-tools-actions > button,
+  .finalized-revise-actions button {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding-inline: 2px;
+    gap: 3px;
+  }
+  .finalized-revise-actions button {
+    min-height: 32px;
+  }
+  .finalized-revise-actions .ui-icon {
+    width: 13px;
+    height: 13px;
+  }
 }
 
 @media (max-width: 430px) {
-  .editor-tools.v2-clean-topbar .editor-tools-actions {
-    gap: 4px;
+  /* The same count is already visible in the prose tab above the actions. */
+  .editor-tools-actions .v2-rail-count {
+    display: none;
   }
   .editor-tools.v2-clean-topbar .editor-tools-actions > button {
-    padding: 0 6px;
     font-size: 11.5px;
-    gap: 3px;
   }
   .editor-tools.v2-clean-topbar .editor-tools-actions > button .ui-icon {
     width: 12px;
@@ -6868,8 +6888,14 @@ summary {
   }
 }
 
-@media (max-width: 350px) {
+@media (max-width: 390px) {
   .editor-tools.v2-clean-topbar .editor-tools-actions > button:not(.primary) .ui-icon {
+    display: none;
+  }
+}
+
+@media (max-width: 350px) {
+  .finalized-revise-actions .ui-icon {
     display: none;
   }
 }

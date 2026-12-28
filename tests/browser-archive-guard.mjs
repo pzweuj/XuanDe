@@ -168,6 +168,35 @@ try {
   await editor.fill('第一章雨夜渡口，林远提灯站在青石阶旁，远方传来梆声。')
   const updateBtn = page.getByRole('button', { name: '更新定稿并静默归档' })
   await updateBtn.waitFor()
+  // All chapter actions must be reachable without scrolling a toolbar horizontally.
+  for (const width of [320, 350, 360, 375, 390, 393, 430, 431, 520, 521, 768]) {
+    await page.setViewportSize({ width, height: 844 })
+    for (const [selector, count] of [['.editor-tools-actions', 5], ['.finalized-revise-actions', 3]]) {
+      const metrics = await page.locator(selector).evaluate(row => {
+        const buttons = [...row.querySelectorAll('button')]
+        const bounds = row.getBoundingClientRect()
+        return {
+          count: buttons.length,
+          rows: new Set(buttons.map(btn => btn.offsetTop)).size,
+          overflow: row.scrollWidth - row.clientWidth,
+          clipped: buttons.filter(btn => {
+            const rect = btn.getBoundingClientRect()
+            return rect.left < Math.max(0, bounds.left) - 1 ||
+              rect.right > Math.min(innerWidth, bounds.right) + 1 ||
+              btn.scrollWidth > btn.clientWidth + 1
+          }).map(btn => btn.textContent.trim()),
+        }
+      })
+      assert.deepEqual(metrics, { count, rows: 1, overflow: 0, clipped: [] }, selector + ' at ' + width)
+    }
+  }
+  await page.setViewportSize({ width: 360, height: 800 })
+  if (process.env.CAPTURE_DIR) {
+    await page.screenshot({ path: join(process.env.CAPTURE_DIR, 'mobile-chapter-actions.png') })
+  }
+  await completeBtn.click()
+  await dialog.getByRole('button', { name: '取消', exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
   await updateBtn.click()
   await dialog.waitFor()
   assert.match(await dialog.textContent(), /确认更新定稿并重新归档/)
