@@ -42,7 +42,10 @@ import Assistant from './Assistant.vue'
 import ChiefChat from './ChiefChat.vue'
 import SelectionToolbar from './SelectionToolbar.vue'
 import AgentNotificationToast from './AgentNotificationToast.vue'
+import ActionDialog from './ActionDialog.vue'
+import ConfirmDialogHost from './ConfirmDialogHost.vue'
 import WorkflowTraceCard from './WorkflowTraceCard.vue'
+import { clearConfirmDialogs } from './confirmDialog'
 import {
   clearAllNotifications,
   dispatchTaskNotification,
@@ -105,7 +108,12 @@ const panel = ref<InstanceType<typeof Assistant>>()
 const assetChiefOpen = ref(false)
 const assetChiefRef = ref<InstanceType<typeof ChiefChat>>()
 const annotationRailRef = ref<AnnotationRailHandle | null>(null)
-const storyboardEditorRef = ref<{ reload: () => Promise<void>; flush?: () => Promise<void> | void; hasUnsaved?: () => boolean } | null>(null)
+const storyboardEditorRef = ref<{
+  reload: () => Promise<void>
+  flush?: () => Promise<void> | void
+  flushKeepalive?: () => Promise<void> | void
+  hasUnsaved?: () => boolean
+} | null>(null)
 const chapterMode = ref<'prose' | 'storyboard'>('prose')
 const reviewSelectMode = ref(false)
 const reviewSelectionRange = ref<{ start: number; end: number }>({ start: 0, end: 0 })
@@ -572,13 +580,34 @@ const breadcrumb = computed(() =>
 )
 const noteDrafts = new Map<string, Notes>()
 const notesSaving = ref(false)
-const notesChanged = computed(
-  () =>
-    book.value &&
-    Object.keys(noteLabels).some(
-      (key) => formNotes.value[key as keyof Notes] !== book.value!.notes[key as keyof Notes],
-    ),
+function normalizeNotes(src?: Partial<Notes>): Notes {
+  return {
+    world: src?.world ?? '',
+    outline: src?.outline ?? '',
+    characters: src?.characters ?? '',
+    notes: src?.notes ?? '',
+    style: src?.style ?? '',
+  }
+}
+watch(
+  () => book.value,
+  (b) => {
+    if (!b) {
+      formNotes.value = normalizeNotes()
+      return
+    }
+    const cached = noteDrafts.get(b.id)
+    formNotes.value = cached ? normalizeNotes(cached) : normalizeNotes(b.notes)
+  },
+  { immediate: true, flush: 'sync' },
 )
+const notesChanged = computed(() => {
+  if (!book.value) return false
+  const baseline = normalizeNotes(book.value.notes)
+  return Object.keys(noteLabels).some(
+    (key) => (formNotes.value[key as keyof Notes] ?? '') !== baseline[key as keyof Notes],
+  )
+})
 const pageHeading = ref<HTMLHeadingElement>()
 watch(workPage, async (page) => {
   sidebarOpen.value = false
@@ -634,7 +663,8 @@ function showPage(page: string, autoLoadChapter = true) {
 }
 function displayNotes(tab: AssetTab) {
   if (!book.value) return
-  formNotes.value = noteDrafts.get(book.value.id) ?? { ...book.value.notes }
+  const cached = noteDrafts.get(book.value.id)
+  formNotes.value = cached ? normalizeNotes(cached) : normalizeNotes(book.value.notes)
   noteTab.value = tab
   showPage('作品设定')
 }
@@ -844,6 +874,9 @@ function handleShortcut(e: KeyboardEvent) {
     return
   }
   if (!authed.value) return
+  if (typeof document !== 'undefined' && Number(document.body.dataset.xdDialogCount || '0') > 0) {
+    return
+  }
   if (e.key === 'Escape' && revisionModalGraph.value && !applyingRevision.value && !discardingRevision.value) {
     e.preventDefault()
     revisionModalGraph.value = null
@@ -853,21 +886,6 @@ function handleShortcut(e: KeyboardEvent) {
     e.preventDefault()
     showMoreMenu.value = false
     showTocMenu.value = false
-    return
-  }
-  if (e.key === 'Escape' && confirmReArchiveOpen.value && !completingChapter.value) {
-    e.preventDefault()
-    confirmReArchiveOpen.value = false
-    return
-  }
-  if (e.key === 'Escape' && confirmAiReviewOpen.value && !aiReviewSubmitting.value) {
-    e.preventDefault()
-    confirmAiReviewOpen.value = false
-    return
-  }
-  if (e.key === 'Escape' && confirmLogoutOpen.value && !loggingOut.value) {
-    e.preventDefault()
-    confirmLogoutOpen.value = false
     return
   }
   if (e.key === 'Escape' && assistantVisible.value && !settingsPage.value && !workPage.value && !isReadingView.value) {
@@ -1314,8 +1332,26 @@ async function confirmLogout() {
     loggingOut.value = false
   }
 }
+async function confirmLogoutWithSave() {
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    if (notesChanged.value && !bookLocked.value) {
+      await saveNotes()
+    }
+    await flushIfNeeded()
+    await api('/logout', 'POST')
+    confirmLogoutOpen.value = false
+    signedOut()
+  } catch (e) {
+    caught(e)
+  } finally {
+    loggingOut.value = false
+  }
+}
 function signedOut() {
   confirmLogoutOpen.value = false
+  clearConfirmDialogs()
   readingMode.value = false
   noteDrafts.clear()
   authed.value = false
@@ -1406,6 +1442,9 @@ function handlePageHide() {
       { text: text.value, base: d.revision, version: d.draft.version },
       { keepalive: true },
     ).catch(() => {})
+  }
+  if (storyboardEditorRef.value?.hasUnsaved?.()) {
+    void storyboardEditorRef.value.flushKeepalive?.()
   }
 }
 function handleOnline() {
@@ -3132,25 +3171,37 @@ async function openBookPendingCanon(id: string) {
 }
 function noteEdited() {
   if (!book.value) return
+  const baseline = normalizeNotes(book.value.notes)
+  const snapshot = normalizeNotes(formNotes.value)
+  const matches = Object.keys(noteLabels).every(
+    (key) => snapshot[key as keyof Notes] === baseline[key as keyof Notes],
+  )
+  if (matches) {
+    noteDrafts.delete(book.value.id)
+    return
+  }
   if (noteDrafts.size >= 6 && !noteDrafts.has(book.value.id)) {
     const oldest = noteDrafts.keys().next().value
     if (oldest) noteDrafts.delete(oldest)
   }
-  noteDrafts.set(book.value.id, formNotes.value)
+  noteDrafts.set(book.value.id, snapshot)
 }
 async function saveNotes() {
   if (!book.value || notesSaving.value || bookLocked.value) return
   const target = book.value.id
-  const saved = { ...formNotes.value }
+  const saved = normalizeNotes(formNotes.value)
   notesSaving.value = true
   try {
     await api('/books/' + target + '/notes', 'PUT', saved)
-    if (book.value?.id === target) book.value.notes = saved
+    if (book.value?.id === target) {
+      book.value.notes = saved
+      formNotes.value = normalizeNotes(saved)
+    }
     const draft = noteDrafts.get(target)
     if (
       draft &&
       Object.keys(noteLabels).every(
-        (key) => draft[key as keyof Notes] === saved[key as keyof Notes],
+        (key) => (draft[key as keyof Notes] ?? '') === saved[key as keyof Notes],
       )
     )
       noteDrafts.delete(target)
@@ -4153,7 +4204,12 @@ function archiveRange() {
             </div>
           </div>
 
-          <div v-if="inlineChapterGraphId && book" class="v2-inline-wf-bar" role="status" aria-label="本章协作工作流进度">
+          <div
+            v-if="chapterMode === 'storyboard' && inlineChapterGraphId && book"
+            class="v2-inline-wf-bar is-storyboard"
+            role="status"
+            aria-label="本章协作工作流进度"
+          >
             <WorkflowTraceCard
               :book-id="book.id"
               :graph-id="inlineChapterGraphId"
@@ -4237,6 +4293,25 @@ function archiveRange() {
             </aside>
 
             <div :key="detail.id" class="paper">
+              <div
+                v-if="inlineChapterGraphId && book"
+                class="v2-inline-wf-bar"
+                role="status"
+                aria-label="本章协作工作流进度"
+              >
+                <WorkflowTraceCard
+                  :book-id="book.id"
+                  :graph-id="inlineChapterGraphId"
+                  :initial-graph="inlineChapterGraph"
+                  compact
+                  inline-slim
+                  :hide-revision-strip="Boolean(pendingRevisionGraph)"
+                  @retried="onAssistantGraphDispatched"
+                  @open-debug="openDebugDiagnostics"
+                  @open-revision="openRevisionModal"
+                  @dismiss="dismissInlineWorkflow(inlineChapterGraphId)"
+                />
+              </div>
               <div class="paper-head">
                 <div class="paper-meta" :title="`${detail.volume} · ${states[detail.archive]}`">
                   <span class="paper-meta-vol">{{ detail.volume }}</span>
@@ -5093,164 +5168,91 @@ function archiveRange() {
       </div>
     </Teleport>
 
-    <Teleport to="body">
-      <div
-        v-if="confirmReArchiveOpen && detail"
-        class="v2-confirm-modal-backdrop"
-        role="presentation"
-        @click.self="cancelReArchive"
-      >
-        <section
-          class="v2-confirm-modal"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="rearchive-confirm-title"
-          aria-describedby="rearchive-confirm-desc"
-        >
-          <header class="v2-confirm-modal-head">
-            <h3 id="rearchive-confirm-title">
-              {{ hasFinalizedEdits ? '确认更新定稿并重新归档' : '确认重新归档本章' }}
-            </h3>
-            <button
-              type="button"
-              class="v2-icon-btn"
-              aria-label="关闭重新归档确认"
-              :disabled="completingChapter"
-              @click="cancelReArchive"
-            >
-              <UiIcon name="x" />
-            </button>
-          </header>
-          <div id="rearchive-confirm-desc" class="v2-confirm-modal-body">
-            <p v-if="hasFinalizedEdits">
-              章节「<strong>{{ detail.title }}</strong>」已完成归档。本次操作会将修订稿更新为正式定稿，并重新在后台执行正史与人物/词条归档，确定继续吗？
-            </p>
-            <p v-else>
-              章节「<strong>{{ detail.title }}</strong>」已完成归档，当前正文较正式定稿无改动。确定要重新发起后台归档吗？
-            </p>
-            <p class="v2-confirm-modal-warn">
-              重新归档会重新提取本章正史与资产增量并消耗新一轮模型调用额度{{
-                hasFinalizedEdits ? '；若后续章节已定稿，其归档状态可能标记为待重建' : ''
-              }}。
-            </p>
-          </div>
-          <footer class="v2-confirm-modal-foot">
-            <button type="button" :disabled="completingChapter" @click="cancelReArchive">取消</button>
-            <button
-              type="button"
-              class="primary"
-              :disabled="completingChapter || currentChapterArchiving"
-              @click="confirmReArchive"
-            >
-              {{
-                completingChapter
-                  ? '提交中…'
-                  : hasFinalizedEdits
-                    ? '确认更新并归档'
-                    : '确认重新归档'
-              }}
-            </button>
-          </footer>
-        </section>
-      </div>
-    </Teleport>
+    <ActionDialog
+      :open="Boolean(confirmReArchiveOpen && detail)"
+      tone="warning"
+      confirm-tone="primary"
+      icon="archive"
+      eyebrow="归档复核"
+      :title="hasFinalizedEdits ? '确认更新定稿并重新归档' : '确认重新归档本章'"
+      :confirm-text="hasFinalizedEdits ? '确认更新并归档' : '确认重新归档'"
+      busy-text="提交中…"
+      :busy="completingChapter"
+      :confirm-disabled="completingChapter || currentChapterArchiving"
+      close-label="关闭重新归档确认"
+      @cancel="cancelReArchive"
+      @confirm="confirmReArchive"
+    >
+      <template v-if="detail">
+        <p v-if="hasFinalizedEdits">
+          章节「<strong>{{ detail.title }}</strong>」已完成归档。本次操作会将修订稿更新为正式定稿，并重新在后台执行正史与人物/词条归档，确定继续吗？
+        </p>
+        <p v-else>
+          章节「<strong>{{ detail.title }}</strong>」已完成归档，当前正文较正式定稿无改动。确定要重新发起后台归档吗？
+        </p>
+        <div class="xd-dialog-callout is-warn">
+          <UiIcon name="alert-triangle" />
+          <span>
+            重新归档会重新提取本章正史与资产增量并消耗新一轮模型调用额度{{
+              hasFinalizedEdits ? '；若后续章节已定稿，其归档状态可能标记为待重建' : ''
+            }}。
+          </span>
+        </div>
+      </template>
+    </ActionDialog>
 
-    <Teleport to="body">
-      <div
-        v-if="confirmAiReviewOpen && detail"
-        class="v2-confirm-modal-backdrop"
-        role="presentation"
-        @click.self="cancelAiReview"
-      >
-        <section
-          class="v2-confirm-modal"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="ai-review-confirm-title"
-          aria-describedby="ai-review-confirm-desc"
-        >
-          <header class="v2-confirm-modal-head">
-            <h3 id="ai-review-confirm-title">确认启动 AI 复审</h3>
-            <button
-              type="button"
-              class="v2-icon-btn"
-              aria-label="关闭复审确认"
-              :disabled="aiReviewSubmitting"
-              @click="cancelAiReview"
-            >
-              <UiIcon name="x" />
-            </button>
-          </header>
-          <div id="ai-review-confirm-desc" class="v2-confirm-modal-body">
-            <p>
-              确定对章节「<strong>{{ detail.title }}</strong>」的正文发起 AI 复审吗？系统将并发调用连续性审稿与文学审稿（若有分镜则同步核对）并刷新挂载 AI 批注。
-            </p>
-            <p v-if="openAnnotationCount > 0" class="v2-confirm-modal-warn">
-              当前章节已有 {{ openAnnotationCount }} 条未处理批注。重新复审会刷新 AI 批注，你的手工批注将被保留；同时会消耗新一轮模型调用额度。
-            </p>
-          </div>
-          <footer class="v2-confirm-modal-foot">
-            <button type="button" :disabled="aiReviewSubmitting" @click="cancelAiReview">取消</button>
-            <button
-              type="button"
-              class="primary"
-              :disabled="aiReviewSubmitting"
-              @click="confirmAiReview"
-            >
-              {{ aiReviewSubmitting ? '启动中…' : '确认启动复审' }}
-            </button>
-          </footer>
-        </section>
-      </div>
-    </Teleport>
+    <ActionDialog
+      :open="Boolean(confirmAiReviewOpen && detail)"
+      tone="primary"
+      icon="spark"
+      eyebrow="编辑部审稿"
+      title="确认启动 AI 复审"
+      confirm-text="确认启动复审"
+      busy-text="启动中…"
+      :busy="aiReviewSubmitting"
+      close-label="关闭复审确认"
+      @cancel="cancelAiReview"
+      @confirm="confirmAiReview"
+    >
+      <template v-if="detail">
+        <p>
+          确定对章节「<strong>{{ detail.title }}</strong>」的正文发起 AI 复审吗？系统将并发调用连续性审稿与文学审稿（若有分镜则同步核对）并刷新挂载 AI 批注。
+        </p>
+        <div v-if="openAnnotationCount > 0" class="xd-dialog-callout is-warn">
+          <UiIcon name="alert-triangle" />
+          <span>
+            当前章节已有 {{ openAnnotationCount }} 条未处理批注。重新复审会刷新 AI 批注，你的手工批注将被保留；同时会消耗新一轮模型调用额度。
+          </span>
+        </div>
+      </template>
+    </ActionDialog>
 
-    <Teleport to="body">
-      <div
-        v-if="confirmLogoutOpen"
-        class="v2-confirm-modal-backdrop"
-        role="presentation"
-        @click.self="cancelLogout"
-      >
-        <section
-          class="v2-confirm-modal"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="logout-confirm-title"
-          aria-describedby="logout-confirm-desc"
-        >
-          <header class="v2-confirm-modal-head">
-            <h3 id="logout-confirm-title">确认退出登录</h3>
-            <button
-              type="button"
-              class="v2-icon-btn"
-              aria-label="关闭退出确认"
-              :disabled="loggingOut"
-              @click="cancelLogout"
-            >
-              <UiIcon name="x" />
-            </button>
-          </header>
-          <div id="logout-confirm-desc" class="v2-confirm-modal-body">
-            <p>退出后需重新输入作者密码才能进入工作台，未保存的章节工作稿会在退出前自动保存。</p>
-            <p v-if="notesChanged" class="v2-confirm-modal-warn">
-              当前「作品设定」存在未保存修改，直接退出将会丢失这些未保存内容。
-            </p>
-          </div>
-          <footer class="v2-confirm-modal-foot">
-            <button type="button" :disabled="loggingOut" @click="cancelLogout">取消</button>
-            <button
-              type="button"
-              class="v2-confirm-danger"
-              :disabled="loggingOut"
-              @click="confirmLogout"
-            >
-              {{ loggingOut ? '退出中…' : '确认退出' }}
-            </button>
-          </footer>
-        </section>
+    <ActionDialog
+      :open="confirmLogoutOpen"
+      tone="danger"
+      icon="exit"
+      eyebrow="离开工作台"
+      title="确认退出登录"
+      cancel-text="取消"
+      :secondary-text="notesChanged && !bookLocked ? '直接退出' : undefined"
+      secondary-tone="danger"
+      :confirm-text="notesChanged && !bookLocked ? '保存设定并退出' : '确认退出'"
+      :confirm-tone="notesChanged && !bookLocked ? 'primary' : 'danger'"
+      :busy-text="notesChanged && !bookLocked ? '保存并退出…' : '退出中…'"
+      :busy="loggingOut"
+      close-label="关闭退出确认"
+      @cancel="cancelLogout"
+      @secondary="confirmLogout"
+      @confirm="notesChanged && !bookLocked ? confirmLogoutWithSave() : confirmLogout()"
+    >
+      <p>退出后需重新输入作者密码才能进入工作台，未保存的章节工作稿与分镜会在退出前自动保存。</p>
+      <div v-if="notesChanged && !bookLocked" class="xd-dialog-callout is-danger">
+        <UiIcon name="alert-triangle" />
+        <span>当前「作品设定」存在未保存修改。你可以先保存设定再退出，避免修改丢失。</span>
       </div>
-    </Teleport>
+    </ActionDialog>
 
+    <ConfirmDialogHost />
     <AgentNotificationToast @jump="jumpFromAgent" />
   </main>
 </template>

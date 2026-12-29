@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, type McpStatusSnapshot } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const emit = defineEmits<{
   notice: [message: string]
@@ -124,7 +125,17 @@ async function createKey() {
 
 async function revokeKey(id: string, name: string) {
   if (deletingKeyId.value) return
-  if (!window.confirm(`确定吊销密钥「${name}」？使用该密钥的连接会立即断开。`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'shield-alert',
+    eyebrow: '安全操作确认',
+    title: '吊销 MCP 密钥',
+    subject: `「${name}」`,
+    message: '确认吊销该访问密钥吗？',
+    warning: '使用此密钥的外部客户端连接会立即断开，且密钥无法恢复，需要重新生成配置。',
+    confirmText: '确认吊销',
+  })
+  if (!ok) return
   deletingKeyId.value = id
   try {
     await api('/mcp/keys/' + id, 'DELETE')

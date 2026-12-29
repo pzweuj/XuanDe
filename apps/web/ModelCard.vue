@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { api, clientId, protocolNames, type GatewayEntry, type ModelEntry } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = defineProps<{
   entry?: ModelEntry
@@ -96,13 +97,23 @@ async function save(event: SubmitEvent) {
 }
 async function remove() {
   if (!props.entry || busy.value) return
-  if (!window.confirm(`确定删除模型配置「${props.entry.name}」？`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '配置删除确认',
+    title: '删除模型配置',
+    subject: `「${props.entry.name}」`,
+    message: '确认删除该模型配置吗？',
+    warning: '若已有 Agent 角色绑定此模型，删除后需在角色设置中重新指定模型。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   busy.value = true
   error.value = ''
   try {
     await api('/settings/models/' + props.entry.id, 'DELETE')
-    await props.refresh()
     emit('notice', '模型已删除')
+    await props.refresh()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {

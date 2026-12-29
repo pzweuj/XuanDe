@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { api, states, type Book, type Chapter, type VolumeMeta } from './client'
 import UiIcon from './UiIcon.vue'
+import ActionDialog from './ActionDialog.vue'
 
 const props = defineProps<{ book: Book; readonly?: boolean }>()
 const emit = defineEmits<{
@@ -398,99 +399,92 @@ async function executeBatchDelete() {
     </div>
 
     <!-- Delete Volume Modal -->
-    <div
-      v-if="deleteVolTarget"
-      class="ob-modal-backdrop"
-      role="presentation"
-      @click.self="deleteVolTarget = null"
+    <ActionDialog
+      :open="Boolean(deleteVolTarget)"
+      wide
+      tone="danger"
+      icon="trash"
+      eyebrow="分卷结构调整"
+      :title="deleteVolTarget ? `删除分卷「${deleteVolTarget.name}」` : ''"
+      confirm-text="确认删除分卷"
+      busy-text="处理中…"
+      :busy="busy"
+      :confirm-disabled="Boolean(deleteVolTarget && deleteVolTarget.chapterCount > 0 && deleteVolMode === 'move' && !deleteVolMoveTo)"
+      close-label="关闭删除分卷弹窗"
+      @cancel="deleteVolTarget = null"
+      @confirm="confirmDeleteVolume"
     >
-      <div class="ob-modal" role="alertdialog" aria-modal="true" aria-labelledby="del-vol-title">
-        <header class="ob-modal-head">
-          <h3 id="del-vol-title">删除分卷「{{ deleteVolTarget.name }}」</h3>
-          <p v-if="deleteVolTarget.chapterCount === 0" class="muted">
-            该分卷下目前没有章节，删除后将仅移除该分卷与卷纲记录。
-          </p>
-          <p v-else class="muted">
+      <template v-if="deleteVolTarget">
+        <p v-if="deleteVolTarget.chapterCount === 0">
+          该分卷下目前没有章节，删除后将仅移除该分卷与卷纲记录。
+        </p>
+        <template v-else>
+          <p>
             该分卷下共有 <strong>{{ deleteVolTarget.chapterCount }}</strong> 个章节，请选择如何处理这些章节：
           </p>
-        </header>
-        <div v-if="deleteVolTarget.chapterCount > 0" class="ob-modal-body">
-          <label v-if="otherVolumesForDelete.length" class="ob-radio-row">
-            <input type="radio" value="move" v-model="deleteVolMode" />
-            <div>
-              <strong>将章节转移至其他分卷后删除本卷</strong>
-              <select v-model="deleteVolMoveTo" :disabled="deleteVolMode !== 'move'" style="margin-top: 6px">
-                <option v-for="vn in otherVolumesForDelete" :key="vn" :value="vn">{{ vn }}</option>
-              </select>
-            </div>
-          </label>
-          <label class="ob-radio-row danger-row">
-            <input type="radio" value="delete_chapters" v-model="deleteVolMode" />
-            <div>
-              <strong>连同该卷全部 {{ deleteVolTarget.chapterCount }} 章一并永久删除</strong>
-              <small class="muted">将同时删除这些章节的正文、工作稿、小纲、分场与历史版本，不可撤销。</small>
-            </div>
-          </label>
-        </div>
-        <footer class="ob-modal-foot">
-          <button type="button" :disabled="busy" @click="deleteVolTarget = null">取消</button>
-          <button
-            type="button"
-            class="danger-btn"
-            :disabled="busy || (deleteVolTarget.chapterCount > 0 && deleteVolMode === 'move' && !deleteVolMoveTo)"
-            @click="confirmDeleteVolume"
-          >
-            {{ busy ? '处理中…' : '确认删除分卷' }}
-          </button>
-        </footer>
-      </div>
-    </div>
+          <div class="ob-radio-list">
+            <label v-if="otherVolumesForDelete.length" class="ob-radio-row">
+              <input type="radio" value="move" v-model="deleteVolMode" />
+              <div>
+                <strong>将章节转移至其他分卷后删除本卷</strong>
+                <select v-model="deleteVolMoveTo" :disabled="deleteVolMode !== 'move'" style="margin-top: 6px">
+                  <option v-for="vn in otherVolumesForDelete" :key="vn" :value="vn">{{ vn }}</option>
+                </select>
+              </div>
+            </label>
+            <label class="ob-radio-row danger-row">
+              <input type="radio" value="delete_chapters" v-model="deleteVolMode" />
+              <div>
+                <strong>连同该卷全部 {{ deleteVolTarget.chapterCount }} 章一并永久删除</strong>
+                <small class="muted">将同时删除这些章节的正文、工作稿、小纲、分场与历史版本，不可撤销。</small>
+              </div>
+            </label>
+          </div>
+        </template>
+      </template>
+    </ActionDialog>
 
     <!-- Delete Single Chapter Modal -->
-    <div
-      v-if="deleteChapterTarget"
-      class="ob-modal-backdrop"
-      role="presentation"
-      @click.self="deleteChapterTarget = null"
+    <ActionDialog
+      :open="Boolean(deleteChapterTarget)"
+      tone="danger"
+      icon="trash"
+      eyebrow="不可撤销操作"
+      :title="deleteChapterTarget ? `删除章节「${deleteChapterTarget.title}」` : ''"
+      confirm-text="确认删除章节"
+      busy-text="删除中…"
+      :busy="busy"
+      close-label="关闭删除章节弹窗"
+      @cancel="deleteChapterTarget = null"
+      @confirm="executeDeleteChapter"
     >
-      <div class="ob-modal" role="alertdialog" aria-modal="true" aria-labelledby="del-ch-title">
-        <header class="ob-modal-head">
-          <h3 id="del-ch-title">删除章节「{{ deleteChapterTarget.title }}」</h3>
-          <p class="muted">
-            确定删除该章节及其全部工作稿、小纲、分场、正史记录与历史版本？此操作不可撤销。
-          </p>
-        </header>
-        <footer class="ob-modal-foot">
-          <button type="button" :disabled="busy" @click="deleteChapterTarget = null">取消</button>
-          <button type="button" class="danger-btn" :disabled="busy" @click="executeDeleteChapter">
-            {{ busy ? '删除中…' : '确认删除章节' }}
-          </button>
-        </footer>
+      <p>确定删除该章节及其全部工作稿、小纲、分场、正史记录与历史版本吗？</p>
+      <div class="xd-dialog-callout is-danger">
+        <UiIcon name="alert-triangle" />
+        <span>删除后所有正文、历史版本与相关记录将被永久清除，无法撤销。</span>
       </div>
-    </div>
+    </ActionDialog>
 
     <!-- Batch Delete Chapters Modal -->
-    <div
-      v-if="confirmBatchDelete"
-      class="ob-modal-backdrop"
-      role="presentation"
-      @click.self="confirmBatchDelete = false"
+    <ActionDialog
+      :open="confirmBatchDelete"
+      tone="danger"
+      icon="trash"
+      eyebrow="批量不可撤销操作"
+      :title="`批量删除 ${selectedCount} 个章节`"
+      :confirm-text="`确认删除（${selectedCount} 章）`"
+      busy-text="删除中…"
+      :busy="busy"
+      close-label="关闭批量删除弹窗"
+      @cancel="confirmBatchDelete = false"
+      @confirm="executeBatchDelete"
     >
-      <div class="ob-modal" role="alertdialog" aria-modal="true" aria-labelledby="del-batch-title">
-        <header class="ob-modal-head">
-          <h3 id="del-batch-title">批量删除 {{ selectedCount }} 个章节</h3>
-          <p class="muted">
-            确定永久删除已选中的 {{ selectedCount }} 个章节及其全部草稿、小纲与历史版本？此操作不可撤销。
-          </p>
-        </header>
-        <footer class="ob-modal-foot">
-          <button type="button" :disabled="busy" @click="confirmBatchDelete = false">取消</button>
-          <button type="button" class="danger-btn" :disabled="busy" @click="executeBatchDelete">
-            {{ busy ? '删除中…' : `确认删除（${selectedCount} 章）` }}
-          </button>
-        </footer>
+      <p>确定永久删除已选中的 <strong>{{ selectedCount }}</strong> 个章节及其全部草稿、小纲与历史版本吗？</p>
+      <div class="xd-dialog-callout is-danger">
+        <UiIcon name="alert-triangle" />
+        <span>批量删除操作无法撤销，请确认已选章节无误后再继续。</span>
       </div>
-    </div>
+    </ActionDialog>
   </section>
 </template>
 <style scoped>
@@ -675,37 +669,7 @@ async function executeBatchDelete() {
 .danger-btn:hover {
   background: var(--danger-solid-hover);
 }
-.ob-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  background: var(--backdrop);
-  display: grid;
-  place-items: center;
-  padding: 16px;
-}
-.ob-modal {
-  width: min(500px, 100%);
-  background: var(--sheet);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  overflow: hidden;
-  box-shadow: var(--shadow-lg);
-}
-.ob-modal-head {
-  padding: 18px 20px 12px;
-}
-.ob-modal-head h3 {
-  margin: 0 0 6px;
-  font-size: 16px;
-}
-.ob-modal-head p {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.ob-modal-body {
-  padding: 6px 20px 14px;
+.ob-radio-list {
   display: grid;
   gap: 10px;
 }
@@ -714,19 +678,26 @@ async function executeBatchDelete() {
   align-items: flex-start;
   gap: 10px;
   margin: 0;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--paper);
   cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ob-radio-row:hover {
+  border-color: var(--line-hover);
+  background: var(--hover-soft);
 }
 .ob-radio-row input {
   width: auto;
   margin: 3px 0 0;
+  accent-color: var(--accent);
 }
 .ob-radio-row strong {
   display: block;
   font-size: 13px;
+  color: var(--ink);
 }
 .ob-radio-row small {
   display: block;
@@ -737,13 +708,11 @@ async function executeBatchDelete() {
   border-color: var(--err-border);
   background: var(--err-soft-bg);
 }
-.ob-modal-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  padding: 12px 20px;
-  border-top: 1px solid var(--line);
-  background: var(--paper);
+.ob-radio-row.danger-row input {
+  accent-color: var(--err-dot);
+}
+.ob-radio-row.danger-row strong {
+  color: var(--err-ink);
 }
 @media (max-width: 850px) {
   .vol-edit-form {

@@ -282,6 +282,81 @@ try {
   await page.getByRole('button', { name: '退出沉浸写作' }).click()
   await page.locator('.editor-tools').waitFor()
 
+  // 6b. Desktop alignment: inline workflow bar must stay flush with prose column and never cross right rail
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.waitForTimeout(120)
+  const ensureRailVisible = async (wantVisible) => {
+    const railEl = page.locator('.v2-annotation-rail')
+    const isVis = await railEl.isVisible().catch(() => false)
+    if (isVis !== wantVisible) {
+      await page.locator('.v2-rail-toggle').click()
+      await railEl.waitFor({ state: wantVisible ? 'visible' : 'hidden' })
+    }
+  }
+  const assertWfAligned = async (label, expectRail) => {
+    await page.waitForTimeout(80)
+    const m = await page.evaluate(() => {
+      const box = (sel) => {
+        const el = document.querySelector(sel)
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }
+      }
+      return {
+        wf: box('.v2-inline-wf-bar'),
+        head: box('.paper-head'),
+        manuscript: box('.manuscript'),
+        rail: box('.v2-ar-rail-host') ?? box('.v2-annotation-rail'),
+      }
+    })
+    assert.ok(m.wf && m.head && m.manuscript, `${label}: missing elements ${JSON.stringify(m)}`)
+    assert.ok(
+      Math.abs(m.wf.left - m.head.left) <= 1.5,
+      `${label}: wf.left(${m.wf.left}) != head.left(${m.head.left})`,
+    )
+    assert.ok(
+      Math.abs(m.wf.right - m.head.right) <= 1.5,
+      `${label}: wf.right(${m.wf.right}) != head.right(${m.head.right})`,
+    )
+    assert.ok(
+      Math.abs(m.wf.left - m.manuscript.left) <= 1.5,
+      `${label}: wf.left(${m.wf.left}) != manuscript.left(${m.manuscript.left})`,
+    )
+    assert.ok(
+      Math.abs(m.wf.right - m.manuscript.right) <= 1.5,
+      `${label}: wf.right(${m.wf.right}) != manuscript.right(${m.manuscript.right})`,
+    )
+    if (expectRail) {
+      assert.ok(m.rail, `${label}: expected annotation rail visible`)
+      assert.ok(
+        m.wf.right <= m.rail.left + 1,
+        `${label}: wf.right(${m.wf.right}) overlaps rail.left(${m.rail.left})`,
+      )
+    }
+  }
+
+  await ensureRailVisible(true)
+  await assertWfAligned('desktop-1440-rail-open', true)
+  if (process.env.CAPTURE_DIR) {
+    await page.screenshot({ path: join(process.env.CAPTURE_DIR, 'desktop-wf-aligned-rail-open-1440.png') })
+  }
+
+  const sbDrawerBtn = page.getByRole('button', { name: '分镜速查' })
+  await sbDrawerBtn.click()
+  await page.locator('.v2-sb-quick-drawer').waitFor()
+  await assertWfAligned('desktop-1440-sb-drawer-and-rail-open', true)
+  await page.getByRole('button', { name: '关闭分镜速查' }).click()
+  await page.locator('.v2-sb-quick-drawer').waitFor({ state: 'hidden' })
+
+  await ensureRailVisible(false)
+  await assertWfAligned('desktop-1440-rail-closed', false)
+  if (process.env.CAPTURE_DIR) {
+    await page.screenshot({ path: join(process.env.CAPTURE_DIR, 'desktop-wf-aligned-rail-closed-1440.png') })
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(80)
+
   // 7. Resolving the last open annotation removes .has-annotations violet highlight
   await page.locator('.v2-rail-toggle').click()
   const rail = page.locator('.v2-annotation-rail')

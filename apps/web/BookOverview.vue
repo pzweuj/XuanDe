@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, computeWordBudget, exportMigrationZip, states, type Book, type Chapter } from './client'
 import UiIcon, { type IconName } from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = withDefaults(
   defineProps<{ book: Book; current?: Chapter; modelReady?: boolean; locking?: boolean }>(),
@@ -290,7 +291,17 @@ async function saveMeta() {
 
 async function removeChapter(ch: Chapter) {
   if (isLocked.value) return
-  if (!window.confirm(`确定删除章节「${ch.title}」及其全部草稿与历史版本？此操作不可撤销。`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '不可撤销操作',
+    title: '删除章节',
+    subject: `「${ch.title}」`,
+    message: '确认删除该章节及其全部工作稿与历史版本吗？',
+    warning: '章节正文、小纲、分镜及历史版本将被一并清除，删除后无法撤销。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   await api(`/books/${props.book.id}/chapters/${ch.id}`, 'DELETE')
   emit('refresh')
   emit('notice', `已删除章节「${ch.title}」`)
@@ -298,7 +309,17 @@ async function removeChapter(ch: Chapter) {
 
 async function removeBook() {
   if (isLocked.value) return
-  if (!window.confirm(`确定彻底删除整部作品《${props.book.title}》？所有手稿与正史将不可恢复。`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '高危操作 · 不可恢复',
+    title: '彻底删除整部作品',
+    subject: `《${props.book.title}》`,
+    message: '确认彻底删除整部作品及其全部内容吗？',
+    warning: '该作品下的所有分卷、章节手稿、版本历史、人物卡、词条与正史记录将被永久清除，无法恢复。',
+    confirmText: '彻底删除作品',
+  })
+  if (!ok) return
   await api(`/books/${props.book.id}`, 'DELETE')
   emit('deletedBook')
 }

@@ -68,8 +68,18 @@ try {
   await panel.getByText('test-agent').waitFor()
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth))
-  page.once('dialog', dialog => dialog.accept())
+  let nativeDialogFired = false
+  page.on('dialog', async (d) => {
+    nativeDialogFired = true
+    await d.dismiss()
+  })
   await click('吊销')
+  const revokeDialog = page.getByRole('alertdialog')
+  await revokeDialog.waitFor()
+  assert.match(await revokeDialog.textContent(), /吊销 MCP 密钥/)
+  await revokeDialog.getByRole('button', { name: '确认吊销', exact: true }).click()
+  await revokeDialog.waitFor({ state: 'hidden' })
+  assert.equal(nativeDialogFired, false, '吊销密钥不应触发浏览器原生弹窗')
   await panel.getByText('暂无密钥。').waitFor()
   assert.equal(await panel.getByText('test-agent').count(), 0)
   assert.equal(settings.listMcpKeys().length, 0)

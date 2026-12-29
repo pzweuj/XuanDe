@@ -3,6 +3,7 @@ import { nextTick, ref, watch } from 'vue'
 import { forgetGateway, localKey, saveLocalGateway } from './browserGateway'
 import { api, clientId, protocolNames, requestFromNames, type GatewayEntry } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = defineProps<{ entry?: GatewayEntry; refresh: () => Promise<void> }>()
 const emit = defineEmits<{ notice: [message: string] }>()
@@ -66,14 +67,24 @@ async function save() {
 }
 async function remove() {
   if (!props.entry || saving.value) return
-  if (!window.confirm(`确定删除网关「${props.entry.name}」？`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'server',
+    eyebrow: '配置删除确认',
+    title: '删除模型网关',
+    subject: `「${props.entry.name}」`,
+    message: '确认删除该网关配置吗？',
+    warning: '若存在绑定此网关的模型配置，删除后相关模型将无法正常调用；浏览器本地保存的密钥也会一并清除。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   saving.value = true
   error.value = ''
   try {
     await api('/settings/gateways/' + props.entry.id, 'DELETE')
     forgetGateway(props.entry.id)
-    await props.refresh()
     emit('notice', '网关已删除')
+    await props.refresh()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {

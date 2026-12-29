@@ -11,6 +11,7 @@ import {
   type MigrationInspectResult,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const emit = defineEmits<{
   notice: [message: string]
@@ -188,9 +189,15 @@ function onDrop(evt: DragEvent) {
 async function runImport() {
   if (!canImport.value || !selectedFile.value || !inspectResult.value) return
   if (conflictMode.value === 'overwrite' && hasConflictBooks.value) {
-    const ok = window.confirm(
-      '你选择了「覆盖已有作品」，目标实例中同 ID 的作品正文、正史与修订记录将被迁移包完全替换，是否继续？',
-    )
+    const ok = await confirmAction({
+      tone: 'warning',
+      icon: 'alert-triangle',
+      eyebrow: '数据覆盖确认',
+      title: '确认覆盖已有作品',
+      message: '你选择了「覆盖已有作品」模式，继续导入将直接替换当前实例中的同 ID 作品。',
+      warning: '目标实例中同 ID 作品的正文、正史台账、版本历史与修订记录将被迁移包完全替换，此操作不可撤销。',
+      confirmText: '确认覆盖并导入',
+    })
     if (!ok) return
   }
   importing.value = true

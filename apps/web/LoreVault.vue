@@ -9,6 +9,7 @@ import {
   type LoreEntry,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = defineProps<{
   bookId: string
@@ -120,7 +121,17 @@ function onCardClick(entry: LoreEntry, e: MouseEvent) {
 
 async function remove(entry: LoreEntry) {
   if (props.readonly) return
-  if (!window.confirm(`确定删除词条「${entry.title}」？此操作不可撤销。`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '不可撤销操作',
+    title: '删除词条',
+    subject: `「${entry.title}」`,
+    message: '确认从词条百科中移除此词条吗？',
+    warning: '词条内容将被永久移除，此操作不可撤销。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   await api(`/books/${props.bookId}/lore/${entry.id}`, 'DELETE')
   emit('deleted', entry.id)
 }

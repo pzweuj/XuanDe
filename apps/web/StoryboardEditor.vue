@@ -16,6 +16,7 @@ import {
 } from './client'
 import StyleRefBar from './StyleRefBar.vue'
 import UiIcon from './UiIcon.vue'
+import ActionDialog from './ActionDialog.vue'
 
 type ReverseSyncTarget = 'outline' | 'storyboard'
 
@@ -213,14 +214,7 @@ function clearSyncSubscriptions() {
   activeSyncGraphs.value = {}
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && confirmSyncTarget.value) {
-    confirmSyncTarget.value = null
-  }
-}
-
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onWindowResize)
   scheduleOutlineResize(true)
 })
@@ -238,7 +232,6 @@ async function flushPendingSaves(keepalive = false) {
 }
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onWindowResize)
   void flushPendingSaves(true)
   clearSyncSubscriptions()
@@ -483,6 +476,7 @@ watch(
 defineExpose({
   reload: () => loadChapterData(true),
   flush: () => flushPendingSaves(false),
+  flushKeepalive: () => flushPendingSaves(true),
   hasUnsaved: () => outlineDirty.value || dirty.value,
 })
 
@@ -1013,52 +1007,32 @@ async function saveAllAndGenerate() {
     </div>
 
     <!-- Custom overwrite confirmation modal (never native browser dialog) -->
-    <div
-      v-if="confirmSyncTarget"
-      class="v2-confirm-modal-backdrop"
-      role="presentation"
-      @click.self="confirmSyncTarget = null"
+    <ActionDialog
+      :open="Boolean(confirmSyncTarget)"
+      tone="warning"
+      confirm-tone="primary"
+      icon="reset"
+      eyebrow="归档反推覆盖"
+      :title="
+        confirmSyncTarget === 'outline'
+          ? '确认从归档结果覆盖当前小纲？'
+          : '确认从归档结果重新拆分分镜？'
+      "
+      :confirm-text="confirmSyncTarget === 'outline' ? '确认重新概括' : '确认重新拆分'"
+      close-label="关闭确认弹窗"
+      @cancel="confirmSyncTarget = null"
+      @confirm="confirmReverseSync"
     >
-      <div
-        class="v2-confirm-modal"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="sb-sync-confirm-title"
-        aria-describedby="sb-sync-confirm-desc"
-      >
-        <header class="v2-confirm-modal-head">
-          <h3 id="sb-sync-confirm-title">
-            {{
-              confirmSyncTarget === 'outline'
-                ? '确认从归档结果覆盖当前小纲？'
-                : '确认从归档结果重新拆分分镜？'
-            }}
-          </h3>
-          <button
-            type="button"
-            class="v2-icon-btn"
-            aria-label="关闭确认弹窗"
-            @click="confirmSyncTarget = null"
-          >
-            <UiIcon name="x" />
-          </button>
-        </header>
-        <div id="sb-sync-confirm-desc" class="v2-confirm-modal-body">
-          <p v-if="confirmSyncTarget === 'outline'">
-            当前章节已有小纲内容。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新概括本章小纲，完成后替换当前小纲。
-          </p>
-          <p v-else>
-            当前章节已有核心想法或分镜卡片。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新生成核心想法并拆分细节分镜卡片，完成后替换当前分镜。
-          </p>
-          <p class="v2-muted">已归档正文与正史台账不会被修改；生成完成后可随时手动微调。</p>
-        </div>
-        <footer class="v2-confirm-modal-foot">
-          <button type="button" @click="confirmSyncTarget = null">取消</button>
-          <button type="button" class="primary" @click="confirmReverseSync">
-            {{ confirmSyncTarget === 'outline' ? '确认重新概括' : '确认重新拆分' }}
-          </button>
-        </footer>
+      <p v-if="confirmSyncTarget === 'outline'">
+        当前章节已有小纲内容。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新概括本章小纲，完成后替换当前小纲。
+      </p>
+      <p v-else>
+        当前章节已有核心想法或分镜卡片。确认后，将派发<strong>策划（Planner）</strong>严格依据本章已归档定稿正文、场景切片与正史变化重新生成核心想法并拆分细节分镜卡片，完成后替换当前分镜。
+      </p>
+      <div class="xd-dialog-callout is-note">
+        <UiIcon name="info" />
+        <span>已归档正文与正史台账不会被修改；生成完成后可随时手动微调。</span>
       </div>
-    </div>
+    </ActionDialog>
   </section>
 </template>

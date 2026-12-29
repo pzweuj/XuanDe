@@ -10,6 +10,7 @@ import {
   type FactKind,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = defineProps<{
   bookId: string
@@ -258,7 +259,17 @@ async function toggleEnd(f: CanonFact) {
 }
 
 async function removeManual(f: CanonFact) {
-  if (!window.confirm(`删除手动记录「${f.subject} · ${f.key}」？`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '正史台账',
+    title: '删除手动正史记录',
+    subject: `「${f.subject} · ${f.key}」`,
+    message: '确认删除这条手动登记的正史事实记录吗？',
+    warning: '删除后该记录将不再参与后续审稿与连续性核对。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   await api(`/books/${props.bookId}/facts/${f.id}`, 'DELETE')
   await load()
   emit('changed')

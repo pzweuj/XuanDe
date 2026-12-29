@@ -14,6 +14,7 @@ import {
   type CharacterStatus,
 } from './client'
 import UiIcon from './UiIcon.vue'
+import { confirmAction } from './confirmDialog'
 
 const props = defineProps<{ bookId: string; cards: CharacterCard[]; readonly?: boolean }>()
 const emit = defineEmits<{
@@ -324,7 +325,17 @@ function onCardClick(card: CharacterCard, e: MouseEvent) {
 
 async function remove(card: CharacterCard) {
   if (props.readonly) return
-  if (!window.confirm(`确定删除人物卡「${card.name}」？已归档的正史记录不会被删除。`)) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'trash',
+    eyebrow: '资产删除确认',
+    title: '删除人物卡',
+    subject: `「${card.name}」`,
+    message: '确认删除该人物卡档案吗？',
+    note: '已归档的正史台账与章节正文记录不会被删除，后续仍可重新建立人物卡。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
   await api(`/books/${props.bookId}/characters/${card.id}`, 'DELETE')
   if (inspecting.value?.id === card.id) inspecting.value = undefined
   emit('deleted', card.id)
