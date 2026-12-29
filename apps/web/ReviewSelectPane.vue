@@ -25,6 +25,7 @@ const emit = defineEmits<{
   clearSelection: []
   activateAnnotation: [id: string]
   exit: []
+  paneScroll: [payload: { scrollTop: number; scrollHeight: number; clientHeight: number }]
 }>()
 
 const paneEl = ref<HTMLDivElement>()
@@ -883,6 +884,13 @@ watch(
 // Scroll sync (rAF throttled, avoids unnecessary App re-renders when toolbar stays hidden)
 let scrollRaf = 0
 function onPaneScroll() {
+  if (!isDragging.value && paneEl.value) {
+    emit('paneScroll', {
+      scrollTop: paneEl.value.scrollTop,
+      scrollHeight: paneEl.value.scrollHeight,
+      clientHeight: paneEl.value.clientHeight,
+    })
+  }
   if (!hasSelection.value || isDragging.value) return
   if (scrollRaf) return
   scrollRaf = window.requestAnimationFrame(() => {

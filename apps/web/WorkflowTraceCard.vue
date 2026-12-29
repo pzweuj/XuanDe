@@ -18,6 +18,8 @@ const props = defineProps<{
   graphId: string
   initialGraph?: WorkflowGraph | null
   compact?: boolean
+  inlineSlim?: boolean
+  hideRevisionStrip?: boolean
   refreshTick?: number
 }>()
 
@@ -28,6 +30,7 @@ const emit = defineEmits<{
   retried: [graphId: string]
   openDebug: [graphId: string]
   openRevision: [graph: WorkflowGraph]
+  dismiss: []
 }>()
 
 const graph = ref<WorkflowGraph | null>(null)
@@ -312,27 +315,48 @@ async function cancel() {
 </script>
 
 <template>
-  <section v-if="graph" class="wf-trace-card" :class="['wf-st-' + graph.status]" aria-label="编辑部协作进度">
+  <section
+    v-if="graph"
+    class="wf-trace-card"
+    :class="['wf-st-' + graph.status, { 'wf-inline-slim': inlineSlim, 'is-expanded': expanded }]"
+    aria-label="编辑部协作进度"
+  >
     <header class="wf-head">
       <button type="button" class="wf-toggle" :aria-expanded="expanded" @click="expanded = !expanded">
         <UiIcon :name="expanded ? 'chevron-down' : 'chevron-right'" />
-        <span class="wf-title">{{ kindLabel }}</span>
-        <span class="wf-badge" :class="'badge-' + graph.status">
-          {{
-            graph.status === 'running'
-              ? `执行中 ${doneCount}/${totalCount}`
-              : graph.status === 'done'
-                ? (graph.summary?.skipped ? '已有新版，已跳过' : '已完成')
-                : graph.status === 'failed'
-                  ? '失败'
-                  : graph.status === 'cancelled'
-                    ? '已取消'
-                    : graph.status === 'interrupted' ? '已中断' : '排队中'
-          }}
-        </span>
-        <span v-if="totalDurationText" class="wf-total-dur" :class="{ 'is-live': isRunning }">
-          {{ totalDurationText }}
-        </span>
+        <template v-if="inlineSlim && !expanded && isRunning">
+          <span class="wf-spin" />
+          <span class="wf-title">{{ kindLabel }}</span>
+          <span class="wf-slim-phase">
+            {{
+              runningNodes.length === 1
+                ? nodeStatusText(runningNodes[0])
+                : `执行中 ${doneCount}/${totalCount}`
+            }}
+          </span>
+          <span v-if="totalDurationText" class="wf-total-dur is-live">
+            {{ totalDurationText }}
+          </span>
+        </template>
+        <template v-else>
+          <span class="wf-title">{{ kindLabel }}</span>
+          <span class="wf-badge" :class="'badge-' + graph.status">
+            {{
+              graph.status === 'running'
+                ? `执行中 ${doneCount}/${totalCount}`
+                : graph.status === 'done'
+                  ? (graph.summary?.skipped ? '已有新版，已跳过' : '已完成')
+                  : graph.status === 'failed'
+                    ? '失败'
+                    : graph.status === 'cancelled'
+                      ? '已取消'
+                      : graph.status === 'interrupted' ? '已中断' : '排队中'
+            }}
+          </span>
+          <span v-if="totalDurationText" class="wf-total-dur" :class="{ 'is-live': isRunning }">
+            {{ totalDurationText }}
+          </span>
+        </template>
       </button>
       <div class="wf-head-actions">
         <button
@@ -361,10 +385,20 @@ async function cancel() {
         >
           <UiIcon name="bug" />详情
         </button>
+        <button
+          v-if="inlineSlim"
+          type="button"
+          class="wf-cancel-btn wf-slim-dismiss"
+          title="收起进度条"
+          aria-label="收起进度条"
+          @click="emit('dismiss')"
+        >
+          <UiIcon name="x" />
+        </button>
       </div>
     </header>
 
-    <div v-if="runningNodes.length" class="wf-live-strip">
+    <div v-if="runningNodes.length && (!inlineSlim || expanded)" class="wf-live-strip">
       <span v-for="rn in runningNodes" :key="rn.nodeKey" class="wf-live-pill">
         <span class="wf-spin" />
         <span class="wf-live-text">
@@ -375,7 +409,7 @@ async function cancel() {
       </span>
     </div>
 
-    <div v-if="isCompletedRevision" class="wf-revision-strip">
+    <div v-if="isCompletedRevision && !hideRevisionStrip" class="wf-revision-strip">
       <span v-if="revisionResolution === 'applied'" class="wf-rev-done">
         <UiIcon name="check" />已落实到工作稿
       </span>

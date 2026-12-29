@@ -517,6 +517,17 @@ function toggleMobileFocus() {
   }
 }
 
+function toggleChiefDrawer() {
+  if (isMobileViewport()) {
+    const opening = mobilePane.value !== '主编'
+    mobilePane.value = opening ? '主编' : '正文'
+    assistantVisible.value = opening
+    sidebarOpen.value = false
+  } else {
+    assistantVisible.value = !assistantVisible.value
+  }
+}
+
 watch([workPage, settingsPage, agentsPage, mobilePane, detail], () => {
   if (
     workPage.value ||
@@ -1980,9 +1991,124 @@ const highlightedSegments = computed<HighlightSegment[]>(() => {
   return out
 })
 
+const mobileChromeCollapsed = ref(false)
+let userProseScrollUntil = 0
+let lastProseScrollTop = 0
+let scrollCollapseDelta = 0
+let chromeToggleLockUntil = 0
+
+function resetMobileChrome() {
+  mobileChromeCollapsed.value = false
+  scrollCollapseDelta = 0
+  lastProseScrollTop = 0
+}
+
+function markUserProseScroll() {
+  userProseScrollUntil = performance.now() + 450
+}
+
+function handleProseScrollMetrics(metrics: {
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+}) {
+  if (
+    !isMobileViewport() ||
+    chapterMode.value !== 'prose' ||
+    mobileFocus.value ||
+    viewFinalizedDiff.value ||
+    showMoreMenu.value ||
+    showAppearance.value ||
+    showWordTarget.value ||
+    showStoryboardDrawer.value ||
+    showAnnotationRail.value ||
+    Boolean(selectionPos.value)
+  ) {
+    lastProseScrollTop = metrics.scrollTop
+    scrollCollapseDelta = 0
+    return
+  }
+  const now = performance.now()
+  if (now < chromeToggleLockUntil) {
+    lastProseScrollTop = metrics.scrollTop
+    return
+  }
+  if (metrics.scrollTop <= 16) {
+    if (mobileChromeCollapsed.value) {
+      mobileChromeCollapsed.value = false
+      chromeToggleLockUntil = now + 280
+      scrollCollapseDelta = 0
+    }
+    lastProseScrollTop = metrics.scrollTop
+    return
+  }
+  if (now > userProseScrollUntil) {
+    lastProseScrollTop = metrics.scrollTop
+    scrollCollapseDelta = 0
+    return
+  }
+  const delta = metrics.scrollTop - lastProseScrollTop
+  lastProseScrollTop = metrics.scrollTop
+  if ((delta > 0 && scrollCollapseDelta < 0) || (delta < 0 && scrollCollapseDelta > 0)) {
+    scrollCollapseDelta = 0
+  }
+  scrollCollapseDelta += delta
+  if (
+    !mobileChromeCollapsed.value &&
+    metrics.scrollHeight - metrics.clientHeight > 160 &&
+    metrics.scrollTop > 48 &&
+    scrollCollapseDelta >= 36
+  ) {
+    mobileChromeCollapsed.value = true
+    scrollCollapseDelta = 0
+    chromeToggleLockUntil = now + 280
+  } else if (mobileChromeCollapsed.value && scrollCollapseDelta <= -24) {
+    mobileChromeCollapsed.value = false
+    scrollCollapseDelta = 0
+    chromeToggleLockUntil = now + 280
+  }
+}
+
+watch(mobileChromeCollapsed, () => {
+  scrollCollapseDelta = 0
+  chromeToggleLockUntil = performance.now() + 280
+})
+
+watch(
+  () => [
+    detail.value?.id,
+    chapterMode.value,
+    mobileFocus.value,
+    reviewSelectMode.value,
+    showAnnotationRail.value,
+    viewFinalizedDiff.value,
+    showMoreMenu.value,
+    showAppearance.value,
+    showWordTarget.value,
+    showStoryboardDrawer.value,
+    sidebarOpen.value,
+  ],
+  () => {
+    resetMobileChrome()
+  },
+)
+
+function handleViewportResize() {
+  if (!isMobileViewport() && mobileChromeCollapsed.value) {
+    resetMobileChrome()
+  }
+}
+
 let scrollSelectionRaf = 0
 function handleEditorScroll() {
   syncBackdropScroll()
+  if (editor.value) {
+    handleProseScrollMetrics({
+      scrollTop: editor.value.scrollTop,
+      scrollHeight: editor.value.scrollHeight,
+      clientHeight: editor.value.clientHeight,
+    })
+  }
   if (!selectionPos.value || scrollSelectionRaf) return
   scrollSelectionRaf = requestAnimationFrame(() => {
     scrollSelectionRaf = 0
@@ -2012,7 +2138,9 @@ watch(
   },
   { flush: 'post' },
 )
+onMounted(() => window.addEventListener('resize', handleViewportResize))
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleViewportResize)
   editorResizeObserver?.disconnect()
   editorResizeObserver = null
 })
@@ -3138,7 +3266,7 @@ function restoreProseScrollTop(
 
   void nextTick(() => {
     const applied = apply()
-    if (reviewScrollSyncSeq === seq) {
+    if (applied && reviewScrollSyncSeq === seq) {
       pendingProseScrollRestore = null
     }
     if (!applied) return
@@ -3147,6 +3275,23 @@ function restoreProseScrollTop(
     })
   })
 }
+
+watch(
+  reviewPaneRef,
+  (inst) => {
+    if (!inst || !reviewSelectMode.value || !pendingProseScrollRestore) return
+    if (pendingProseScrollRestore.chapterId !== detail.value?.id) return
+    const saved = pendingProseScrollRestore.scrollTop
+    pendingProseScrollRestore = null
+    inst.setScrollTop(saved)
+    requestAnimationFrame(() => {
+      if (reviewSelectMode.value && reviewPaneRef.value === inst) {
+        inst.setScrollTop(saved)
+      }
+    })
+  },
+  { flush: 'post' },
+)
 
 function toggleReviewSelectMode(next?: boolean) {
   const target = next ?? !reviewSelectMode.value
@@ -3548,7 +3693,8 @@ function archiveRange() {
         <div class="breadcrumbs">
           <button
             class="mobile-menu icon"
-            aria-label="主导航"
+            aria-label="目录"
+            title="目录与作品导航"
             :aria-expanded="sidebarOpen"
             @click="sidebarOpen = !sidebarOpen"
           >
@@ -3687,20 +3833,6 @@ function archiveRange() {
         @notice="notice"
       />
 
-      <nav v-show="!settingsPage && !agentsPage && !workPage && !isReadingView" class="mobile-tabs">
-        <button
-          v-for="p in ['目录', '正文', '主编']"
-          :key="p"
-          :class="{ active: p === '目录' ? sidebarOpen : !sidebarOpen && mobilePane === p }"
-          @click="
-            sidebarOpen = p === '目录';
-            mobilePane = p
-          "
-        >
-          {{ p }}
-        </button>
-      </nav>
-
       <div
         v-show="!settingsPage && !agentsPage && !workPage"
         class="layout"
@@ -3738,7 +3870,15 @@ function archiveRange() {
           </template>
         </section>
 
-        <section v-else class="editor" :data-paper-theme="paperTheme" :class="{ 'is-reading': isReadingView }">
+        <section
+          v-else
+          class="editor"
+          :data-paper-theme="paperTheme"
+          :class="{
+            'is-reading': isReadingView,
+            'mobile-chrome-collapsed': mobileChromeCollapsed && !mobileFocus && chapterMode === 'prose',
+          }"
+        >
           <ReadingView
             v-if="isReadingView && book"
             :book="book"
@@ -3763,6 +3903,26 @@ function archiveRange() {
           <header v-if="mobileFocus" class="mobile-focus-bar" aria-label="沉浸写作栏">
             <span class="mobile-focus-title">{{ detail.title }}</span>
             <div class="mobile-focus-actions">
+              <button
+                v-if="inlineChapterGraphId"
+                type="button"
+                class="mobile-focus-chip mobile-focus-run"
+                title="退出专注查看工作流进度"
+                aria-label="查看运行中任务"
+                @click="mobileFocus = false"
+              >
+                <span class="wf-spin" aria-hidden="true"></span>
+              </button>
+              <button
+                v-if="openAnnotationCount > 0"
+                type="button"
+                class="mobile-focus-chip mobile-focus-ann"
+                :title="`查看 ${openAnnotationCount} 条待处理批注`"
+                :aria-label="`查看 ${openAnnotationCount} 条批注`"
+                @click="mobileFocus = false; showAnnotationRail = true"
+              >
+                <UiIcon name="bookmark" />{{ openAnnotationCount }}
+              </button>
               <span class="mobile-focus-wc">{{ currentWordCount.toLocaleString() }} 字</span>
               <button
                 v-if="!bookLocked"
@@ -3793,6 +3953,45 @@ function archiveRange() {
             </div>
           </header>
           <span v-if="message && mobileFocus" class="mobile-focus-toast" role="status">{{ message }}</span>
+
+          <div
+            v-if="mobileChromeCollapsed && !mobileFocus && chapterMode === 'prose'"
+            class="mobile-chrome-reveal-bar"
+            role="region"
+            aria-label="已收起写作工具栏"
+          >
+            <span class="mcr-title">{{ detail.title }}</span>
+            <div class="mcr-actions">
+              <button
+                v-if="inlineChapterGraphId"
+                type="button"
+                class="mcr-run-dot"
+                title="展开查看运行中任务"
+                aria-label="展开查看运行中任务"
+                @click="mobileChromeCollapsed = false"
+              >
+                <span class="wf-spin" aria-hidden="true"></span>
+              </button>
+              <button
+                v-if="openAnnotationCount > 0"
+                type="button"
+                class="mcr-ann-chip"
+                :title="`查看 ${openAnnotationCount} 条待处理批注`"
+                :aria-label="`查看 ${openAnnotationCount} 条批注`"
+                @click="mobileChromeCollapsed = false; showAnnotationRail = true"
+              >
+                <UiIcon name="bookmark" />{{ openAnnotationCount }}
+              </button>
+              <button
+                type="button"
+                class="mcr-expand-btn"
+                aria-label="展开写作工具栏"
+                @click="mobileChromeCollapsed = false"
+              >
+                展开工具栏 <UiIcon name="chevron-down" />
+              </button>
+            </div>
+          </div>
 
           <div class="editor-tools-host">
           <header class="editor-tools v2-clean-topbar">
@@ -3846,7 +4045,8 @@ function archiveRange() {
               <button
                 type="button"
                 class="v2-rail-toggle"
-                :class="{ active: showAnnotationRail }"
+                :class="{ active: showAnnotationRail, 'has-annotations': openAnnotationCount > 0 }"
+                :title="openAnnotationCount ? `展开/收起批注轨道（当前 ${openAnnotationCount} 条待处理批注）` : '展开/收起批注轨道'"
                 @click="showAnnotationRail = !showAnnotationRail"
               >
                 <UiIcon name="bookmark" />批注
@@ -3878,20 +4078,27 @@ function archiveRange() {
                 @click="requestCompleteChapterV2"
               >
                 <UiIcon name="check" />{{
-                  currentChapterArchiving ? '归档中…' : completingChapter ? '提交中…' : '确认本章完成'
+                  currentChapterArchiving
+                    ? '归档中…'
+                    : completingChapter
+                      ? '提交中…'
+                      : isFinalized && hasFinalizedEdits
+                        ? '更新定稿'
+                        : '确认本章完成'
                 }}
               </button>
             </div>
 
             <button
               type="button"
-              class="v2-chief-drawer-toggle desktop-only"
-              :class="{ active: assistantVisible }"
-              :aria-expanded="assistantVisible"
-              :title="assistantVisible ? '收起主编抽屉 (Esc)' : '按需呼出主编对话抽屉'"
-              @click="assistantVisible = !assistantVisible"
+              class="v2-chief-drawer-toggle"
+              :class="{ active: assistantVisible || mobilePane === '主编' }"
+              :aria-expanded="assistantVisible || mobilePane === '主编'"
+              aria-label="主编"
+              :title="assistantVisible || mobilePane === '主编' ? '收起主编抽屉 (Esc)' : '按需呼出主编对话抽屉'"
+              @click="toggleChiefDrawer()"
             >
-              <UiIcon name="chat" />主编
+              <UiIcon name="chat" /><span class="v2-chief-label">主编</span>
             </button>
 
             <div class="v2-dropdown-wrap v2-more-wrap" @click.stop>
@@ -3952,20 +4159,13 @@ function archiveRange() {
               :graph-id="inlineChapterGraphId"
               :initial-graph="inlineChapterGraph"
               compact
+              inline-slim
+              :hide-revision-strip="Boolean(pendingRevisionGraph)"
               @retried="onAssistantGraphDispatched"
               @open-debug="openDebugDiagnostics"
               @open-revision="openRevisionModal"
+              @dismiss="dismissInlineWorkflow(inlineChapterGraphId)"
             />
-            <button
-              v-if="inlineChapterGraph && !['queued', 'running'].includes(inlineChapterGraph.status)"
-              type="button"
-              class="v2-icon-btn v2-inline-wf-dismiss"
-              title="关闭进度提示"
-              aria-label="关闭进度提示"
-              @click="dismissInlineWorkflow(inlineChapterGraphId)"
-            >
-              <UiIcon name="x" />
-            </button>
           </div>
 
           <StoryboardEditor
@@ -4037,14 +4237,16 @@ function archiveRange() {
             </aside>
 
             <div :key="detail.id" class="paper">
-              <div class="paper-meta">
-                <span>{{ detail.volume }}</span>
-                <span>·</span>
-                <span class="state-chip" :data-state="detail.archive">{{ states[detail.archive] }}</span>
-              </div>
-              <div class="split-title">
-                <h1>{{ detail.title }}</h1>
-                <button v-if="!bookLocked" class="link" @click="nameItem('重命名章节')">改名</button>
+              <div class="paper-head">
+                <div class="paper-meta" :title="`${detail.volume} · ${states[detail.archive]}`">
+                  <span class="paper-meta-vol">{{ detail.volume }}</span>
+                  <span class="paper-meta-sep" aria-hidden="true">·</span>
+                  <span class="state-chip" :data-state="detail.archive">{{ states[detail.archive] }}</span>
+                </div>
+                <div class="split-title">
+                  <h1>{{ detail.title }}</h1>
+                  <button v-if="!bookLocked" class="link" @click="nameItem('重命名章节')">改名</button>
+                </div>
               </div>
 
               <div v-if="pendingRevisionGraph && !bookLocked" class="pending-revision-bar" role="status">
@@ -4091,24 +4293,37 @@ function archiveRange() {
               <div v-if="isFinalized && hasFinalizedEdits" class="finalized-revise-bar">
                 <span class="finalized-revise-info">
                   <UiIcon name="edit" />
-                  <strong>正在修订已定稿正文</strong>
+                  <strong class="fr-full">正在修订已定稿正文</strong>
+                  <strong class="fr-short">改定稿</strong>
                   <small>
-                    较正式版
-                    {{ finalizedWordDelta > 0 ? `+${finalizedWordDelta.toLocaleString()}` : finalizedWordDelta.toLocaleString() }}
-                    字
+                    <span class="fr-full">较正式版 </span>{{
+                      finalizedWordDelta > 0
+                        ? `+${finalizedWordDelta.toLocaleString()}`
+                        : finalizedWordDelta.toLocaleString()
+                    }} 字
                   </small>
                 </span>
                 <div class="finalized-revise-actions">
-                  <button type="button" @click="viewFinalizedDiff = !viewFinalizedDiff">
-                    <UiIcon name="eye" />{{ viewFinalizedDiff ? '返回编辑' : '对照定稿' }}
+                  <button
+                    type="button"
+                    :aria-label="viewFinalizedDiff ? '返回编辑' : '对照定稿'"
+                    @click="viewFinalizedDiff = !viewFinalizedDiff"
+                  >
+                    <UiIcon name="eye" /><span class="fr-full">{{ viewFinalizedDiff ? '返回编辑' : '对照定稿' }}</span><span class="fr-short">{{ viewFinalizedDiff ? '编辑' : '对照' }}</span>
                   </button>
-                  <button v-if="!bookLocked" type="button" @click="discardFinalizedRevision">
-                    <UiIcon name="reset" />放弃修订
+                  <button
+                    v-if="!bookLocked"
+                    type="button"
+                    aria-label="放弃修订"
+                    @click="discardFinalizedRevision"
+                  >
+                    <UiIcon name="reset" /><span class="fr-full">放弃修订</span><span class="fr-short">放弃</span>
                   </button>
                   <button
                     v-if="!bookLocked"
                     type="button"
                     class="primary"
+                    aria-label="更新定稿并静默归档"
                     :disabled="completingChapter || currentChapterArchiving"
                     :title="
                       currentChapterArchiving
@@ -4119,9 +4334,11 @@ function archiveRange() {
                     "
                     @click="requestCompleteChapterV2"
                   >
-                    <UiIcon name="check" />{{
+                    <UiIcon name="check" /><span class="fr-full">{{
                       currentChapterArchiving ? '归档中…' : completingChapter ? '提交中…' : '更新定稿并静默归档'
-                    }}
+                    }}</span><span class="fr-short">{{
+                      currentChapterArchiving ? '归档中' : completingChapter ? '提交中' : '更新定稿'
+                    }}</span>
                   </button>
                 </div>
               </div>
@@ -4138,6 +4355,8 @@ function archiveRange() {
               <div
                 v-show="!(viewFinalizedDiff && isFinalized && hasFinalizedEdits)"
                 class="manuscript-stage"
+                @touchmove.passive="markUserProseScroll"
+                @wheel.passive="markUserProseScroll"
               >
                 <SelectionToolbar
                   v-if="!bookLocked"
@@ -4161,6 +4380,7 @@ function archiveRange() {
                   @select="onReviewSelect"
                   @clear-selection="clearEditorSelection()"
                   @activate-annotation="(id) => (activeAnnotationId = id)"
+                  @pane-scroll="handleProseScrollMetrics"
                   @exit="toggleReviewSelectMode(false)"
                 />
                 <div v-else class="manuscript-editor-wrap">
@@ -4294,7 +4514,7 @@ function archiveRange() {
                 @click="toggleWordTarget"
               >
                 <template v-if="currentWordBudget">
-                  <span>目标 {{ currentWordBudget.target.toLocaleString() }}<span class="budget-range">（{{
+                  <span><span class="budget-target-prefix">目标 </span>{{ currentWordBudget.target.toLocaleString() }}<span class="budget-range">（{{
                     currentWordBudget.min.toLocaleString()
                   }}–{{ currentWordBudget.max.toLocaleString() }}）</span></span>
                   <em v-if="wordBudgetState === 'ok'" class="budget-delta">已达标</em>
@@ -4320,13 +4540,8 @@ function archiveRange() {
                 @click="triggerQuickLengthAdjust(wordBudgetState === 'under' ? 'expand' : 'condense')"
               >
                 <UiIcon :name="wordBudgetState === 'under' ? 'maximize' : 'minimize'" />
-                <span>{{
-                  lengthAdjusting
-                    ? '提交中…'
-                    : wordBudgetState === 'under'
-                      ? '一键扩写'
-                      : '一键精简'
-                }}</span>
+                <span v-if="lengthAdjusting">提交中…</span>
+                <span v-else><span class="ql-prefix">一键</span>{{ wordBudgetState === 'under' ? '扩写' : '精简' }}</span>
               </button>
             </div>
             <nav
@@ -4346,7 +4561,7 @@ function archiveRange() {
                 <span class="ch-step-label">上一章</span>
               </button>
               <span class="chapter-pos-chip">
-                第 {{ chapterIndex + 1 }}/{{ book.chapters.length }} 章
+                <span class="chapter-pos-affix">第 </span>{{ chapterIndex + 1 }}/{{ book.chapters.length }}<span class="chapter-pos-affix"> 章</span>
               </span>
               <button
                 v-if="nextChapter"
@@ -4382,7 +4597,7 @@ function archiveRange() {
                 aria-label="专注写作"
                 @click="toggleMobileFocus"
               >
-                <UiIcon name="maximize" />专注
+                <UiIcon name="maximize" /><span class="mobile-focus-label">专注</span>
               </button>
               <button
                 v-if="!bookLocked"

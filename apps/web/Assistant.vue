@@ -121,6 +121,7 @@ defineExpose({ askChief, openDebug, refresh })
           @click="emit('close')"
         >
           <UiIcon name="x" />
+          <span class="assistant-close-mobile-label">返回正文</span>
         </button>
       </div>
     </header>

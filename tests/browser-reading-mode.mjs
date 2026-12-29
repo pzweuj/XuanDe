@@ -168,7 +168,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: '阅读模式' }).click()
   await page.locator('.studio.reading-mode').waitFor()
-  assert.equal(await page.locator('.mobile-tabs').isVisible(), false)
+  assert.equal(await page.locator('.v2-chief-drawer-toggle').isVisible(), false)
   assert.equal(await page.locator('.topbar').count(), 0)
   assert.equal(await page.locator('.editor-tools').count(), 0)
   assert.equal(await page.locator('.statusbar').count(), 0)
@@ -178,7 +178,8 @@ try {
   await page.locator('.reading-header h1', { hasText: '第一章 雨夜长街' }).waitFor()
   await page.getByRole('button', { name: '退出阅读模式' }).click()
   await page.locator('.editor-tools').waitFor()
-  assert.equal(await page.locator('.mobile-tabs').isVisible(), true)
+  assert.equal(await page.locator('.v2-chief-drawer-toggle').isVisible(), true)
+  assert.equal(await page.locator('.topbar').isVisible(), true)
 
   console.log('Reading mode browser test passed on desktop and mobile.')
 } finally {

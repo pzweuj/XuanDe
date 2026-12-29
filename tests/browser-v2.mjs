@@ -320,7 +320,7 @@ try {
       localStorage.setItem('xuande.assistantVisible', '1')
     })
     await page.goto(url + '/?view=manuscript&book=' + book.bookId)
-    await page.locator('.mobile-tabs').getByRole('button', { name: '主编' }).click()
+    await page.locator('.v2-chief-drawer-toggle').click()
     const cards = page.locator('.v2-chief-chat .wf-trace-card:visible').filter({ hasText: activity })
     for (const width of [320, 375, 430, 1280]) {
       await page.setViewportSize({ width, height: 844 })

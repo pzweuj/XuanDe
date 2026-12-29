@@ -142,7 +142,7 @@ try {
   await page.reload()
   await editor.waitFor()
   assert.equal(await editor.inputValue(), '作者改过的第一章。')
-  await page.getByRole('button', { name: '确认本章完成' }).click()
+  await page.getByRole('button', { name: '更新定稿', exact: true }).click()
   await page.getByText('已确认本章完成', { exact: false }).waitFor()
   await page.getByRole('button', { name: '更多写作选项' }).click()
   await page.getByRole('button', { name: '版本对照' }).click()
