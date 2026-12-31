@@ -395,6 +395,7 @@ export class ThinkingOverflowError extends Error {
 
 export interface RunAgentOptions<T = string> {
   fileTask?: boolean
+  needsInputRead?: () => boolean
   fileReminder?: () => string
   delta?: (s: string) => void
   maxTokens?: number
@@ -656,6 +657,17 @@ export async function runAgent<T = string>(
     },
     sessionId: options.sessionId,
     streamFn: (_model, context, reqOptions) => {
+      // The first turn can only read input.json. Defer large output and research schemas.
+      if (options.needsInputRead?.()) {
+        context = {
+          ...context,
+          messages: context.messages.map(message =>
+            message.role === 'system' && message.toolsAdded
+              ? { ...message, toolsAdded: message.toolsAdded.filter(tool => tool.name === 'read_task_file') }
+              : message,
+          ),
+        }
+      }
       const request = {
         ...reqOptions,
         apiKey: config.key || 'local',
@@ -1339,7 +1351,9 @@ async function runExternalAgent<T = string>(
         system,
         prompt: currentPrompt,
         messages: [...messages],
-        tools: toToolDefs(activeTools),
+        tools: toToolDefs(options.needsInputRead?.()
+          ? activeTools.filter(tool => tool.name === 'read_task_file')
+          : activeTools),
         maxTokens,
         thinkingLevel,
         temperature: options.temperature,

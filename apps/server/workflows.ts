@@ -31,7 +31,7 @@ import {
   buildArchiveExtractionUnits,
   buildArchiveSources,
   buildChiefPayload,
-  buildContinuityAssets,
+  reviewAssetsForChunks,
   buildLengthAdjustPayload,
   buildPlannerPayload,
   buildRevisionPayload,
@@ -1375,7 +1375,7 @@ export class Jobs {
         content: d.content,
       }))
       const actualWords = wordCount(text)
-      const sharedContinuityAssets = buildContinuityAssets(book, cid, text, scenes)
+      const assetsForChunk = reviewAssetsForChunks(book, text, scenes, isChunked)
 
       type ReportItem = z.infer<typeof reports>[number]
       const alignReportQuotes = (items: ReportItem[], scopeText: string): ReportItem[] => {
@@ -1410,12 +1410,7 @@ export class Jobs {
         if (role === 'continuity') {
           const worldNote = getNotes().world
           if (worldNote.trim()) payload.world = worldNote.slice(0, 6000)
-          const { characterCards: cards, lore: loreEntries, compacted } = sharedContinuityAssets
-          if (cards.length) payload.characterCards = cards
-          if (loreEntries.length) payload.lore = loreEntries
-          if (compacted)
-            payload.assetHint =
-              '未直接提及的人物与词条已压缩为索引，核查细节请调用 get_character / get_lore / get_chapter_excerpt。'
+          Object.assign(payload, assetsForChunk(chunk))
         }
         if (role === 'editor' && chapterWordBudget) {
           payload.chapterWordBudget = chapterWordBudget

@@ -1,3 +1,8 @@
+FROM node:24-alpine AS runtime-node
+RUN apk add --no-cache binutils \
+    && strip --strip-unneeded -o /node /usr/local/bin/node \
+    && /node -e "require('node:sqlite')"
+
 FROM node:24-alpine AS build
 WORKDIR /app
 COPY package*.json ./
@@ -12,7 +17,7 @@ ENV NODE_ENV=production \
     DATA_DIR=/data \
     PORT=3000 \
     NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"
-COPY --from=build /usr/local/bin/node /usr/local/bin/node
+COPY --from=runtime-node /node /usr/local/bin/node
 RUN addgroup -g 1000 node \
     && adduser -u 1000 -G node -s /bin/sh -D node \
     && apk add --no-cache libstdc++ libgcc python3 \
@@ -31,7 +36,7 @@ WORKDIR /app
 COPY --from=build /app/dist/server/main.js ./dist/server/main.js
 COPY --from=build /app/dist/web ./dist/web
 COPY --from=build /app/dist/THIRD_PARTY_LICENSES.txt ./dist/THIRD_PARTY_LICENSES.txt
-COPY package.json LICENSE ./
+COPY --chmod=644 package.json LICENSE ./
 USER node
 VOLUME /data
 EXPOSE 3000

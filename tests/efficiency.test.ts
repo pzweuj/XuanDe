@@ -13,7 +13,9 @@ import {
   buildArchiveExtractionUnits,
   buildArchiveSources,
   buildPlannerPayload,
+  compactChapterIndex,
   compactFacts,
+  reviewAssetsForChunks,
   resolveArchiveSegments,
   splitReviewChunks,
   verifyFacts,
@@ -1942,4 +1944,57 @@ test('HTTP 响应压缩、静态资源 ETag 缓存、compact 工作流查询与 
       .join(''),
     bigB,
   )
+})
+
+test('主编长篇目录只发送一次列名，可无损还原章节顺序与状态', () => {
+  const chapters = Array.from({ length: 500 }, (_, index) => ({
+    id: randomUUID(), title: '第' + index + '章', volume: '第一卷', words: index,
+    archive: 'ready', hasOutline: false, hasStoryboard: index % 2 === 0,
+  }))
+  const index = compactChapterIndex(chapters)
+  assert.ok(!Array.isArray(index))
+  const restored = index.rows.map(row => Object.fromEntries(index.columns.map((key, i) => [key, row[i]])))
+  assert.deepEqual(restored, chapters)
+  assert.ok(JSON.stringify(index).length < JSON.stringify(chapters).length * 0.7)
+})
+
+test('复审分片按别名、承接段、视角和场景线索选取详情，保留离场索引', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-slice-assets-'))
+  const library = new Library(dir, 2)
+  t.after(() => {
+    library.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const book = library.get(library.create('渡口').id)
+  for (const name of ['林远', '苏晴', '掌柜']) {
+    book.saveCharacter(randomUUID(), {
+      name, aliases: name === '苏晴' ? ['阿晴'] : [], role: 'major', faction: '船帮',
+      status: 'active', tags: [], identity: '船员', appearance: '', personality: '',
+      relationships: '', motivation: '', background: '渡口旧事'.repeat(600),
+    }, '')
+  }
+  book.saveLore(randomUUID(), {
+    title: '青铜渡牌', aliases: ['旧牌'], tags: ['渡船凭证'], category: 'item',
+    summary: '过河所用', content: '细节'.repeat(800), relatedCharacters: [], visibility: 'public',
+  }, '')
+  const text = '阿晴出门。' + '街边雨声不断。'.repeat(1600) + '他取出渡船凭证。'
+  const chunks = splitReviewChunks(text)
+  const select = reviewAssetsForChunks(book, text, [{
+    id: randomUUID(), pov: '林远', characters: ['掌柜'], goal: '渡河', time: '当天', topics: [], visible: [],
+  }], true)
+  const first = select(chunks[0])
+  const last = select(chunks.at(-1)!)
+  const card = (slice: typeof first, name: string) => slice.characterCards.find(c => c.name === name)!
+  assert.ok(card(first, '苏晴').background)
+  assert.equal(card(last, '苏晴').background, undefined)
+  assert.deepEqual(card(last, '苏晴').aliases, ['阿晴'])
+  assert.ok(card(last, '林远').background)
+  assert.ok(card(last, '掌柜').background)
+  assert.equal(first.lore?.[0].content, undefined)
+  assert.ok(last.lore?.[0].content)
+  const overlap = select({ ...chunks[1], contextBefore: '阿晴递来旧牌。' })
+  assert.ok(card(overlap, '苏晴').background)
+  assert.ok(overlap.lore?.[0].content)
+  assert.equal(overlap.assetHint, undefined)
+  assert.match(last.assetHint!, /get_character/)
 })

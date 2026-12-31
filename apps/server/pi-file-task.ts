@@ -160,6 +160,7 @@ export async function runFileTask<T = string>(
     const res = await runAgent(config, prompt, `请读取 input.json（${input.length} 字符）并完成文件任务。`, signal, {
       ...options, fileTask: true, tools, historyMessages: undefined, delta: undefined,
       validate: undefined, maxTurns: (options.maxTurns ?? 6) + 4,
+      needsInputRead: () => !read,
       fileReminder: resultSchema ? reminder : undefined,
       shouldStopAfterTools: () => !!accepted,
       allowEmptyWithTools: true, allowRetryWithTools: true,

@@ -97,12 +97,22 @@ console.log(JSON.stringify([book.id,chapter.text,chapter.history.length,config.b
 const {createServer}=await import('node:http')
 const fixture=createServer(async(req,res)=>{
   let raw='';for await(const part of req)raw+=part
-  const body=JSON.parse(raw),content=body.messages.at(-1).content
-  const prompt=JSON.parse(Array.isArray(content)?content.map(x=>x.text).join(''):content)
-  const text=prompt.parts?'{"facts":[],"uses":[]}':prompt.task?.includes('按实际正文分场')
-    ?JSON.stringify([{start:prompt.text,time:'当天',pov:'林远'}]):'他打开窗。'
+  const body=JSON.parse(raw)
+  const input=body.messages.find(message=>message.role==='tool')
+  const name=input?'write_task_file':'read_task_file'
+  const args={}
+  if(input){
+    const content=input.content
+    const prompt=JSON.parse(Array.isArray(content)?content.map(x=>x.text).join(''):content)
+    const segments=[{id:'s1',start:prompt.text,time:'当天',pov:'林远'}]
+    if(prompt.parts) args.content={facts:[],uses:[]}
+    else if(prompt.task?.includes('一次性完成按实际正文分场')) args.content={segments,facts:[],uses:[]}
+    else if(prompt.task?.includes('按实际正文分场')) args.content=segments
+    else args.content='他打开窗。'
+  }
+  const tool_calls=[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]
   res.writeHead(200,{'content-type':'text/event-stream'})
-  for(const [delta,finish_reason] of [[{content:text},null],[{},'stop']])
+  for(const [delta,finish_reason] of [[{role:'assistant',tool_calls},null],[{},'tool_calls']])
     res.write('data: '+JSON.stringify({id:'demo',choices:[{index:0,delta,finish_reason}]})+'\n\n')
   res.end('data: [DONE]\n\n')
 })

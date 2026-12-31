@@ -409,8 +409,11 @@ test('归档防超长报错、结构化工具单轮直出与思考字数止损�
   const toolGw = await startFlakyGateway((body, _attempt, _req, res) => {
     toolReqCount++
     const toolNames = Array.isArray(body.tools) ? body.tools.map((x: any) => x.function?.name) : []
+    if (toolReqCount === 1) {
+      assert.deepEqual(toolNames, ['read_task_file'])
+      return sendFileTool(res, 'read_task_file', {})
+    }
     assert.deepEqual(toolNames, ['read_task_file', 'write_task_file'])
-    if (toolReqCount === 1) return sendFileTool(res, 'read_task_file', {})
     sendFileTool(res, 'write_task_file', { content: JSON.stringify({
       segments: [{ id: 's1', start: '阿苏蹲在河滩边，用一块沉重的黑卵石', time: '开篇', pov: '阿苏' }],
       facts: [

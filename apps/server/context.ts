@@ -301,41 +301,68 @@ export function buildContinuityAssets(
   scenes: Scene[],
   compactBudget = 12_000,
 ) {
-  const allCharacters = book.characters().map(({ id: _id, version: _v, ...profile }) => profile)
-  const allLore = book.lore().map(({ id: _id, version: _v, ...entry }) => entry)
-  const focus = [
-    text,
-    ...scenes.flatMap((s) => [s.pov, s.goal, ...s.characters, ...s.topics]),
-  ].join(' ')
-  const rawSize = JSON.stringify(allCharacters).length + JSON.stringify(allLore).length
-  const shouldCompact = rawSize > compactBudget
+  return prepareContinuityAssets(book, text, scenes, compactBudget)(text)
+}
 
-  const characterCards = allCharacters.map((c) => {
-    const mentioned = !shouldCompact || [c.name, ...c.aliases].some((n) => n && focus.includes(n))
-    return mentioned
-      ? stripEmpty(c as unknown as Record<string, unknown>)
-      : stripEmpty({
-          name: c.name,
-          aliases: c.aliases,
-          role: c.role,
-          status: c.status,
-          faction: c.faction,
-          identity: c.identity,
-        })
-  })
-  const lore = allLore.map((l) => {
-    const mentioned =
-      !shouldCompact || [l.title, ...l.aliases, ...l.tags].some((t) => t && focus.includes(t))
-    return mentioned
-      ? stripEmpty(l as unknown as Record<string, unknown>)
-      : stripEmpty({
-          title: l.title,
-          category: l.category,
-          visibility: l.visibility,
-          summary: l.summary || l.content.slice(0, 160),
-        })
-  })
-  return { characterCards, lore, compacted: shouldCompact }
+// Prepare one immutable snapshot for all parallel slices. Keep scene-only references
+// (e.g. a narrator referred to as “我”) even when no slice names them explicitly.
+function prepareContinuityAssets(book: Book, text: string, scenes: Scene[], budget: number) {
+  const characters = book.characters()
+  const lore = book.lore()
+  const compact = JSON.stringify(characters).length + JSON.stringify(lore).length > budget
+  const sceneFocus = scenes.flatMap(s => [s.pov, s.goal, ...s.characters, ...s.topics]).join(' ')
+  const viewpoints = scenes.map(s => s.pov).join(' ')
+  function prepareEntry(names: string[], full: Record<string, unknown>, brief: Record<string, unknown>) {
+    const matches = (scope: string) => names.some(name => name && scope.includes(name))
+    const detail = stripEmpty(full)
+    const index = stripEmpty(brief)
+    const always = !compact || matches(viewpoints) || (matches(sceneFocus) && !matches(text))
+    return { matches, detail, index, always }
+  }
+  const cards = characters.map(({ id, version, _meta, ...c }) =>
+    prepareEntry([c.name, ...c.aliases], c, {
+      name: c.name, aliases: c.aliases, role: c.role, status: c.status,
+      faction: c.faction, identity: c.identity,
+    }),
+  )
+  const entries = lore.map(({ id, version, _meta, ...l }) =>
+    prepareEntry([l.title, ...l.aliases, ...l.tags], l, {
+      title: l.title, aliases: l.aliases, category: l.category, visibility: l.visibility,
+      summary: l.summary || l.content.slice(0, 160),
+    }),
+  )
+  return (focus: string) => {
+    let compacted = false
+    function select(entry: ReturnType<typeof prepareEntry>) {
+      if (entry.always || entry.matches(focus)) return entry.detail
+      compacted = true
+      return entry.index
+    }
+    const characterCards = cards.map(select)
+    const selectedLore = entries.map(select)
+    return { characterCards, lore: selectedLore, compacted }
+  }
+}
+
+export function reviewAssetsForChunks(book: Book, text: string, scenes: Scene[], chunked: boolean) {
+  const select = prepareContinuityAssets(book, text, scenes, chunked ? 4000 : 12000)
+  return (chunk: ReviewChunk) => {
+    const { characterCards, lore, compacted } = select(chunk.contextBefore + chunk.text)
+    return {
+      characterCards,
+      ...(lore.length ? { lore } : {}),
+      ...(compacted ? {
+        assetHint: '部分人物与词条仅提供索引，需要细节请调用 get_character、get_lore 或 get_chapter_excerpt 核实。',
+      } : {}),
+    }
+  }
+}
+
+// Send column names once for long books. Short indexes stay self-describing.
+export function compactChapterIndex<T extends Record<string, unknown>>(chapters: T[]) {
+  if (chapters.length < 8) return chapters
+  const columns = Object.keys(chapters[0])
+  return { columns, rows: chapters.map(chapter => columns.map(key => chapter[key])) }
 }
 
 export function buildChiefPayload(
@@ -404,7 +431,7 @@ export function buildChiefPayload(
       outline: rawNotes.outline ? excerptOutlineForVolume(rawNotes.outline, ch.volume, 4000) : undefined,
       worldSummary: rawNotes.world ? rawNotes.world.slice(0, 1500) : undefined,
     }),
-    chapterIndex,
+    chapterIndex: compactChapterIndex(chapterIndex),
   }
   if (volumeSummary) payload.volumeSummary = volumeSummary
   if (characterIndex.length) payload.characterIndex = characterIndex

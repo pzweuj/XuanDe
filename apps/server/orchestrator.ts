@@ -18,6 +18,7 @@ import {
   buildArchiveSources,
   buildChapterDraftPayload,
   buildContinuityAssets,
+  reviewAssetsForChunks,
   buildLengthAdjustPayload,
   buildPlannerPayload,
   buildRevisionPayload,
@@ -32,6 +33,7 @@ import {
   SINGLE_PASS_ARCHIVE_MAX_CHARS,
   splitArchiveUnitInHalf,
   splitReviewChunks,
+  compactChapterIndex,
   stripEmpty,
   verifyFacts,
   type ArchivePart,
@@ -572,13 +574,8 @@ export class Orchestrator {
   ): Promise<z.infer<typeof reviewReportSchema>> {
     const chunks = splitReviewChunks(text)
     const isChunked = chunks.length > 1
-    const allFacts = book.facts(cid)
-    const continuityFacts = compactFacts(
-      allFacts.filter((f) => f.status === 'accepted'),
-      60,
-    )
-    const editorFacts = compactFacts(
-      allFacts.filter((f) => f.status === 'accepted' && f.kind === 'disclosure'),
+    const facts = compactFacts(
+      book.facts(cid).filter(f => f.status === 'accepted' && (role === 'continuity' || f.kind === 'disclosure')),
       60,
     )
     const activeDecisions = book.activeDecisionsForChapter(cid).map((d) => ({
@@ -590,8 +587,8 @@ export class Orchestrator {
     const chapterWordBudget = resolveChapterWordBudget(book, cid)
     const actualWords = wordCount(text)
     const notes = book.notes()
-    const sharedContinuityAssets =
-      role === 'continuity' ? buildContinuityAssets(book, cid, text, scenes) : null
+    const assetsForChunk =
+      role === 'continuity' ? reviewAssetsForChunks(book, text, scenes, isChunked) : null
 
     const runChunk = async (chunk: (typeof chunks)[number], chunkSignal: AbortSignal) => {
       // Static chapter-level fields come FIRST to maximize LLM prompt-prefix cache hit rate across chunks;
@@ -601,14 +598,11 @@ export class Orchestrator {
         allowedEdits: editActions,
         ...(role === 'continuity' && notes.world.trim() ? { world: notes.world.slice(0, 6000) } : {}),
         scenes,
-        facts: role === 'continuity' ? continuityFacts : editorFacts,
+        facts,
         priorDependencies,
         ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
       }
-      if (role === 'continuity' && sharedContinuityAssets) {
-        payload.characterCards = sharedContinuityAssets.characterCards
-        if (sharedContinuityAssets.lore.length) payload.lore = sharedContinuityAssets.lore
-      }
+      if (assetsForChunk) Object.assign(payload, assetsForChunk(chunk))
       if (role === 'editor' && chapterWordBudget) {
         payload.chapterWordBudget = chapterWordBudget
         payload.actualWords = actualWords
@@ -3131,7 +3125,7 @@ export class Orchestrator {
         outline: rawNotes.outline.slice(0, 4000),
         world: rawNotes.world.slice(0, 2000),
       }),
-      chapterIndex,
+      chapterIndex: compactChapterIndex(chapterIndex),
     }
     const historyMessages: Array<{ role: 'user' | 'assistant'; content: string }> = []
     if (recentMessages.length > 0) {
