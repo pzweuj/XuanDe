@@ -140,6 +140,8 @@ const reports = z
     }),
   )
   .max(80)
+const reviewArraySchema = z.toJSONSchema(reports, { io: 'input' })
+delete reviewArraySchema.$schema
 
 const ARCHIVIST_MAX_THINKING_CHARS = 5500
 const proposalList = z.array(proposalItemSchema).max(40)
@@ -606,6 +608,7 @@ export class Jobs {
       opts: {
         stream?: boolean
         tools?: AgentTool<any>[]
+        reviewArraySchema?: Record<string, unknown>
         validate?: (text: string) => T
         allowRetryWithTools?: boolean
         maxTurns?: number
@@ -722,6 +725,7 @@ export class Jobs {
               tools: isEphemeralWriter ? [] : opts.tools,
               maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
               allowRetryWithTools: opts.allowRetryWithTools,
+              reviewArraySchema: opts.reviewArraySchema,
               validate: opts.validate,
               onActivity: (evt) => {
                 if (evt.outputChars !== undefined) legacyOutputChars = evt.outputChars
@@ -1421,6 +1425,7 @@ export class Jobs {
             tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
             allowRetryWithTools: role === 'continuity',
             maxTokens: isChunked ? 16384 : undefined,
+            reviewArraySchema,
             validate: (t) => reports.parse(JSON.parse(t)),
           }),
         )

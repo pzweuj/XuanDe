@@ -69,3 +69,24 @@ test('文件任务只消费工具写入的结果，材料、查书证据、思�
   assert.equal(result.toolTrace.at(-2)?.isError, true)
   assert.doesNotMatch(JSON.stringify([events, result.toolTrace]), /标记/)
 })
+
+test('复审补写仅提醒一次，拒绝纯文本、歧义包装和缺少字段的批注', async () => {
+  for (const content of [undefined, '{"issues":[],"error":"failed"}', '{"items":[{}]}']) {
+    let calls = 0
+    const config = model(() => {
+      calls++
+      if (calls === 1) return { text: '', toolCalls: [read()] }
+      if (calls === 2 && content) return { text: '', toolCalls: [write(content)] }
+      return { text: '[]', toolCalls: [] }
+    })
+    await assert.rejects(runFileTask(config, 'review', '{}', signal(), {
+      reviewArraySchema: { type: 'array' },
+      validate: text => {
+        const items = JSON.parse(text)
+        if (!Array.isArray(items) || items.some(item => !item.quote)) throw new Error('invalid')
+        return items
+      },
+    }), content ? /业务校验/ : /未写入结果文件/)
+    assert.equal(calls, content ? 4 : 3)
+  }
+})

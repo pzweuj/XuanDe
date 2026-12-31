@@ -355,12 +355,19 @@ test('长章复审仅补试没有写文件的分片，保留已交付的批注',
   const dir = mkdtempSync(join(tmpdir(), 'xuande-review-file-'))
   let firstSuccess = 'editor/1'
   const attempts = new Map<string, number>()
-  const mock = await gateway(({ payload }) => {
+  const reminders = new Set<string>()
+  const mock = await gateway(({ payload, body }) => {
     const key = payload.reviewRole + '/' + payload.chunk.index
     const count = (attempts.get(key) ?? 0) + 1
     attempts.set(key, count)
     if (count === 1 && key !== firstSuccess) return { text: '[]', finishReason: 'stop' }
-    return JSON.stringify([{ quote: payload.text.slice(0, 18), issue: key, suggestion: '核对' }])
+    const tool = body.tools.find((t: any) => t.function.name === 'write_task_file')
+    const schema = tool.function.parameters.properties.content.anyOf[0]
+    assert.equal(schema.type, 'array')
+    assert.ok(schema.items.required.includes('quote'))
+    if (body.messages.at(-1).role === 'user') reminders.add(key)
+    const items = [{ quote: payload.text.slice(0, 18), issue: key, suggestion: '核对' }]
+    return payload.reviewRole === 'editor' ? { fileContent: items } : JSON.stringify({ issues: items })
   })
   const { app, scheduler } = await buildApp(dir, 'test-password')
   t.after(async () => {
@@ -396,11 +403,13 @@ test('长章复审仅补试没有写文件的分片，保留已交付的批注',
   for (const success of ['editor/1', '']) {
     firstSuccess = success
     attempts.clear()
+    reminders.clear()
     const { graphId } = await req('POST', path + '/annotations/review', {})
     await scheduler.waitGraph(graphId)
     const annotations = await req('GET', path + '/annotations')
     assert.equal(attempts.size, expected)
     for (const [key, count] of attempts) assert.equal(count, key === success ? 1 : 2, key)
+    assert.equal(reminders.size, expected - (success ? 1 : 0))
     assert.equal(annotations.length, expected)
   }
 })

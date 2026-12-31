@@ -8,7 +8,7 @@ export interface RequestLog {
   payload: any
   raw: string
 }
-type GatewayReply = string | { text: string; finishReason: 'length' | 'stop' }
+type GatewayReply = string | { fileContent: unknown[] } | { text: string; finishReason: 'length' | 'stop' }
 export async function gateway(reply: (request: RequestLog) => GatewayReply | Promise<GatewayReply>) {
   const calls: RequestLog[] = []
   const server = createServer(async (req, res) => {
@@ -39,6 +39,9 @@ export async function gateway(reply: (request: RequestLog) => GatewayReply | Pro
     calls.push(request)
     try {
       const result = await reply(request)
+      if (typeof result === 'object' && 'fileContent' in result) {
+        return sendFileTool(res, 'write_task_file', { content: result.fileContent }, !!body.input)
+      }
       const text = typeof result === 'string' ? result : result.text
       if (res.destroyed) return
       if (fileTask && typeof result === 'string') return sendFileTool(res, 'write_task_file', { content: text }, !!body.input)

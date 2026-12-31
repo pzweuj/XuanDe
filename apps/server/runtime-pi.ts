@@ -395,6 +395,7 @@ export class ThinkingOverflowError extends Error {
 
 export interface RunAgentOptions<T = string> {
   fileTask?: boolean
+  fileReminder?: () => string
   delta?: (s: string) => void
   maxTokens?: number
   timeoutSec?: number
@@ -1079,6 +1080,10 @@ export async function runAgent<T = string>(
     await runPromptWithRetry(input)
 
     if (options.fileTask) {
+      if (options.fileReminder && !options.shouldStopAfterTools?.() && turns < maxTurns && lastStopReason !== 'length') {
+        signal.throwIfAborted()
+        await runPromptWithRetry(options.fileReminder())
+      }
       if (!options.shouldStopAfterTools?.() && lastStopReason === 'length') {
         throw new Error('文件任务达到输出上限，内容被截断，未完成写入（maxTokens=' + activeMaxTokens + '）')
       }
@@ -1400,6 +1405,7 @@ async function runExternalAgent<T = string>(
     }
   }
 
+  let reminded = false
   for (let turn = 0; turn < maxTurns; turn++) {
     const res = await executeOnce(
       turn === 0
@@ -1415,6 +1421,12 @@ async function runExternalAgent<T = string>(
     turnText = res.text ?? ''
     const calls = res.toolCalls?.filter((c) => toolMap.has(c.name)) ?? []
     if (!calls.length || activeTools.length === 0) {
+      if (options.fileReminder && !reminded && turn + 1 < maxTurns) {
+        bounded.throwIfAborted()
+        reminded = true
+        messages.push({ role: 'user', content: options.fileReminder() })
+        continue
+      }
       break
     }
 

@@ -124,6 +124,8 @@ const reviewReportSchema = z
     }),
   )
   .max(80)
+const reviewArraySchema = z.toJSONSchema(reviewReportSchema, { io: 'input' })
+delete reviewArraySchema.$schema
 
 export interface StoryboardCheckItem {
   beatId: string
@@ -257,6 +259,7 @@ export class Orchestrator {
       authorChat?: boolean
       systemOverride?: string
       tools?: AgentTool<any>[]
+      reviewArraySchema?: Record<string, unknown>
       validate?: (text: string) => T
       maxTurns?: number
       maxTokens?: number
@@ -422,6 +425,7 @@ export class Orchestrator {
         role,
         isolatedSubagent: isEphemeralWriter,
         stepLabel: opts.stepLabel,
+        reviewArraySchema: opts.reviewArraySchema,
         validate: opts.validate,
         onActivity: (evt) => {
           lastPhase = evt.phase
@@ -622,6 +626,7 @@ export class Orchestrator {
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
           allowRetryWithTools: role === 'continuity',
           maxTokens: isChunked ? 16384 : undefined,
+          reviewArraySchema,
           validate: (t) => reviewReportSchema.parse(JSON.parse(t)),
         }),
       )

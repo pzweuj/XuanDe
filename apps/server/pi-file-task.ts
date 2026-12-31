@@ -15,7 +15,7 @@ export async function deliverReview<T>(
   task: string,
   invoke: (instruction: string) => Promise<T>,
 ): Promise<T> {
-  const instruction = task + '\n必须调用 write_task_file，将 JSON 数组序列化为 content 字符串。无问题也必须调用，参数为 {"content":"[]"}。'
+  const instruction = task + '\n必须调用 write_task_file，直接将批注数组传给 content，禁止包在对象中。无问题也必须调用，参数为 {"content":[]}。'
   try {
     return await invoke(instruction)
   } catch (error) {
@@ -28,7 +28,7 @@ export async function deliverReview<T>(
 // Each invocation owns a private directory. No model-supplied path reaches the filesystem.
 export async function runFileTask<T = string>(
   config: ModelConfig, system: string, input: string, signal: AbortSignal,
-  options: RunAgentOptions<T> & { readPlan?: () => string | null } = {},
+  options: RunAgentOptions<T> & { readPlan?: () => string | null; reviewArraySchema?: Record<string, unknown> } = {},
 ) {
   signal.throwIfAborted()
   const root = mkdtempSync(join(tmpdir(), 'xuande-pi-'))
@@ -40,11 +40,17 @@ export async function runFileTask<T = string>(
     const inputs = new Map([['input.json', source]])
     let read = false
     let accepted: { data: T } | undefined
+    const review = options.reviewArraySchema
     let failure = '未写入结果文件'
+    const reminder = () => (read ? failure : '请先调用 read_task_file 读取 input.json') +
+      '。请调用 write_task_file，content 直接传批注数组，无问题也须提交空数组 []。'
     function commit(content: string) {
       if (accepted) return reply('已完成')
       if (!read) return reply('请先读取 input.json')
-      if (typeof content !== 'string' || !content.trim()) return reply('请写入完整的非空文件')
+      if (typeof content !== 'string' || !content.trim()) {
+        failure = '写入参数 content 为空或类型错误'
+        return reply(failure)
+      }
       writeFileSync(output, content, 'utf8')
       const file = readFileSync(output, 'utf8')
       try {
@@ -55,6 +61,9 @@ export async function runFileTask<T = string>(
         const issues = (err as { issues?: { path: (string | number)[], code: string }[] })?.issues
         const fields = issues?.slice(0, 5).map(i => i.path.join('.') + ' ' + i.code).join(', ')
         failure = target + (err instanceof SyntaxError ? ' JSON 语法错误' : ' 未通过业务校验') + (fields ? ' ' + fields : '')
+        if (review && issues?.some(i => !i.path.length && i.code === 'invalid_type')) {
+          failure = 'result.json 根节点应为批注数组，每项需有 quote、issue、suggestion 字符串'
+        }
         return reply(failure + '，请修复并重新写入完整文件。')
       }
     }
@@ -79,9 +88,29 @@ export async function runFileTask<T = string>(
       },
     }, {
       name: 'write_task_file', label: '写入结果文件',
-      description: '将完整文件内容作为字符串写入 ' + target + '，成功即结束任务。',
-      parameters: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'], additionalProperties: false },
-      execute: async (_, { content }) => commit(content),
+      description: review ? '将批注数组写入 result.json，无问题也必须写入 []。' : '将完整文件内容作为字符串写入 ' + target + '，成功即结束任务。',
+      parameters: { type: 'object', properties: { content: review ? { anyOf: [review, { type: 'string' }] } : { type: 'string' } }, required: ['content'], additionalProperties: false },
+      execute: async (_, { content }) => {
+        if (!review) return commit(content)
+        let value = content
+        if (typeof value === 'string') {
+          try {
+            value = JSON.parse(value)
+          } catch {
+            return commit(content)
+          }
+        }
+        // Accept only unambiguous legacy envelopes. Validate every item as usual.
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const keys = Object.keys(value)
+          if (keys.length === 1 && ['issues', 'items', 'annotations', 'reports'].includes(keys[0])) {
+            value = value[keys[0]]
+          } else if ('quote' in value && 'issue' in value && 'suggestion' in value) {
+            value = [value]
+          }
+        }
+        return commit(Array.isArray(value) ? JSON.stringify(value) : content)
+      },
     }]
     for (const tool of options.tools ?? []) {
       tools.push({
@@ -107,6 +136,7 @@ export async function runFileTask<T = string>(
     const res = await runAgent(config, prompt, `请读取 input.json（${input.length} 字符）并完成文件任务。`, signal, {
       ...options, fileTask: true, tools, historyMessages: undefined, delta: undefined,
       validate: undefined, maxTurns: (options.maxTurns ?? 6) + 4,
+      fileReminder: review ? reminder : undefined,
       shouldStopAfterTools: () => !!accepted,
       allowEmptyWithTools: true, allowRetryWithTools: true,
       onActivity: e => options.onActivity?.({
@@ -120,7 +150,7 @@ export async function runFileTask<T = string>(
       },
     })
     signal.throwIfAborted()
-    if (!accepted) throw new FileDeliveryError('Pi 文件任务失败，' + failure + '。请确认模型支持工具调用。')
+    if (!accepted) throw new FileDeliveryError('Pi 文件任务失败，' + (read ? failure : '未读取 input.json，请检查模型和网关的工具调用支持') + '。')
     return {
       data: accepted.data, text: readFileSync(output, 'utf8'), usage: res.usage,
       toolTrace: res.toolTrace.map(t => {
