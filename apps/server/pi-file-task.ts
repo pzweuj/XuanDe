@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { filePrompt } from './system-prompt.js'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -28,7 +29,7 @@ export async function deliverReview<T>(
 // Each invocation owns a private directory. No model-supplied path reaches the filesystem.
 export async function runFileTask<T = string>(
   config: ModelConfig, system: string, input: string, signal: AbortSignal,
-  options: RunAgentOptions<T> & { readPlan?: () => string | null; reviewArraySchema?: Record<string, unknown> } = {},
+  options: RunAgentOptions<T> & { readPlan?: () => string | null; resultSchema?: z.ZodType; review?: boolean } = {},
 ) {
   signal.throwIfAborted()
   const root = mkdtempSync(join(tmpdir(), 'xuande-pi-'))
@@ -40,11 +41,23 @@ export async function runFileTask<T = string>(
     const inputs = new Map([['input.json', source]])
     let read = false
     let accepted: { data: T } | undefined
-    const review = options.reviewArraySchema
+    const { review, resultSchema } = options
+    const stringSchema = { type: 'string' }
+    let contentSchema: Record<string, unknown> = stringSchema
+    if (resultSchema) {
+      const schema = z.toJSONSchema(resultSchema, {
+        io: 'input',
+        // Server-generated IDs and defaults must not become examples for the model.
+        override: ({ jsonSchema }) => { delete jsonSchema.default },
+      })
+      delete schema.$schema
+      contentSchema = { anyOf: [schema, stringSchema] }
+    }
     let failure = '未写入结果文件'
     const reminder = () => (read ? failure : '请先调用 read_task_file 读取 input.json') +
-      '。请调用 write_task_file，content 直接传批注数组，无问题也须提交空数组 []。'
-    function commit(content: string) {
+      (review ? '。请调用 write_task_file，content 直接传批注数组，无问题也须提交空数组 []。'
+        : '。请调用 write_task_file，按工具定义将完整 JSON 结果传给 content。')
+    function commit(content: string, structured = false) {
       if (accepted) return reply('已完成')
       if (!read) return reply('请先读取 input.json')
       if (typeof content !== 'string' || !content.trim()) {
@@ -54,7 +67,11 @@ export async function runFileTask<T = string>(
       writeFileSync(output, content, 'utf8')
       const file = readFileSync(output, 'utf8')
       try {
-        if (options.validate) JSON.parse(file)
+        if (options.validate) {
+          const parsed = JSON.parse(file)
+          // External agents can invoke tools without client-side argument validation.
+          if (structured) resultSchema?.parse(parsed)
+        }
         accepted = { data: options.validate ? options.validate(file) : file as T }
         return reply('文件校验成功')
       } catch (err) {
@@ -88,10 +105,17 @@ export async function runFileTask<T = string>(
       },
     }, {
       name: 'write_task_file', label: '写入结果文件',
-      description: review ? '将批注数组写入 result.json，无问题也必须写入 []。' : '将完整文件内容作为字符串写入 ' + target + '，成功即结束任务。',
-      parameters: { type: 'object', properties: { content: review ? { anyOf: [review, { type: 'string' }] } : { type: 'string' } }, required: ['content'], additionalProperties: false },
+      description: review ? '将批注数组写入 result.json，无问题也必须写入 []。' :
+        resultSchema ? '按工具定义将完整 JSON 对象或数组直接传给 content，写入 result.json。' :
+        '将完整文件内容作为字符串写入 ' + target + '，成功即结束任务。',
+      parameters: { type: 'object', properties: { content: contentSchema }, required: ['content'], additionalProperties: false },
       execute: async (_, { content }) => {
-        if (!review) return commit(content)
+        if (!review) {
+          if (resultSchema && content && typeof content === 'object') {
+            return commit(JSON.stringify(content), true)
+          }
+          return commit(content)
+        }
         let value = content
         if (typeof value === 'string') {
           try {
@@ -136,7 +160,7 @@ export async function runFileTask<T = string>(
     const res = await runAgent(config, prompt, `请读取 input.json（${input.length} 字符）并完成文件任务。`, signal, {
       ...options, fileTask: true, tools, historyMessages: undefined, delta: undefined,
       validate: undefined, maxTurns: (options.maxTurns ?? 6) + 4,
-      fileReminder: review ? reminder : undefined,
+      fileReminder: resultSchema ? reminder : undefined,
       shouldStopAfterTools: () => !!accepted,
       allowEmptyWithTools: true, allowRetryWithTools: true,
       onActivity: e => options.onActivity?.({

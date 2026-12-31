@@ -9,8 +9,11 @@ import { gateway } from './gateway.js'
 test('V2 立项蓝图与导演分镜：3卷30章生成、分批接力小纲、局部重排保护已有小纲、分镜与分场双层解耦', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'xuande-blueprint-'))
   const batchRelayInputs: any[] = []
-  const mock = await gateway(({ payload }) => {
+  const mock = await gateway(({ payload, body }) => {
     if (payload?.masterOutline && payload?.volumeCount) {
+      const tool = body.tools.find((t: any) => t.function.name === 'write_task_file')
+      const schema = tool.function.parameters.properties.content.anyOf[0]
+      assert.ok(schema.properties.characters.items.required.includes('name'))
       // Chief blueprint breakdown: 3 volumes x 10 chapters = 30 chapters
       const volumes = [1, 2, 3].map((v) => ({
         name: `第${v}卷 卷名${v}`,
@@ -22,7 +25,7 @@ test('V2 立项蓝图与导演分镜：3卷30章生成、分批接力小纲、�
           return { title: `第${num}章 章节${num}`, brief: `第${num}章核心事件` }
         }),
       }))
-      return JSON.stringify({
+      return { fileContent: {
         volumes,
         characters: [
           { name: '沈砚', role: 'protagonist', identity: '大理寺少卿', appearance: '眉目清冷' },
@@ -30,17 +33,17 @@ test('V2 立项蓝图与导演分镜：3卷30章生成、分批接力小纲、�
         lore: [
           { title: '青玉佩', category: 'item', summary: '刻有前朝暗纹的信物', visibility: 'public' },
         ],
-      })
+      } }
     }
     if (Array.isArray(payload?.targetChapters)) {
       batchRelayInputs.push(payload)
-      return JSON.stringify({
+      return { fileContent: {
         chapters: payload.targetChapters.map((c: any) => ({
           chapterId: c.chapterId,
           title: c.title,
           outline: `【AI生成小纲】${c.title}：承接前文，推进核心冲突并留下章末悬念。`,
         })),
-      })
+      } }
     }
     return '{}'
   })

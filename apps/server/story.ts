@@ -675,6 +675,25 @@ const singlePassFactSchema = factSchema.extend({
   scene: z.string().trim().min(1).max(64).default('s1'),
 })
 
+// Canonical tool inputs. The parsers below also support legacy file formats.
+export const characterInputSchema = characterSchema.omit({ _meta: true })
+export const loreInputSchema = loreSchema.omit({ _meta: true })
+export const proposalInputSchema = z.union([
+  proposalItemSchema.extend({ kind: z.literal('character'), data: characterInputSchema }),
+  proposalItemSchema.extend({ kind: z.literal('lore'), data: loreInputSchema }),
+])
+export const archiveSegmentsSchema = z.array(tolerantSegmentItemSchema.out).min(1).max(100)
+export const archiveFactsSchema = z.array(factSchema).max(500)
+export const archiveAnswerSchema = z.object({
+  facts: archiveFactsSchema,
+  uses: z.array(z.object({ source: label, quote: z.string().min(1).max(400) })).max(500).optional(),
+  proposals: z.array(proposalInputSchema).max(40).optional(),
+})
+export const combinedArchiveSchema = archiveAnswerSchema.extend({
+  segments: archiveSegmentsSchema,
+  facts: z.array(singlePassFactSchema).max(500),
+})
+
 function parseNormalizedFactsArray(rawList: unknown, allowSceneAlias: boolean): Fact[] {
   if (!Array.isArray(rawList)) {
     throw new Error('facts 必须是 JSON 数组')

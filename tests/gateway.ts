@@ -8,7 +8,7 @@ export interface RequestLog {
   payload: any
   raw: string
 }
-type GatewayReply = string | { fileContent: unknown[] } | { text: string; finishReason: 'length' | 'stop' }
+type GatewayReply = string | { fileContent: unknown[] | Record<string, unknown> } | { text: string; finishReason: 'length' | 'stop' }
 export async function gateway(reply: (request: RequestLog) => GatewayReply | Promise<GatewayReply>) {
   const calls: RequestLog[] = []
   const server = createServer(async (req, res) => {

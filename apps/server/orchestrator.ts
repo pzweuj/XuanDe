@@ -74,6 +74,10 @@ import { wordCount, type Book } from './storage.js'
 import {
   buildAliasMap,
   factFormat,
+  archiveAnswerSchema,
+  archiveFactsSchema,
+  archiveSegmentsSchema,
+  combinedArchiveSchema,
   parseArchiveAnswer,
   parseArchiveFacts,
   parseArchiveSegments,
@@ -124,8 +128,6 @@ const reviewReportSchema = z
     }),
   )
   .max(80)
-const reviewArraySchema = z.toJSONSchema(reviewReportSchema, { io: 'input' })
-delete reviewArraySchema.$schema
 
 export interface StoryboardCheckItem {
   beatId: string
@@ -259,7 +261,8 @@ export class Orchestrator {
       authorChat?: boolean
       systemOverride?: string
       tools?: AgentTool<any>[]
-      reviewArraySchema?: Record<string, unknown>
+      resultSchema?: z.ZodType
+      review?: boolean
       validate?: (text: string) => T
       maxTurns?: number
       maxTokens?: number
@@ -425,7 +428,8 @@ export class Orchestrator {
         role,
         isolatedSubagent: isEphemeralWriter,
         stepLabel: opts.stepLabel,
-        reviewArraySchema: opts.reviewArraySchema,
+        resultSchema: opts.resultSchema,
+        review: opts.review,
         validate: opts.validate,
         onActivity: (evt) => {
           lastPhase = evt.phase
@@ -626,7 +630,8 @@ export class Orchestrator {
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
           allowRetryWithTools: role === 'continuity',
           maxTokens: isChunked ? 16384 : undefined,
-          reviewArraySchema,
+          review: true,
+          resultSchema: reviewReportSchema,
           validate: (t) => reviewReportSchema.parse(JSON.parse(t)),
         }),
       )
@@ -691,6 +696,7 @@ export class Orchestrator {
         systemOverride: storyboardCheckSystemPrompt,
         maxThinkingLevel: 'low',
         maxTokens: 4096,
+        resultSchema: storyboardCheckSchema,
         validate: (t) => storyboardCheckSchema.parse(JSON.parse(t)),
       },
     )
@@ -867,6 +873,7 @@ export class Orchestrator {
             ...(full
               ? { tools: buildResearchTools(book, cid, 'all'), allowRetryWithTools: true }
               : { maxThinkingLevel: 'low' as const }),
+            resultSchema: scenesSchema.min(1),
             validate: (t) => scenesSchema.min(1).parse(JSON.parse(t)),
           })
 
@@ -1018,6 +1025,7 @@ export class Orchestrator {
                       maxThinkingLevel: 'low',
                       maxThinkingChars: 3500,
                       maxTokens: 4096,
+                      resultSchema: archiveFactsSchema,
                       validate: (t) =>
                         verifyFacts(parseArchiveFacts(JSON.parse(t)), waveParts, cid, 'draft:' + ctx.graphId),
                     },
@@ -1080,6 +1088,7 @@ export class Orchestrator {
                         maxThinkingLevel: 'low',
                         maxThinkingChars: 3500,
                         maxTokens: 4096,
+                        resultSchema: archiveFactsSchema,
                         validate: (t) =>
                           verifyFacts(parseArchiveFacts(JSON.parse(t)), [part], cid, 'draft:' + ctx.graphId),
                       },
@@ -2505,6 +2514,7 @@ export class Orchestrator {
                 maxTokens: 8192,
                 maxTurns: 2,
                 allowRetryWithTools: true,
+                resultSchema: combinedArchiveSchema,
                 validate: (t) => parseSinglePassRaw(JSON.parse(t)),
               },
             )
@@ -2548,6 +2558,7 @@ export class Orchestrator {
                 maxTokens: 4096,
                 maxTurns: 2,
                 allowRetryWithTools: true,
+                resultSchema: archiveSegmentsSchema,
                 validate: (t) => resolveArchiveSegments(text, parseArchiveSegments(JSON.parse(t))),
               },
             )
@@ -2647,6 +2658,7 @@ export class Orchestrator {
                     maxTokens: 6144,
                     maxTurns: 2,
                     allowRetryWithTools: true,
+                    resultSchema: archiveAnswerSchema,
                     validate: (t) => {
                       const parsed = parseArchiveAnswer(JSON.parse(t))
                       return {
@@ -2939,6 +2951,7 @@ export class Orchestrator {
             tools: buildResearchTools(book, cid, 'earlier'),
             allowRetryWithTools: true,
             maxTokens: 4096,
+            resultSchema: archiveOutlineSchema.out,
             validate: (t) => archiveOutlineSchema.parse(JSON.parse(t)),
           })
           if (isObsolete()) {
@@ -3004,6 +3017,7 @@ export class Orchestrator {
             tools: buildResearchTools(book, cid, 'earlier'),
             allowRetryWithTools: true,
             maxTokens: 6144,
+            resultSchema: archiveStoryboardSchema.out,
             validate: (t) => archiveStoryboardSchema.parse(JSON.parse(t)),
           })
           if (isObsolete()) {

@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runFileTask } from '../apps/server/pi-file-task.js'
@@ -10,7 +11,7 @@ function model(execute: (request: ExternalModelRequest) => ExternalModelResult) 
   } as unknown as ModelConfig
 }
 const read = (file = 'input.json') => ({ name: 'read_task_file', arguments: { file } })
-const write = (content: string) => ({ name: 'write_task_file', arguments: { content } })
+const write = (content: unknown) => ({ name: 'write_task_file', arguments: { content } })
 const signal = () => AbortSignal.timeout(5000)
 
 test('文件任务拒绝纯文本、未读先写和无效文件，即使对话中有合法 JSON', async () => {
@@ -80,7 +81,8 @@ test('复审补写仅提醒一次，拒绝纯文本、歧义包装和缺少字�
       return { text: '[]', toolCalls: [] }
     })
     await assert.rejects(runFileTask(config, 'review', '{}', signal(), {
-      reviewArraySchema: { type: 'array' },
+      review: true,
+      resultSchema: z.array(z.object({ quote: z.string() })),
       validate: text => {
         const items = JSON.parse(text)
         if (!Array.isArray(items) || items.some(item => !item.quote)) throw new Error('invalid')
@@ -88,5 +90,23 @@ test('复审补写仅提醒一次，拒绝纯文本、歧义包装和缺少字�
       },
     }), content ? /业务校验/ : /未写入结果文件/)
     assert.equal(calls, content ? 4 : 3)
+  }
+})
+
+test('结构化文件校验外部工具参数，允许修正后交付并兼容旧 JSON 字符串', async () => {
+  const resultSchema = z.object({ chapters: z.array(z.object({ outline: z.string() })) })
+  const plan = { chapters: [{ outline: '雨夜查案' }] }
+  for (const content of [plan, JSON.stringify(plan)]) {
+    const steps = [read(), write({ chapters: [{}] }), write(content)]
+    const config = model(req => {
+      if (steps.length === 1) assert.match(req.messages.at(-1)!.content, /chapters.0.outline/)
+      return { text: '', toolCalls: steps.splice(0, 1) }
+    })
+    const result = await runFileTask(config, 'planner', '{}', signal(), {
+      resultSchema,
+      validate: JSON.parse,
+    })
+    assert.deepEqual(result.data, plan)
+    assert.equal(result.toolTrace[1].isError, true)
   }
 })

@@ -16,11 +16,15 @@ test('归档反推闭环：非归档状态拦截、已归档章节由策划反�
   const proseV1 =
     '雨夜茶馆檐下水声不断，沈砚将刻有暗纹的青玉佩拍在柜台木面上，目光沉静地盯着掌柜左手小指的旧疤。掌柜手腕微顿，只推过一盏凉茶，低声道旧案卷宗早已封存。'
 
-  const mock = await gateway(async ({ payload }) => {
+  const mock = await gateway(async ({ payload, body }) => {
     const task = String(payload?.task ?? '')
+    const tool = body.tools.find((t: any) => t.function.name === 'write_task_file')
+    const schema = tool.function.parameters.properties.content.anyOf[0]
     // 1. Archivist single-pass archive response
     if (task.includes('将完整结果写入 result.json') || task.includes('按实际正文分场')) {
-      return JSON.stringify({
+      assert.equal(schema.properties.facts.items.properties.evidence.type, 'string')
+      assert.equal(schema.properties.segments.items.properties.start.type, 'string')
+      return { fileContent: {
         segments: [
           {
             id: 's1',
@@ -46,7 +50,7 @@ test('归档反推闭环：非归档状态拦截、已归档章节由策划反�
         ],
         uses: [],
         proposals: [],
-      })
+      } }
     }
 
     // 2. Planner reverse-outline response
@@ -61,16 +65,17 @@ test('归档反推闭环：非归档状态拦截、已归档章节由策划反�
         failNextOutline = false
         throw new Error('模拟策划网关超时')
       }
-      return JSON.stringify({
+      return { fileContent: {
         outline:
           '【归档反推小纲】雨夜茶馆内，沈砚取出刻有暗纹的青玉佩试探掌柜，锁定对方左手小指旧疤；掌柜以旧案封存推诿，双方暗中交锋，留下追查封存卷宗的悬念。',
-      })
+      } }
     }
 
     // 3. Planner reverse-storyboard response
     if (task.includes('反向拆解出结构清晰的「导演分镜」')) {
+      assert.ok(schema.properties.storyboards.items.required.includes('title'))
       plannerStoryboardPayloads.push(payload)
-      return JSON.stringify({
+      return { fileContent: {
         chapterIntent: '冷雨夜的静谧压迫感，以物件试探与细微停顿制造无声张力，不提前揭穿掌柜真实身份。',
         storyboards: [
           {
@@ -88,7 +93,7 @@ test('归档反推闭环：非归档状态拦截、已归档章节由策划反�
             secretNote: '',
           },
         ],
-      })
+      } }
     }
 
     return '{}'

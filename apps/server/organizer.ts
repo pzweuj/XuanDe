@@ -23,7 +23,10 @@ import {
 } from './organizer-sandbox.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { wordCount, type Book } from './storage.js'
-import { characterSchema, loreSchema, mergeCharacterCustomFields, normalizeProposalData } from './story.js'
+import {
+  characterInputSchema, characterSchema, loreInputSchema, loreSchema,
+  mergeCharacterCustomFields, normalizeProposalData,
+} from './story.js'
 import { normalizeAssetName } from './asset-merger.js'
 import { atomic, fail, hash, id, label, uid } from './util.js'
 
@@ -78,35 +81,35 @@ const safeLore = z
     }),
   )
 
+const planVolumeItem = z.object({
+  name: label,
+  summary: z.string().max(20_000).default(''),
+})
+
 const safeVolumes = z
   .array(z.unknown())
   .max(200)
   .transform((items) =>
     items.flatMap((raw) => {
-      const parsed = z
-        .object({
-          name: label,
-          summary: z.string().max(20_000).default(''),
-        })
-        .safeParse(raw)
+      const parsed = planVolumeItem.safeParse(raw)
       return parsed.success
         ? [{ name: sanitizeVolumeName(parsed.data.name), summary: parsed.data.summary.trim() }]
         : []
     }),
   )
 
+const planChapterItem = z.object({
+  volume: label.default('第一卷'),
+  title: label,
+  outline: z.string().max(50_000).default(''),
+})
+
 const safeChapters = z
   .array(z.unknown())
   .max(2000)
   .transform((items) =>
     items.flatMap((raw) => {
-      const parsed = z
-        .object({
-          volume: label.default('第一卷'),
-          title: label,
-          outline: z.string().max(50_000).default(''),
-        })
-        .safeParse(raw)
+      const parsed = planChapterItem.safeParse(raw)
       return parsed.success
         ? [
             {
@@ -119,23 +122,23 @@ const safeChapters = z
     }),
   )
 
+const planManuscriptItem = z.object({
+  sourceFile: z.string().trim().max(240).default(''),
+  volume: label.default('第一卷'),
+  title: label,
+  mode: z.enum(['draft', 'formal']).default('draft'),
+  reason: z.string().trim().max(400).default(''),
+  startMarker: z.string().max(200).optional(),
+  endMarker: z.string().max(200).optional(),
+  text: z.string().max(2_000_000).optional(),
+})
+
 const safeManuscripts = z
   .array(z.unknown())
   .max(2000)
   .transform((items) =>
     items.flatMap((raw) => {
-      const parsed = z
-        .object({
-          sourceFile: z.string().trim().max(240).default(''),
-          volume: label.default('第一卷'),
-          title: label,
-          mode: z.enum(['draft', 'formal']).default('draft'),
-          reason: z.string().trim().max(400).default(''),
-          startMarker: z.string().max(200).optional(),
-          endMarker: z.string().max(200).optional(),
-          text: z.string().max(2_000_000).optional(),
-        })
-        .safeParse(raw)
+      const parsed = planManuscriptItem.safeParse(raw)
       return parsed.success
         ? [
             {
@@ -153,17 +156,17 @@ const safeManuscripts = z
     }),
   )
 
+const planIgnoredItem = z.object({
+  name: z.string().trim().min(1).max(240),
+  reason: z.string().trim().max(400).default(''),
+})
+
 const safeIgnored = z
   .array(z.unknown())
   .max(200)
   .transform((items) =>
     items.flatMap((raw) => {
-      const parsed = z
-        .object({
-          name: z.string().trim().min(1).max(240),
-          reason: z.string().trim().max(400).default(''),
-        })
-        .safeParse(raw)
+      const parsed = planIgnoredItem.safeParse(raw)
       return parsed.success ? [parsed.data] : []
     }),
   )
@@ -253,6 +256,25 @@ export const organizePlanSchema = z.object({
     .optional()
     .transform((v) => (Array.isArray(v) ? safeLore.parse(v) : [])),
 })
+
+// Advertise concrete inputs while keeping the tolerant importer for older plans.
+const organizeInputPlan = z.object({
+  summary: z.string().max(4000),
+  ignoredFiles: z.array(planIgnoredItem).max(200),
+  bookMeta: z.object({
+    genre: z.string().max(120),
+    synopsis: z.string().max(4000),
+    targetWords: z.int().min(0).max(20_000_000),
+    chapterTargetWords: z.int().min(0).max(50_000),
+  }).partial(),
+  notes: z.object({ world: z.string(), outline: z.string(), notes: z.string(), style: z.string() }).partial(),
+  noteSources: z.record(z.string(), z.array(label).max(40)),
+  volumes: z.array(planVolumeItem).max(200),
+  chapters: z.array(planChapterItem).max(2000),
+  manuscripts: z.array(planManuscriptItem).max(2000),
+  characters: z.array(characterInputSchema).max(500),
+  lore: z.array(loreInputSchema).max(500),
+}).partial()
 
 export type OrganizePlan = z.infer<typeof organizePlanSchema>
 
@@ -1119,6 +1141,7 @@ export class AssetOrganizer {
               tools: sandbox!.tools,
               maxTurns: 12,
               readPlan: sandbox!.readPlanRaw,
+              resultSchema: organizeInputPlan,
               validate: (file) => organizePlanSchema.parse(JSON.parse(file)),
               onToolEvent: (evt) => {
                 const label = evt.toolName === 'run_python' ? '运行 Python 解析脚本'
@@ -1192,6 +1215,7 @@ export class AssetOrganizer {
                 temperature: roleTemperatures.organizer,
                 timeoutSec,
                 thinkingLevel,
+                resultSchema: organizeInputPlan,
                 validate: (text) => organizePlanSchema.parse(JSON.parse(text)),
                 onActivity: (evt) => {
                   agentHandle?.onActivity(evt)

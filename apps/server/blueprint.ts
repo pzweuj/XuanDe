@@ -6,6 +6,7 @@ import { autoMergeCharacter, autoMergeLore } from './asset-merger.js'
 import { roleMaxTokens, roleTemperatures, systemText } from './runtime-pi.js'
 import type { WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
+import { characterInputSchema, loreInputSchema } from './story.js'
 import type { Book } from './storage.js'
 import { atomic, fail, id, label, prose, runParallelFailFast, uid } from './util.js'
 
@@ -56,24 +57,18 @@ const blueprintPlanSchema = z.object({
   lore: z.array(z.record(z.string(), z.unknown())).max(40).optional().default([]),
 })
 
-const batchOutlineAnswerSchema = z.union([
-  z.array(
-    z.object({
-      chapterId: z.string().optional(),
-      title: z.string().optional(),
-      outline: z.string().min(1).max(16000),
-    }),
-  ),
-  z.object({
-    chapters: z.array(
-      z.object({
-        chapterId: z.string().optional(),
-        title: z.string().optional(),
-        outline: z.string().min(1).max(16000),
-      }),
-    ),
-  }),
-])
+const blueprintInputSchema = blueprintPlanSchema.extend({
+  characters: z.array(characterInputSchema).max(40).optional(),
+  lore: z.array(loreInputSchema).max(40).optional(),
+})
+
+const chapterOutlines = z.array(z.object({
+  chapterId: z.string().optional(),
+  title: z.string().optional(),
+  outline: z.string().min(1).max(16000),
+}))
+const batchOutlineInputSchema = z.object({ chapters: chapterOutlines })
+const batchOutlineAnswerSchema = z.union([chapterOutlines, batchOutlineInputSchema])
 
 export function sanitizeVolumeName(raw: string, fallbackIndex: number): string {
   const cleaned = raw
@@ -101,6 +96,7 @@ export class BlueprintService {
     role: Role,
     payload: unknown,
     signal: AbortSignal,
+    resultSchema: z.ZodType,
     validate: (text: string) => T,
     withSlot: <R>(
       gw: string,
@@ -163,6 +159,7 @@ export class BlueprintService {
             sessionId,
             tools: [],
             maxTurns: 2,
+            resultSchema,
             validate,
             onActivity: (evt) => {
               if (evt.outputChars !== undefined) outputChars = evt.outputChars
@@ -289,6 +286,7 @@ export class BlueprintService {
               existingVolumes: book.volumes(),
             },
             ctx.signal,
+            blueprintInputSchema,
             (t) => blueprintPlanSchema.parse(JSON.parse(t)),
             ctx.withGatewaySlot,
             ctx,
@@ -438,6 +436,7 @@ export class BlueprintService {
                       '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
                   },
                   volSignal,
+                  batchOutlineInputSchema,
                   (t) => {
                     const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
                     return Array.isArray(data) ? data : data.chapters
@@ -596,6 +595,7 @@ export class BlueprintService {
                 '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲"}]}。',
             },
             ctx.signal,
+            batchOutlineInputSchema,
             (t) => {
               const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
               return Array.isArray(data) ? data : data.chapters

@@ -57,10 +57,15 @@ import {
 import {
   buildAliasMap,
   factFormat,
+  archiveAnswerSchema,
+  archiveFactsSchema,
+  archiveSegmentsSchema,
+  combinedArchiveSchema,
   parseArchiveAnswer,
   parseArchiveFacts,
   parseArchiveSegments,
   parseCombinedArchiveAnswer,
+  proposalInputSchema,
   proposalItemSchema,
   scenesSchema,
   type ProposalItem,
@@ -140,8 +145,6 @@ const reports = z
     }),
   )
   .max(80)
-const reviewArraySchema = z.toJSONSchema(reports, { io: 'input' })
-delete reviewArraySchema.$schema
 
 const ARCHIVIST_MAX_THINKING_CHARS = 5500
 const proposalList = z.array(proposalItemSchema).max(40)
@@ -608,7 +611,8 @@ export class Jobs {
       opts: {
         stream?: boolean
         tools?: AgentTool<any>[]
-        reviewArraySchema?: Record<string, unknown>
+        resultSchema?: z.ZodType
+        review?: boolean
         validate?: (text: string) => T
         allowRetryWithTools?: boolean
         maxTurns?: number
@@ -725,7 +729,8 @@ export class Jobs {
               tools: isEphemeralWriter ? [] : opts.tools,
               maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
               allowRetryWithTools: opts.allowRetryWithTools,
-              reviewArraySchema: opts.reviewArraySchema,
+              resultSchema: opts.resultSchema,
+              review: opts.review,
               validate: opts.validate,
               onActivity: (evt) => {
                 if (evt.outputChars !== undefined) legacyOutputChars = evt.outputChars
@@ -820,6 +825,7 @@ export class Jobs {
         {
           tools: buildResearchTools(book, cid, 'all'),
           allowRetryWithTools: true,
+          resultSchema: decisionSchema,
           validate: (t) => decisionSchema.parse(JSON.parse(t)),
         },
       )
@@ -908,6 +914,7 @@ export class Jobs {
       }
       const { data: plan } = await call('planner', payload, {
         tools: plannerTools,
+        resultSchema: scenesSchema.min(1),
         validate: (t) => scenesSchema.min(1).parse(JSON.parse(t)),
       })
       return { scenes: plan, createdProposals: createdProposals.length }
@@ -941,6 +948,7 @@ export class Jobs {
           })),
         },
         {
+          resultSchema: z.object({ proposals: z.array(proposalInputSchema).max(40) }),
           validate: (text) => {
             const parsed = JSON.parse(text)
             return proposalList.parse(Array.isArray(parsed) ? parsed : parsed?.proposals)
@@ -1096,6 +1104,7 @@ export class Jobs {
             maxTokens: 8192,
             maxTurns: 2,
             allowRetryWithTools: true,
+            resultSchema: combinedArchiveSchema,
             validate: (t) => parseSinglePassRaw(JSON.parse(t)),
           },
         )
@@ -1131,6 +1140,7 @@ export class Jobs {
             maxTokens: 4096,
             maxTurns: 2,
             allowRetryWithTools: true,
+            resultSchema: archiveSegmentsSchema,
             validate: (t) => resolveArchiveSegments(text, parseArchiveSegments(JSON.parse(t))),
           },
         )
@@ -1219,6 +1229,7 @@ export class Jobs {
                 maxTokens: 6144,
                 maxTurns: 2,
                 allowRetryWithTools: true,
+                resultSchema: archiveAnswerSchema,
                 validate: (t) => {
                   const parsed = parseArchiveAnswer(JSON.parse(t))
                   return {
@@ -1425,7 +1436,8 @@ export class Jobs {
             tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
             allowRetryWithTools: role === 'continuity',
             maxTokens: isChunked ? 16384 : undefined,
-            reviewArraySchema,
+            review: true,
+            resultSchema: reports,
             validate: (t) => reports.parse(JSON.parse(t)),
           }),
         )
@@ -1684,6 +1696,7 @@ export class Jobs {
             maxThinkingLevel: 'low',
             maxThinkingChars: 3500,
             maxTokens: 4096,
+            resultSchema: archiveFactsSchema,
             validate: (t) =>
               verifyFacts(parseArchiveFacts(JSON.parse(t)), [part], cid, 'draft:' + rid),
           },
