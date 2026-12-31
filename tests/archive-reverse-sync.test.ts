@@ -19,7 +19,7 @@ test('归档反推闭环：非归档状态拦截、已归档章节由策划反�
   const mock = await gateway(async ({ payload }) => {
     const task = String(payload?.task ?? '')
     // 1. Archivist single-pass archive response
-    if (task.includes('submit_archive_bundle') || task.includes('submit_scene_segments')) {
+    if (task.includes('将完整结果写入 result.json') || task.includes('按实际正文分场')) {
       return JSON.stringify({
         segments: [
           {

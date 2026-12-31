@@ -290,7 +290,7 @@ test('单章初稿：快速整章起草、分场审稿与自修、并发编辑�
   assert.equal(mock.calls.length, 2)
   const [plan, draft] = mock.calls
   assert.equal(plan.payload.chapterOutline, '沈砚试探掌柜，陆青在后巷截车。')
-  assert.ok(mock.calls.every((c) => !c.body.tools?.length))
+  assert.ok(mock.calls.every((c) => c.body.tools?.every((t: any) => ['read_task_file', 'write_task_file'].includes(t.function.name))))
   assert.deepEqual(draft.payload.scenes.map((s: any) => s.pov), ['沈砚', '陆青'])
   assert.deepEqual(result.nodes[1].result.writerMaterials, [draft.payload])
   assert.equal(draft.payload.chapterWordBudget.target, 3000)

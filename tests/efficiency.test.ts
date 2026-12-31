@@ -1018,7 +1018,7 @@ test('15000字长章审稿自动分段、有界并发、默认低/中思考、�
     await new Promise((r) => setTimeout(r, 15))
     try {
       seenTextLens.push(String(p?.text ?? '').length)
-      const isContinuity = Array.isArray(body?.tools) && body.tools.length > 0
+      const isContinuity = body?.tools?.some((t: any) => t.function.name === 'search_book')
       seenRoles.push(isContinuity ? 'continuity' : 'editor')
       const chunkText = String(p?.text ?? '')
       if (isContinuity) {

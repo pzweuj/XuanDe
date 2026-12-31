@@ -93,6 +93,7 @@ test('跨实例完整迁移：导出 ZIP 并导入全新实例，章节归档状
   assert.equal(modelRes.statusCode, 200)
   const modelId = modelRes.json().id as string
 
+  src.settings.setSystemPrompt('全局文件交接规范')
   const roleRes = await src.app.inject({
     method: 'PUT',
     url: '/api/settings/agents/editor',
@@ -315,6 +316,7 @@ test('跨实例完整迁移：导出 ZIP 并导入全新实例，章节归档状
 
   // Verify settings re-encrypted with target's own key & target login password untouched
   assert.equal(dst.settings.resolve(modelId).key, 'sk-secret-migration-token-999')
+  assert.equal(dst.settings.systemPrompt(), '全局文件交接规范')
   assert.equal(dst.settings.rolePrompt('editor'), '自定义文学审稿提示词：严查冗余复述。')
   assert.equal(dst.settings.roleThinking('editor'), 'low')
   const wrongLogin = await dst.app.inject({

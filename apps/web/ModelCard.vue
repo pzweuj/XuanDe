@@ -146,10 +146,10 @@ async function remove() {
           v-model="draft.prompt"
           rows="5"
           maxlength="20000"
-          placeholder="可选：按 Pi 的 APPEND_SYSTEM.md 层级追加到系统提示词顶部，不会覆盖 Agent 角色提示词"
+          placeholder="可选：按 Pi 的 APPEND_SYSTEM.md 层级追加到全局 SYSTEM.md 之后，不会覆盖 Agent 角色提示词"
         ></textarea>
         <span class="field-hint">
-          按 Pi 分层叠加生效：本项（<code>APPEND_SYSTEM.md</code>）→ Agent 角色规范（<code>AGENTS.md</code>）→ 本书文风（<code>style.md</code>），互不覆盖。
+          按 Pi 分层叠加生效：全局 <code>SYSTEM.md</code> → 本项（<code>APPEND_SYSTEM.md</code>）→ Agent 角色规范（<code>AGENTS.md</code>）→ 本书文风（<code>style.md</code>），互不覆盖。
         </span>
       </label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>

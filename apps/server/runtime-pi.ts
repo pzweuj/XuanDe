@@ -1,3 +1,4 @@
+import { withGlobalPrompt } from './system-prompt.js'
 import http from 'node:http'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import https from 'node:https'
@@ -393,6 +394,7 @@ export class ThinkingOverflowError extends Error {
 }
 
 export interface RunAgentOptions<T = string> {
+  fileTask?: boolean
   delta?: (s: string) => void
   maxTokens?: number
   timeoutSec?: number
@@ -469,6 +471,7 @@ export function systemText(
   config: Pick<ModelConfig, 'prompt'>,
   style = '',
   rolePrompt = instructions[role],
+  globalPrompt?: string,
 ) {
   const { appendSystem, agentsMd, bookStyle } = resolvePromptLayers(role, config, style, rolePrompt)
   const sections: string[] = []
@@ -485,7 +488,7 @@ export function systemText(
   if (projectParts.length) {
     sections.push(`# Project Context\n\n${projectParts.join('\n\n')}`)
   }
-  return sections.join('\n\n')
+  return withGlobalPrompt(sections.join('\n\n'), globalPrompt)
 }
 
 function extractToolResultText(result: any): string {
@@ -822,7 +825,7 @@ export async function runAgent<T = string>(
         isError: event.isError,
         durationMs: event.durationMs,
       })
-      if (fullText) {
+      if (fullText && !options.fileTask) {
         toolEvidence.push({
           toolName: event.toolName,
           args,
@@ -986,7 +989,7 @@ export async function runAgent<T = string>(
           const base =
             retryOpts.resetFallbackPrompt ??
             (toolEvidence.length > 0 ? input + formatToolEvidenceNote() : initialPrompt)
-          currentPrompt =
+          currentPrompt = options.fileTask ? base + '\n请重新读取任务文件，精简思考并调用文件写入工具。' :
             base +
             '\n\n【紧急止损指令】上一轮内部思考过长已被自动中断。严禁长篇推演或逐句复述原文，请直接调用提交工具或立即输出最精炼的合法紧凑 JSON（仅保留最核心的显著变化）。'
           continue
@@ -1010,6 +1013,7 @@ export async function runAgent<T = string>(
 
       const errMsg = promptErr
       if (agent.state.tools.length > 0 && isUnsupportedToolsErr(errMsg)) {
+        if (options.fileTask) throw new Error('文件任务需要支持工具调用的模型和网关')
         agent.state.tools = []
         emitProgress('repairing', true, {
           at: Date.now(),
@@ -1073,6 +1077,13 @@ export async function runAgent<T = string>(
       text: `发起 Pi 会话 · ${config.model}（思考强度 ${activeThinking} · 上限 ${activeMaxTokens} tok · 超时 ${timeoutSec}s）`,
     })
     await runPromptWithRetry(input)
+
+    if (options.fileTask) {
+      if (!options.shouldStopAfterTools?.() && lastStopReason === 'length') {
+        throw new Error('文件任务达到输出上限，内容被截断，未完成写入（maxTokens=' + activeMaxTokens + '）')
+      }
+      return { text: '', data: '' as T, toolTrace, usage }
+    }
 
     // Tool-use exhaustion or empty toolUse recovery:
     // 1) Model kept calling tools up to maxTurns so finishTurn stopped right after tool execution
@@ -1361,7 +1372,7 @@ async function runExternalAgent<T = string>(
           }
         },
         onStatus: (text) => {
-          emitProgress('connecting', true, { at: Date.now(), kind: 'start', text })
+          emitProgress('connecting', true, { at: Date.now(), kind: 'start', text: options.fileTask ? '外部文件任务执行中' : text })
         },
       })
       if (res.usage) {
@@ -1407,7 +1418,7 @@ async function runExternalAgent<T = string>(
       break
     }
 
-    if (turnText.trim()) {
+    if (!options.fileTask && turnText.trim()) {
       messages.push({ role: 'assistant', content: turnText })
     }
     for (const call of calls) {
@@ -1441,13 +1452,14 @@ async function runExternalAgent<T = string>(
       messages.push({
         role: 'tool',
         toolName: tool.name,
-        content: fullText.slice(0, 8000),
+        content: options.fileTask ? fullText : fullText.slice(0, 8000),
       })
     }
     if (options.shouldStopAfterTools?.()) break
     emitProgress('connecting', true)
   }
 
+  if (options.fileTask) return { text: '', data: '' as T, toolTrace, usage }
   if (options.shouldStopAfterTools?.()) {
     const data = options.validate ? options.validate(turnText) : (turnText as unknown as T)
     return { text: turnText, data, toolTrace, usage }

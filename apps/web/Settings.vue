@@ -12,6 +12,7 @@ import {
   type ModelEntry,
   type ThinkingLevel,
 } from './client'
+import SystemPromptPanel from './SystemPromptPanel.vue'
 import GatewayCard from './GatewayCard.vue'
 import ModelCard from './ModelCard.vue'
 import UiIcon from './UiIcon.vue'
@@ -25,7 +26,7 @@ import {
 const AgentStatus = defineAsyncComponent(() => import('./AgentStatus.vue'))
 const McpSettings = defineAsyncComponent(() => import('./McpSettings.vue'))
 const MigrationPanel = defineAsyncComponent(() => import('./MigrationPanel.vue'))
-type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration' | 'status'
+type SettingsTab = 'agents' | 'system' | 'models' | 'mcp' | 'migration' | 'status'
 const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
@@ -42,6 +43,7 @@ const data = ref<{
   bindings: Partial<Record<keyof typeof roleNames, string>>
   externalTakeover?: ExternalTakeoverConfig
   modelReady?: boolean
+  system?: { prompt: string; defaultPrompt: string }
   agents?: Record<keyof typeof roleNames, { prompt: string; defaultPrompt: string; thinkingLevel: ThinkingLevel }>
 }>({ gateways: [], models: [], bindings: {} })
 const props = defineProps<{
@@ -59,6 +61,7 @@ const props = defineProps<{
 }>()
 const hubTabs = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
+  { id: 'system', label: '全局提示词', shortLabel: '全局', icon: 'text' },
   { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
   { id: 'mcp', label: 'MCP 接入', shortLabel: 'MCP', icon: 'compass' },
   { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },
@@ -78,6 +81,7 @@ const roleInfo = {
 } as const
 const pageTitles: Record<SettingsTab, string> = {
   agents: 'Agent 设置',
+  system: '全局提示词',
   models: '模型设置',
   mcp: 'MCP 接入',
   migration: '数据迁移',
@@ -262,7 +266,8 @@ async function onMigrationImported(result: ImportMigrationResult) {
     <header v-if="tab !== 'status'" class="page-head">
       <div class="heading-group">
         <h1>{{ pageTitles[tab] }}</h1>
-        <span class="count" v-if="data.agents && tab !== 'migration' && tab !== 'mcp'">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
+        <span class="count" v-if="tab === 'system'">SYSTEM.md · 所有作品与角色</span>
+        <span class="count" v-else-if="data.agents && tab !== 'migration' && tab !== 'mcp'">{{ tab === 'agents' ? Object.keys(roleNames).length + ' 个角色' : `${data.gateways.length} 个网关 · ${data.models.length} 个模型` }}</span>
         <span class="count" v-else-if="tab === 'mcp'">Streamable HTTP</span>
         <span class="count" v-else-if="tab === 'migration'">完整书库 · 章节归档状态 · 可选配置</span>
       </div>
@@ -274,6 +279,9 @@ async function onMigrationImported(result: ImportMigrationResult) {
         </template>
       </div>
     </header>
+    <SystemPromptPanel v-if="data.system" v-show="tab === 'system'"
+      :active="tab === 'system'" :system="data.system" :books="books" :current-book-id="currentBookId"
+      @saved="data.system.prompt = $event" @notice="emit('notice', $event)" />
     <div v-if="data.agents" v-show="tab === 'models'" class="models-sections">
       <section ref="gatewaysSection" class="config-section" aria-labelledby="gateways-heading">
         <header class="config-section-head">
@@ -393,7 +401,7 @@ async function onMigrationImported(result: ImportMigrationResult) {
             <label>角色系统提示词（Pi AGENTS.md）
               <textarea id="role-prompt" v-model="prompts[selected]" rows="12"></textarea>
               <span class="field-hint">
-                生效层级：1. 所绑模型的 <code>APPEND_SYSTEM.md</code>（若有） → 2. 本角色 <code>AGENTS.md</code> → 3. 本书文风 <code>style.md</code>（执笔/文学审稿）。
+                生效层级：全局 <code>SYSTEM.md</code> → 所绑模型的 <code>APPEND_SYSTEM.md</code>（若有） → 本角色 <code>AGENTS.md</code> → 本书文风 <code>style.md</code>（执笔/文学审稿）。
               </span>
             </label>
           </div>
@@ -505,7 +513,7 @@ async function onMigrationImported(result: ImportMigrationResult) {
 @media(max-width:850px) {
   .settings-page { padding:14px 14px 32px; }
   .settings-hub-bar { flex-direction:column; align-items:stretch; gap:8px; margin-bottom:14px; padding-bottom:12px; }
-  .settings-hub-tabs { width:100%; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; padding:3px; }
+  .settings-hub-tabs { width:100%; display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:2px; padding:3px; }
   .settings-hub-tab { height:32px; padding:0 4px; font-size:12px; gap:3px; justify-content:center; min-width:0; }
   .settings-hub-tab .ui-icon { width:13px; height:13px; }
   .hub-tab-full { display:none; }

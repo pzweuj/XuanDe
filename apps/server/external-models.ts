@@ -469,6 +469,10 @@ export class ExternalModelHub {
       method: 'sampling/createMessage',
       params: {
         messages,
+        ...(req.tools.some(t => t.name === 'read_task_file') ? {
+          tools: req.tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
+          toolChoice: { mode: 'required' },
+        } : {}),
         systemPrompt: req.system,
         maxTokens: req.maxTokens,
         ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
@@ -493,6 +497,18 @@ export class ExternalModelHub {
           req.signal.removeEventListener('abort', onAbort)
           const r = result as {
             content?: { type?: string; text?: string } | Array<{ type?: string; text?: string }>
+          }
+          if (req.tools.some(t => t.name === 'read_task_file')) {
+            const blocks = Array.isArray(r?.content) ? r.content : [r?.content]
+            const toolCalls: ExternalToolCall[] = []
+            for (const block of blocks) {
+              const call = block as { type?: string, name?: string, input?: Record<string, unknown> }
+              if (call?.type === 'tool_use' && call.name && call.input) {
+                toolCalls.push({ name: call.name, arguments: call.input })
+              }
+            }
+            resolve({ text: '', toolCalls })
+            return
           }
           let text = ''
           if (Array.isArray(r?.content)) {

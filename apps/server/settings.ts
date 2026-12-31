@@ -1,3 +1,4 @@
+import { defaultSystemPrompt } from './system-prompt.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   randomBytes,
@@ -628,6 +629,16 @@ export class Settings {
       })
     }
     return cfg
+  }
+  systemPromptOverride() {
+    return this.getPref('system_prompt')
+  }
+  systemPrompt() {
+    return this.systemPromptOverride() ?? defaultSystemPrompt
+  }
+  setSystemPrompt(prompt: string | null) {
+    if (prompt === null) this.db.prepare('DELETE FROM app_prefs WHERE key=?').run('system_prompt')
+    else this.setPref('system_prompt', prompt)
   }
   rolePrompt(role: Role) {
     const row = this.stmtRolePrompt.get(role)

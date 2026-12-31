@@ -1,3 +1,5 @@
+import { chatPrompt, withGlobalPrompt } from './system-prompt.js'
+import { runFileTask } from './pi-file-task.js'
 import { z } from 'zod'
 import {
   applyLocalReplacements,
@@ -37,9 +39,6 @@ import {
   type ReferenceChapterResolver,
 } from './context.js'
 import {
-  buildArchiveBundleTool,
-  buildArchiveExtractionTool,
-  buildArchiveSegmentTool,
   buildChiefTools,
   buildResearchTools,
   describeToolCall,
@@ -92,7 +91,7 @@ import {
   type StoryboardBeat,
   type StyleReference,
 } from './story.js'
-import { fail, hash, id, jsonResult, label, runParallelFailFast, transaction, uid } from './util.js'
+import { fail, hash, id, label, runParallelFailFast, transaction, uid } from './util.js'
 
 export const MAX_AUTO_REPAIR_ROUNDS = 1
 
@@ -255,6 +254,7 @@ export class Orchestrator {
       ctx?: NodeContext
       callRunId?: string
       stepLabel?: string
+      authorChat?: boolean
       systemOverride?: string
       tools?: AgentTool<any>[]
       validate?: (text: string) => T
@@ -264,7 +264,6 @@ export class Orchestrator {
       maxThinkingChars?: number
       allowEmptyWithTools?: boolean
       allowRetryWithTools?: boolean
-      shouldStopAfterTools?: () => boolean
       alreadySanitized?: boolean
       delta?: (chunk: string) => void
       onToolDesc?: (desc: string) => void
@@ -281,7 +280,11 @@ export class Orchestrator {
       isEphemeralWriter && opts.writerMode
         ? resolveWriterRolePrompt(this.settings.rolePrompt(role), opts.writerMode)
         : this.settings.rolePrompt(role)
-    const sys = opts.systemOverride ?? systemText(role, cfg, style, baseRolePrompt)
+    const global = this.settings.systemPrompt()
+    const base = opts.systemOverride
+      ? withGlobalPrompt(opts.systemOverride, global)
+      : systemText(role, cfg, style, baseRolePrompt, global)
+    const sys = opts.authorChat ? chatPrompt(base) : base
 
     // Hard-isolation sanitizer firewall on EVERY writer invocation
     let sanitizeMeta: { strippedCount: number; warnings: string[] } | undefined
@@ -333,7 +336,7 @@ export class Orchestrator {
       try {
         const inserted = book.db
           .prepare('INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)')
-          .run(callRunKey, role, JSON.stringify(baseMeta), sys, msg, '[]')
+          .run(callRunKey, role, JSON.stringify(baseMeta), sys, opts.authorChat ? msg : 'input.json', '[]')
         callId = Number(inserted.lastInsertRowid)
         opts.ctx?.recordCallId(callId)
       } catch {
@@ -400,7 +403,7 @@ export class Orchestrator {
         outputChars: 0,
         toolDesc: '',
       })
-      return runAgent<T>(cfg, sys, msg, effectiveSignal, {
+      return (opts.authorChat ? runAgent : runFileTask)<T>(cfg, sys, msg, effectiveSignal, {
         delta: opts.delta,
         temperature: roleTemperatures[role],
         maxTokens,
@@ -415,7 +418,6 @@ export class Orchestrator {
         maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
         allowEmptyWithTools: opts.allowEmptyWithTools,
         allowRetryWithTools: opts.allowRetryWithTools,
-        shouldStopAfterTools: opts.shouldStopAfterTools,
         historyMessages: isEphemeralWriter ? undefined : opts.historyMessages,
         role,
         isolatedSubagent: isEphemeralWriter,
@@ -619,7 +621,7 @@ export class Orchestrator {
         tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
         allowRetryWithTools: role === 'continuity',
         maxTokens: isChunked ? 16384 : undefined,
-        validate: (t) => reviewReportSchema.parse(jsonResult(t)),
+        validate: (t) => reviewReportSchema.parse(JSON.parse(t)),
       })
       const aligned: z.infer<typeof reviewReportSchema> = []
       for (const item of data) {
@@ -682,7 +684,7 @@ export class Orchestrator {
         systemOverride: storyboardCheckSystemPrompt,
         maxThinkingLevel: 'low',
         maxTokens: 4096,
-        validate: (t) => storyboardCheckSchema.parse(jsonResult(t)),
+        validate: (t) => storyboardCheckSchema.parse(JSON.parse(t)),
       },
     )
     const byId = new Map(storyboard.storyboards.map((b) => [b.id, b]))
@@ -858,7 +860,7 @@ export class Orchestrator {
             ...(full
               ? { tools: buildResearchTools(book, cid, 'all'), allowRetryWithTools: true }
               : { maxThinkingLevel: 'low' as const }),
-            validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
+            validate: (t) => scenesSchema.min(1).parse(JSON.parse(t)),
           })
 
           let strippedTotal = 0
@@ -1010,7 +1012,7 @@ export class Orchestrator {
                       maxThinkingChars: 3500,
                       maxTokens: 4096,
                       validate: (t) =>
-                        verifyFacts(parseArchiveFacts(jsonResult(t)), waveParts, cid, 'draft:' + ctx.graphId),
+                        verifyFacts(parseArchiveFacts(JSON.parse(t)), waveParts, cid, 'draft:' + ctx.graphId),
                     },
                   )
                   tempFacts.push(...proposed)
@@ -1072,7 +1074,7 @@ export class Orchestrator {
                         maxThinkingChars: 3500,
                         maxTokens: 4096,
                         validate: (t) =>
-                          verifyFacts(parseArchiveFacts(jsonResult(t)), [part], cid, 'draft:' + ctx.graphId),
+                          verifyFacts(parseArchiveFacts(JSON.parse(t)), [part], cid, 'draft:' + ctx.graphId),
                       },
                     )
                     tempFacts.push(...proposed)
@@ -2474,22 +2476,6 @@ export class Orchestrator {
               }
             }
 
-            let toolOutcome: SinglePassOutcome | null = null
-            const bundleTool = buildArchiveBundleTool((raw) => {
-              const out = parseSinglePassRaw(raw)
-              toolOutcome = out
-              return {
-                segments: out.mode === 'combined' ? out.markers.length : out.segments.length,
-                facts: out.mode === 'combined' ? out.records.length : 0,
-              }
-            })
-            const segOnlyTool = buildArchiveSegmentTool((raw) => {
-              const segs = parseArchiveSegments(raw)
-              const resolved = resolveArchiveSegments(text, segs)
-              toolOutcome = { mode: 'segments_only', ...resolved }
-              return { count: resolved.segments.length }
-            })
-
             const { data } = await this.invokeRole<SinglePassOutcome>(
               book,
               cid,
@@ -2497,7 +2483,7 @@ export class Orchestrator {
               {
                 task:
                   buildSinglePassArchivePrompt(factFormat) +
-                  ' 优先直接调用 submit_archive_bundle 工具一次性提交结果（调用后即结束，无需再输出正文）；若不支持工具再输出纯 JSON。',
+                  ' 将完整结果写入 result.json。',
                 characterDirectory,
                 existingAssets,
                 text,
@@ -2510,12 +2496,9 @@ export class Orchestrator {
                 maxThinkingLevel: 'low',
                 maxThinkingChars: ARCHIVIST_MAX_THINKING_CHARS,
                 maxTokens: 8192,
-                tools: [bundleTool, segOnlyTool],
                 maxTurns: 2,
-                allowEmptyWithTools: true,
                 allowRetryWithTools: true,
-                shouldStopAfterTools: () => toolOutcome !== null,
-                validate: (t) => toolOutcome ?? parseSinglePassRaw(jsonResult(t)),
+                validate: (t) => parseSinglePassRaw(JSON.parse(t)),
               },
             )
 
@@ -2538,12 +2521,6 @@ export class Orchestrator {
             }
           } else {
             ctx.setActivity('归档专员正在识别章节场景切片…')
-            let toolSegs: ReturnType<typeof resolveArchiveSegments> | null = null
-            const segTool = buildArchiveSegmentTool((raw) => {
-              const resolved = resolveArchiveSegments(text, parseArchiveSegments(raw))
-              toolSegs = resolved
-              return { count: resolved.segments.length }
-            })
             const {
               data: { segments, starts: resolvedStarts },
             } = await this.invokeRole(
@@ -2551,7 +2528,7 @@ export class Orchestrator {
               cid,
               'archivist',
               {
-                task: '按实际正文分场，优先直接调用 submit_scene_segments 工具提交，或返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接提交，无需冗长推演。',
+                task: '按实际正文分场，写入 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接提交，无需冗长推演。',
                 characterDirectory,
                 text,
               },
@@ -2562,12 +2539,9 @@ export class Orchestrator {
                 maxThinkingLevel: 'low',
                 maxThinkingChars: 4500,
                 maxTokens: 4096,
-                tools: [segTool],
                 maxTurns: 2,
-                allowEmptyWithTools: true,
                 allowRetryWithTools: true,
-                shouldStopAfterTools: () => toolSegs !== null,
-                validate: (t) => toolSegs ?? resolveArchiveSegments(text, parseArchiveSegments(jsonResult(t))),
+                validate: (t) => resolveArchiveSegments(text, parseArchiveSegments(JSON.parse(t))),
               },
             )
             if (obsolete()) return skipped
@@ -2587,7 +2561,7 @@ export class Orchestrator {
             const predecessors = book.facts(cid).filter((f) => f.status === 'accepted')
             const archiveTaskPrompt =
               factFormat +
-              ' 优先直接调用 submit_archive_extraction 工具提交 {facts,uses,proposals}（提交成功后任务立即结束）；若无法调用工具，则返回纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段，支持 customFields:[{label:"条目名",value:"最新内容",visibility:"public"|"secret"}] 更新作者自定义条目；词条含title及变更字段；更新时只填发生变化的最新字段值，未变化字段省略}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
+              ' 写入纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段，支持 customFields:[{label:"条目名",value:"最新内容",visibility:"public"|"secret"}] 更新作者自定义条目；词条含title及变更字段；更新时只填发生变化的最新字段值，未变化字段省略}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
 
             type UnitExtractOutcome = {
               extracted: ReturnType<typeof parseArchiveAnswer>
@@ -2645,14 +2619,6 @@ export class Orchestrator {
               const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, sourceLimit)
               for (const s of unitSources) validSourceIds.add(s.id)
 
-              let toolResult: UnitExtractOutcome | null = null
-              const extractTool = buildArchiveExtractionTool((raw) => {
-                const parsed = parseArchiveAnswer(raw)
-                const records = verifyFacts(parsed.facts, unit, cid, revision)
-                toolResult = { extracted: parsed, records }
-                return { facts: records.length, proposals: parsed.proposals.length }
-              })
-
               try {
                 const { data } = await this.invokeRole<UnitExtractOutcome>(
                   book,
@@ -2672,14 +2638,10 @@ export class Orchestrator {
                     maxThinkingLevel: depth > 0 ? 'off' : 'low',
                     maxThinkingChars: depth > 0 ? 3500 : ARCHIVIST_MAX_THINKING_CHARS,
                     maxTokens: 6144,
-                    tools: [extractTool],
                     maxTurns: 2,
-                    allowEmptyWithTools: true,
                     allowRetryWithTools: true,
-                    shouldStopAfterTools: () => toolResult !== null,
                     validate: (t) => {
-                      if (toolResult) return toolResult
-                      const parsed = parseArchiveAnswer(jsonResult(t))
+                      const parsed = parseArchiveAnswer(JSON.parse(t))
                       return {
                         extracted: parsed,
                         records: verifyFacts(parsed.facts, unit, cid, revision),
@@ -2970,7 +2932,7 @@ export class Orchestrator {
             tools: buildResearchTools(book, cid, 'earlier'),
             allowRetryWithTools: true,
             maxTokens: 4096,
-            validate: (t) => archiveOutlineSchema.parse(jsonResult(t)),
+            validate: (t) => archiveOutlineSchema.parse(JSON.parse(t)),
           })
           if (isObsolete()) {
             return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入小纲' }
@@ -3035,7 +2997,7 @@ export class Orchestrator {
             tools: buildResearchTools(book, cid, 'earlier'),
             allowRetryWithTools: true,
             maxTokens: 6144,
-            validate: (t) => archiveStoryboardSchema.parse(jsonResult(t)),
+            validate: (t) => archiveStoryboardSchema.parse(JSON.parse(t)),
           })
           if (isObsolete()) {
             return { skipped: true, reason: '章节定稿或归档状态已变化，已跳过写入分镜' }
@@ -3234,6 +3196,7 @@ export class Orchestrator {
     let text = ''
     try {
       const res = await this.invokeRole(book, cid, 'chief', payload, signal, {
+        authorChat: true,
         callRunId: 'chief_chat:' + authorMessage.id,
         stepLabel: scope === 'chapter' ? '主编本章对话' : '主编全书对话',
         tools: chiefTools,

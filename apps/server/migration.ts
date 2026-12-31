@@ -74,6 +74,7 @@ const migrationBookMetaSchema = z.object({
 })
 
 const migrationAgentSettingsSchema = z.object({
+  systemPrompt: z.string().trim().min(1).max(20000).nullable().optional(),
   rolePrompts: z.record(z.string(), z.string().nullable()),
   roleThinking: z.record(z.string(), z.enum(thinkingLevels)),
 })
@@ -343,7 +344,7 @@ export function exportMigrationToFile(
         rolePrompts[role] = settings.rolePrompt(role) ?? null
         roleThinking[role] = settings.roleThinking(role)
       }
-      manifest.agentSettings = { rolePrompts, roleThinking }
+      manifest.agentSettings = { rolePrompts, roleThinking, systemPrompt: settings.systemPromptOverride() }
     }
 
     if (input.includeGateways) {
@@ -708,6 +709,9 @@ export function importMigrationZip(
     if ((wantsAgentSettings && manifest.agentSettings) || (wantsGateways && manifest.gatewayConfig)) {
       transaction(settings.db, () => {
         if (wantsAgentSettings && manifest.agentSettings) {
+          if (manifest.agentSettings.systemPrompt !== undefined) {
+            settings.setSystemPrompt(manifest.agentSettings.systemPrompt)
+          }
           for (const role of roles) {
             if (role in manifest.agentSettings.rolePrompts) {
               const prompt = manifest.agentSettings.rolePrompts[role]

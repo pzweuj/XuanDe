@@ -1,3 +1,4 @@
+import { sendFileTool } from './gateway.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -22,6 +23,8 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
     const body = JSON.parse(raw)
     const messages = body.messages ?? []
     const lastMsg = messages.at(-1)
+    const fileTask = body.tools?.some((t: any) => t.function.name === 'read_task_file')
+    if (fileTask && lastMsg.role !== 'tool') return sendFileTool(res, 'read_task_file', {})
     const rawContent = Array.isArray(lastMsg?.content)
       ? lastMsg.content.map((i: any) => i.text ?? '').join('')
       : lastMsg?.content
@@ -33,6 +36,7 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
     }
 
     const sendText = (text: string) => {
+      if (fileTask) return sendFileTool(res, 'write_task_file', { content: text })
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       for (const [delta, finish_reason] of [
         [{ role: 'assistant', content: text }, null],
@@ -96,7 +100,7 @@ test('V2 完章静默资产入库：别名合并、路人过滤、按实际剧�
     }
 
     // Tool result continuation for Chief chat
-    if (lastMsg?.role === 'tool') {
+    if (!fileTask && lastMsg?.role === 'tool') {
       return sendText('已将这条风格规则记入全书决议账本，后续所有章节自动生效。')
     }
 

@@ -18,7 +18,7 @@ function resolveAppVersion(): string {
   } catch {
     // ignore
   }
-  return '3.2.1'
+  return '3.3.0'
 }
 
 export const APP_VERSION = resolveAppVersion()

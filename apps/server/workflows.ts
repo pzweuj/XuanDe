@@ -1,3 +1,5 @@
+import { chatPrompt } from './system-prompt.js'
+import { runFileTask } from './pi-file-task.js'
 import { z } from 'zod'
 import { EventEmitter } from 'node:events'
 import { wordCount, type Book } from './storage.js'
@@ -48,9 +50,6 @@ import {
   type ArchivePart,
 } from './context.js'
 import {
-  buildArchiveBundleTool,
-  buildArchiveExtractionTool,
-  buildArchiveSegmentTool,
   buildProposalTools,
   buildResearchTools,
   describeToolCall,
@@ -68,7 +67,7 @@ import {
   type RecordFact,
   type Scene,
 } from './story.js'
-import { fail, id, jsonResult, label, prose, runParallelFailFast, transaction, uid } from './util.js'
+import { fail, id, label, prose, runParallelFailFast, transaction, uid } from './util.js'
 import { WorkflowScheduler } from './scheduler.js'
 import type { AgentRegistry } from './agent-registry.js'
 import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
@@ -608,9 +607,7 @@ export class Jobs {
         stream?: boolean
         tools?: AgentTool<any>[]
         validate?: (text: string) => T
-        allowEmptyWithTools?: boolean
         allowRetryWithTools?: boolean
-        shouldStopAfterTools?: () => boolean
         maxTurns?: number
         maxTokens?: number
         maxThinkingLevel?: ThinkingLevel
@@ -621,12 +618,14 @@ export class Jobs {
       const callSignal = opts.signal ?? signal
       callSignal.throwIfAborted()
       const cfg = this.settings.profile(role)
-      const sys = systemText(
+      const baseSystem = systemText(
         role,
         cfg,
         role === 'writer' || role === 'editor' ? book.style() : '',
         this.settings.rolePrompt(role),
+        this.settings.systemPrompt(),
       )
+      const sys = input.kind === 'discuss' ? chatPrompt(baseSystem) : baseSystem
       // Enforce hard-isolation anti-spoiler sanitization on every Writer payload
       const effectivePayload =
         role === 'writer' && payload && typeof payload === 'object'
@@ -647,7 +646,7 @@ export class Jobs {
         .prepare(
           'INSERT INTO calls(run,role,profile,instructions,material,tools) VALUES(?,?,?,?,?,?)',
         )
-        .run(rid, role, JSON.stringify(profileMeta), sys, msg, '[]')
+        .run(rid, role, JSON.stringify(profileMeta), sys, input.kind === 'discuss' ? msg : 'input.json', '[]')
       const callId = Number(inserted.lastInsertRowid)
       const traceSnapshot: ToolTraceItem[] = []
       // Every writer invocation is strictly a fresh, stateless, ephemeral Agent with zero
@@ -710,7 +709,7 @@ export class Jobs {
           cfg.maxConcurrency,
           () => {
             agentHandle?.setPhase('connecting')
-            return runAgent<T>(cfg, sys, msg, callSignal, {
+            return (input.kind === 'discuss' ? runAgent : runFileTask)<T>(cfg, sys, msg, callSignal, {
               delta: opts.stream ? append : undefined,
               temperature: roleTemperatures[role],
               maxTokens: cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role],
@@ -722,9 +721,7 @@ export class Jobs {
               disableContinuation: isEphemeralWriter,
               tools: isEphemeralWriter ? [] : opts.tools,
               maxTurns: isEphemeralWriter ? 1 : opts.maxTurns,
-              allowEmptyWithTools: opts.allowEmptyWithTools,
               allowRetryWithTools: opts.allowRetryWithTools,
-              shouldStopAfterTools: opts.shouldStopAfterTools,
               validate: opts.validate,
               onActivity: (evt) => {
                 if (evt.outputChars !== undefined) legacyOutputChars = evt.outputChars
@@ -819,7 +816,7 @@ export class Jobs {
         {
           tools: buildResearchTools(book, cid, 'all'),
           allowRetryWithTools: true,
-          validate: (t) => decisionSchema.parse(jsonResult(t)),
+          validate: (t) => decisionSchema.parse(JSON.parse(t)),
         },
       )
       const effectiveInstruction = decision.brief?.trim()
@@ -889,7 +886,7 @@ export class Jobs {
       const createdProposals: string[] = []
       const plannerTools = [
         ...buildResearchTools(book, cid, 'all'),
-        ...buildProposalTools(book, cid, createdProposals),
+        ...(input.kind === 'discuss' ? buildProposalTools(book, cid, createdProposals) : []),
       ]
       const payload = buildPlannerPayload(book, cid, {
         task: input.kind === 'plan' ? planFormat : '讨论作者的问题',
@@ -907,7 +904,7 @@ export class Jobs {
       }
       const { data: plan } = await call('planner', payload, {
         tools: plannerTools,
-        validate: (t) => scenesSchema.min(1).parse(jsonResult(t)),
+        validate: (t) => scenesSchema.min(1).parse(JSON.parse(t)),
       })
       return { scenes: plan, createdProposals: createdProposals.length }
     }
@@ -920,11 +917,10 @@ export class Jobs {
       if (!proseText) fail(400, '本章正文为空，无法提炼资产草案')
       stage('提炼人物与词条草案')
       const createdProposals: string[] = []
-      const proposalTools = buildProposalTools(book, cid, createdProposals)
-      const { text: raw } = await call(
+      const { data: proposals } = await call(
         'archivist',
         {
-          task: '仔细阅读本章正文，仅基于正文明确写到的内容，提炼需要新建或补充更新的重要人物卡与词条百科（地点/势力/道具/规则/术语/伏笔）。优先调用 propose_character 与 propose_lore 工具提交提案；若无法调用工具，请返回 JSON 对象 {proposals:[{kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{...}}]}。没有值得建档的新内容返回 {"proposals":[]}。',
+          task: '仔细阅读本章正文，仅基于正文明确写到的内容，提炼需要新建或补充更新的重要人物卡与词条百科（地点/势力/道具/规则/术语/伏笔）。写入 JSON 对象 {proposals:[{kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{...}}]}。没有值得建档的新内容返回 {"proposals":[]}。',
           chapter: ch.title,
           text: proseText,
           existingCharacters: book.characters().map((c) => ({
@@ -941,48 +937,15 @@ export class Jobs {
           })),
         },
         {
-          tools: proposalTools,
-          allowEmptyWithTools: true,
+          validate: (text) => {
+            const parsed = JSON.parse(text)
+            return proposalList.parse(Array.isArray(parsed) ? parsed : parsed?.proposals)
+          },
         },
       )
-      // Fallback: if model returned JSON proposals instead of calling tools, ingest them too!
-      if (raw.trim()) {
-        try {
-          const parsed = jsonResult(raw)
-          const list = Array.isArray(parsed)
-            ? proposalList.parse(parsed)
-            : proposalList.parse((parsed as any)?.proposals ?? [])
-          for (const item of list) {
-            const saved = book.addProposal({
-              kind: item.kind,
-              mode: item.mode,
-              chapter: cid,
-              reason: item.reason,
-              evidence: item.evidence,
-              data: item.data,
-            })
-            if (!createdProposals.includes(saved.id)) createdProposals.push(saved.id)
-          }
-        } catch {
-          // If tools already created proposals and final text is just a human summary, that's expected.
-          if (!createdProposals.length) {
-            const parsed = jsonResult(raw)
-            const list = Array.isArray(parsed)
-              ? proposalList.parse(parsed)
-              : proposalList.parse((parsed as any)?.proposals ?? [])
-            for (const item of list) {
-              const saved = book.addProposal({
-                kind: item.kind,
-                mode: item.mode,
-                chapter: cid,
-                reason: item.reason,
-                evidence: item.evidence,
-                data: item.data,
-              })
-              if (!createdProposals.includes(saved.id)) createdProposals.push(saved.id)
-            }
-          }
-        }
+      for (const item of proposals) {
+        const saved = book.addProposal({ ...item, chapter: cid })
+        if (!createdProposals.includes(saved.id)) createdProposals.push(saved.id)
       }
       return { createdProposals: createdProposals.length, proposalIds: createdProposals }
     }
@@ -1112,27 +1075,12 @@ export class Jobs {
           }
         }
 
-        let toolOutcome: SinglePassOutcome | null = null
-        const bundleTool = buildArchiveBundleTool((raw) => {
-          const out = parseSinglePassRaw(raw)
-          toolOutcome = out
-          return {
-            segments: out.mode === 'combined' ? out.markers.length : out.segments.length,
-            facts: out.mode === 'combined' ? out.records.length : 0,
-          }
-        })
-        const segOnlyTool = buildArchiveSegmentTool((raw) => {
-          const resolved = resolveArchiveSegments(text, parseArchiveSegments(raw))
-          toolOutcome = { mode: 'segments_only', ...resolved }
-          return { count: resolved.segments.length }
-        })
-
         const { data } = await call<SinglePassOutcome>(
           'archivist',
           {
             task:
               buildSinglePassArchivePrompt(factFormat) +
-              ' 优先直接调用 submit_archive_bundle 工具一次性提交结果（调用后即结束，无需再输出正文）；若不支持工具再输出纯 JSON。',
+              ' 将完整结果写入 result.json。',
             characterDirectory,
             existingAssets,
             text,
@@ -1142,12 +1090,9 @@ export class Jobs {
             maxThinkingLevel: 'low',
             maxThinkingChars: ARCHIVIST_MAX_THINKING_CHARS,
             maxTokens: 8192,
-            tools: [bundleTool, segOnlyTool],
             maxTurns: 2,
-            allowEmptyWithTools: true,
             allowRetryWithTools: true,
-            shouldStopAfterTools: () => toolOutcome !== null,
-            validate: (t) => toolOutcome ?? parseSinglePassRaw(jsonResult(t)),
+            validate: (t) => parseSinglePassRaw(JSON.parse(t)),
           },
         )
         if (data.mode === 'combined') {
@@ -1167,18 +1112,12 @@ export class Jobs {
         }
       } else {
         stage('从定稿识别场景')
-        let toolSegs: ReturnType<typeof resolveArchiveSegments> | null = null
-        const segTool = buildArchiveSegmentTool((raw) => {
-          const resolved = resolveArchiveSegments(text, parseArchiveSegments(raw))
-          toolSegs = resolved
-          return { count: resolved.segments.length }
-        })
         const {
           data: { segments, starts: resolvedStarts },
         } = await call(
           'archivist',
           {
-            task: '按实际正文分场，优先直接调用 submit_scene_segments 工具提交，或返回 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接提交，无需冗长推演。',
+            task: '按实际正文分场，写入 JSON 数组，每项 {start:该场开头逐字引文（直接复制该场前10~25字，不加省略号）,time:正文支持的日期或相对时间，不明填未知,pov:视角人物}。第一项从正文首句开始。仅在明确时间跳转、地点切换或视角切换处分场，快速定位后直接提交，无需冗长推演。',
             characterDirectory,
             text,
           },
@@ -1186,12 +1125,9 @@ export class Jobs {
             maxThinkingLevel: 'low',
             maxThinkingChars: 4500,
             maxTokens: 4096,
-            tools: [segTool],
             maxTurns: 2,
-            allowEmptyWithTools: true,
             allowRetryWithTools: true,
-            shouldStopAfterTools: () => toolSegs !== null,
-            validate: (t) => toolSegs ?? resolveArchiveSegments(text, parseArchiveSegments(jsonResult(t))),
+            validate: (t) => resolveArchiveSegments(text, parseArchiveSegments(JSON.parse(t))),
           },
         )
         starts = resolvedStarts
@@ -1205,7 +1141,7 @@ export class Jobs {
         stage('核对原文证据')
         const archiveTaskPrompt =
           factFormat +
-          ' 优先直接调用 submit_archive_extraction 工具提交 {facts,uses,proposals}（提交成功后任务立即结束）；若无法调用工具，则返回纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段，支持 customFields:[{label:"条目名",value:"最新内容",visibility:"public"|"secret"}] 更新作者自定义条目；词条含title及变更字段；更新时只填发生变化的最新字段值，未变化字段省略}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
+          ' 写入纯 JSON 对象 {facts:上述数组,uses:[{source:前文状态ID,quote:本章实际依赖该状态的逐字原句}],proposals:[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]，每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段，支持 customFields:[{label:"条目名",value:"最新内容",visibility:"public"|"secret"}] 更新作者自定义条目；词条含title及变更字段；更新时只填发生变化的最新字段值，未变化字段省略}}]}。前文索引仅用于关联，不充当新事实的证据。请快速扫读并直接提交，严禁逐句复述或冗长推演。'
 
         type UnitExtractOutcome = {
           extracted: ReturnType<typeof parseArchiveAnswer>
@@ -1262,14 +1198,6 @@ export class Jobs {
           const unitSources = buildArchiveSources(predecessors, unitText, allCharacters, sourceLimit)
           for (const s of unitSources) validSourceIds.add(s.id)
 
-          let toolResult: UnitExtractOutcome | null = null
-          const extractTool = buildArchiveExtractionTool((raw) => {
-            const parsed = parseArchiveAnswer(raw)
-            const verified = verifyFacts(parsed.facts, unit, cid, revision)
-            toolResult = { extracted: parsed, records: verified }
-            return { facts: verified.length, proposals: parsed.proposals.length }
-          })
-
           try {
             const { data } = await call<UnitExtractOutcome>(
               'archivist',
@@ -1285,14 +1213,10 @@ export class Jobs {
                 maxThinkingLevel: depth > 0 ? 'off' : 'low',
                 maxThinkingChars: depth > 0 ? 3500 : ARCHIVIST_MAX_THINKING_CHARS,
                 maxTokens: 6144,
-                tools: [extractTool],
                 maxTurns: 2,
-                allowEmptyWithTools: true,
                 allowRetryWithTools: true,
-                shouldStopAfterTools: () => toolResult !== null,
                 validate: (t) => {
-                  if (toolResult) return toolResult
-                  const parsed = parseArchiveAnswer(jsonResult(t))
+                  const parsed = parseArchiveAnswer(JSON.parse(t))
                   return {
                     extracted: parsed,
                     records: verifyFacts(parsed.facts, unit, cid, revision),
@@ -1497,7 +1421,7 @@ export class Jobs {
           tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
           allowRetryWithTools: role === 'continuity',
           maxTokens: isChunked ? 16384 : undefined,
-          validate: (t) => reports.parse(jsonResult(t)),
+          validate: (t) => reports.parse(JSON.parse(t)),
         })
         return alignReportQuotes(result, chunk.text)
       }
@@ -1755,7 +1679,7 @@ export class Jobs {
             maxThinkingChars: 3500,
             maxTokens: 4096,
             validate: (t) =>
-              verifyFacts(parseArchiveFacts(jsonResult(t)), [part], cid, 'draft:' + rid),
+              verifyFacts(parseArchiveFacts(JSON.parse(t)), [part], cid, 'draft:' + rid),
           },
         )
         temp.push(...proposed)

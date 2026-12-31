@@ -44,7 +44,9 @@ import {
   inspectMigrationZip,
 } from './migration.js'
 import { generate, systemText } from './runtime-pi.js'
-import { instructions } from './role-prompts.js'
+import { instructions, resolveWriterRolePrompt, storyboardCheckSystemPrompt } from './role-prompts.js'
+import { chatPrompt, defaultSystemPrompt, filePrompt, withGlobalPrompt } from './system-prompt.js'
+import { findPythonBinary } from './organizer-sandbox.js'
 import { material, sourceStamp, type ReferenceChapterResolver } from './context.js'
 import {
   annotationStatuses,
@@ -300,6 +302,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   })
   app.get('/api/settings', async () => ({
     ...settings.list(),
+    system: { prompt: settings.systemPrompt(), defaultPrompt: defaultSystemPrompt },
     agents: Object.fromEntries(
       roles.map((role) => [
         role,
@@ -311,6 +314,39 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       ]),
     ),
   }))
+  const systemPromptSchema = z.string().trim().min(1).max(20000)
+  app.put('/api/settings/system', async (r) => {
+    const { prompt } = z.object({ prompt: systemPromptSchema.nullable() }).parse(r.body)
+    settings.setSystemPrompt(prompt)
+    return { prompt: settings.systemPrompt() }
+  })
+  app.post('/api/settings/system/preview', async (r) => {
+    const { role, prompt, bookId, mode, writerMode } = z.object({
+      role: z.enum(roles),
+      prompt: systemPromptSchema.optional(),
+      bookId: uid.optional(),
+      mode: z.enum(['task', 'chat', 'storyboard']).default('task'),
+      writerMode: z.enum(['draft', 'scene', 'local', 'chapter', 'length', 'standard']).default('draft'),
+    }).parse(r.body)
+    if (mode === 'chat' && role !== 'chief' && role !== 'planner') fail(400, '该角色不支持作者对话')
+    if (mode === 'storyboard' && role !== 'chief') fail(400, '分镜核查仅适用于主编')
+    const global = prompt ?? settings.systemPrompt()
+    const candidates: Role[] = role === 'organizer' ? ['organizer', 'chief', 'archivist', 'planner'] : [role]
+    const binding = candidates.find(candidate => settings.hasRoleModel(candidate))
+    const cfg = binding ? settings.profile(binding) : undefined
+    const style = bookId && (role === 'writer' || role === 'editor') ? library.get(bookId).style() : ''
+    const custom = settings.rolePrompt(role)
+    const rolePrompt = role === 'writer' && writerMode !== 'standard'
+      ? resolveWriterRolePrompt(custom, writerMode) : custom
+    const base = mode === 'storyboard'
+      ? withGlobalPrompt(storyboardCheckSystemPrompt, global)
+      : systemText(role, cfg ?? { prompt: '' }, style, rolePrompt, global)
+    return {
+      model: cfg?.name ?? null,
+      systemPrompt: mode === 'chat' ? chatPrompt(base)
+        : filePrompt(base, role !== 'writer', role === 'organizer' && !!findPythonBinary()),
+    }
+  })
   app.post('/api/settings/gateways', async (r) => ({
     id: settings.gateway(gatewaySchema.parse(r.body)),
   }))
@@ -908,7 +944,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const cfg = settings.hasRoleModel('writer') ? settings.profile('writer') : { prompt: '' }
     return {
       materials: material(b, ch.id, ch.scenes[i], b.sceneDays(ch.id, ch.scenes)[i], [], '', ch.scenes.length),
-      instructions: systemText('writer', cfg, b.style(), settings.rolePrompt('writer')),
+      instructions: systemText('writer', cfg, b.style(), settings.rolePrompt('writer'), settings.systemPrompt()),
       dependencies: b
         .earlier(ch.id)
         .filter((c) => c.archive !== 'ready')

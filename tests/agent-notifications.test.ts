@@ -1,3 +1,4 @@
+import { sendFileTool } from './gateway.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -18,6 +19,7 @@ function startControlledGateway(
       try {
         parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       } catch {}
+      if (!parsed.messages.some((m: any) => m.role === 'tool')) return sendFileTool(res, 'read_task_file', {})
       handler(req, res, parsed)
     })
   })
@@ -38,27 +40,7 @@ function startControlledGateway(
 
 function writeChatSseDone(res: http.ServerResponse, content: string) {
   if (res.destroyed || res.writableEnded) return
-  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
-  res.write(
-    'data: ' +
-      JSON.stringify({
-        id: 'chatcmpl-notify-test',
-        object: 'chat.completion.chunk',
-        choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }],
-      }) +
-      '\n\n',
-  )
-  res.write(
-    'data: ' +
-      JSON.stringify({
-        id: 'chatcmpl-notify-test',
-        object: 'chat.completion.chunk',
-        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-      }) +
-      '\n\n',
-  )
-  res.write('data: [DONE]\n\n')
-  res.end()
+  sendFileTool(res, 'write_task_file', { content })
 }
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 5000) {

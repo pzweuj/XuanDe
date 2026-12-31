@@ -1,12 +1,13 @@
+import { runFileTask } from './pi-file-task.js'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { AgentRegistry } from './agent-registry.js'
 import { autoMergeCharacter, autoMergeLore } from './asset-merger.js'
-import { roleMaxTokens, roleTemperatures, runAgent, systemText } from './runtime-pi.js'
+import { roleMaxTokens, roleTemperatures, systemText } from './runtime-pi.js'
 import type { WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import type { Book } from './storage.js'
-import { atomic, fail, id, jsonResult, label, prose, runParallelFailFast, uid } from './util.js'
+import { atomic, fail, id, label, prose, runParallelFailFast, uid } from './util.js'
 
 export const blueprintGenerateSchema = z.object({
   masterOutline: prose.refine((s) => s.trim().length > 0, '请提供故事总大纲'),
@@ -111,7 +112,7 @@ export class BlueprintService {
     sessionSuffix?: string,
   ): Promise<T> {
     const cfg = this.settings.profile(role)
-    const sys = systemText(role, cfg, '', this.settings.rolePrompt(role))
+    const sys = systemText(role, cfg, '', this.settings.rolePrompt(role), this.settings.systemPrompt())
     const msg = JSON.stringify(payload)
     const thinkingLevel = this.settings.roleThinking(role)
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
@@ -153,7 +154,7 @@ export class BlueprintService {
             thinkingChars: 0,
             outputChars: 0,
           })
-          return runAgent<T>(cfg, sys, msg, signal, {
+          return runFileTask<T>(cfg, sys, msg, signal, {
             temperature: roleTemperatures[role],
             maxTokens: cfg.maxTokens ?? roleMaxTokens[role],
             timeoutSec,
@@ -196,8 +197,8 @@ export class BlueprintService {
               usage: res.usage ?? null,
             }),
             sys.slice(0, 4000),
-            msg.slice(0, 12000),
-            '[]',
+            'input.json',
+            JSON.stringify(res.toolTrace),
           )
       } catch {
         // non-fatal audit logging failure
@@ -220,7 +221,7 @@ export class BlueprintService {
               error: errObj.message.slice(0, 2000),
             }),
             sys.slice(0, 4000),
-            msg.slice(0, 12000),
+            'input.json',
             '[]',
           )
       } catch {
@@ -288,7 +289,7 @@ export class BlueprintService {
               existingVolumes: book.volumes(),
             },
             ctx.signal,
-            (t) => blueprintPlanSchema.parse(jsonResult(t)),
+            (t) => blueprintPlanSchema.parse(JSON.parse(t)),
             ctx.withGatewaySlot,
             ctx,
           )
@@ -438,7 +439,7 @@ export class BlueprintService {
                   },
                   volSignal,
                   (t) => {
-                    const data = batchOutlineAnswerSchema.parse(jsonResult(t))
+                    const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
                     return Array.isArray(data) ? data : data.chapters
                   },
                   ctx.withGatewaySlot,
@@ -596,7 +597,7 @@ export class BlueprintService {
             },
             ctx.signal,
             (t) => {
-              const data = batchOutlineAnswerSchema.parse(jsonResult(t))
+              const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
               return Array.isArray(data) ? data : data.chapters
             },
             ctx.withGatewaySlot,

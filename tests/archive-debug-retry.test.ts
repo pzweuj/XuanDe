@@ -1,3 +1,4 @@
+import { sendFileTool } from './gateway.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -75,7 +76,9 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
 
   let pauseExtraction: (() => Promise<void>) | undefined
   const gw = await startFlakyGateway(async (body, _attempt, _req, res) => {
-    const rawUserContent = body?.messages?.find((m: any) => m.role === 'user')?.content
+    const rawUserContent = body.messages.find((m: any) => m.role === 'tool')?.content
+    if (!rawUserContent) return sendFileTool(res, 'read_task_file', {})
+    const writeResult = (res: http.ServerResponse, content: string) => sendFileTool(res, 'write_task_file', { content })
     const userMsg = Array.isArray(rawUserContent)
       ? rawUserContent.map((c: any) => (typeof c === 'string' ? c : c?.text ?? '')).join('')
       : String(rawUserContent ?? '')
@@ -116,14 +119,14 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
         setTimeout(() => res.socket?.destroy(), 20)
         return
       }
-      sendChatSse(res, JSON.stringify([{ start: String(payload.text).slice(0, 10), time: '当晚', pov: '沈砚' }]))
+      writeResult(res, JSON.stringify([{ start: String(payload.text).slice(0, 10), time: '当晚', pov: '沈砚' }]))
       return
     }
 
     if (payload?.parts) {
       if (pauseExtraction) await pauseExtraction()
       const s = payload.parts[0].scene
-      sendChatSse(
+      writeResult(
         res,
         JSON.stringify({
           facts: [
@@ -233,7 +236,7 @@ test('完章归档：上游流提前断连(aborted)自动重试恢复 + 持久�
 
   const callDetail = await req('GET', `${bp}/debug/calls/${failedCall.id}`)
   assert.ok(callDetail.instructions.length > 0)
-  assert.ok(callDetail.material.includes('雨夜茶馆寂静'))
+  assert.equal(callDetail.material, 'input.json')
 
   // 3. Retry the failed archive via POST /workflows/:graphId/retry -> succeeds!
   mode = 'always_ok'
@@ -400,67 +403,29 @@ test('归档防超长报错、结构化工具单轮直出与思考字数止损�
   assert.equal(seenReasonings[1], null, '止损重试应自动降级关闭思考参数')
   assert.deepEqual(res.data.facts, [])
 
-  // 4. Archivist structured tool submit_archive_bundle completes in 1 single LLM roundtrip
+  // 4. Archive completes after one read and one write
   const dir = mkdtempSync(join(tmpdir(), 'xuande-arch-tool-'))
   let toolReqCount = 0
   const toolGw = await startFlakyGateway((body, _attempt, _req, res) => {
     toolReqCount++
     const toolNames = Array.isArray(body.tools) ? body.tools.map((x: any) => x.function?.name) : []
-    assert.ok(toolNames.includes('submit_archive_bundle'), '短章单轮归档应向模型提供 submit_archive_bundle 工具')
-    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
-    res.write(
-      'data: ' +
-        JSON.stringify({
-          id: 'chatcmpl-tool',
-          object: 'chat.completion.chunk',
-          choices: [
-            {
-              index: 0,
-              delta: {
-                role: 'assistant',
-                tool_calls: [
-                  {
-                    index: 0,
-                    id: 'call_arch_1',
-                    type: 'function',
-                    function: {
-                      name: 'submit_archive_bundle',
-                      arguments: JSON.stringify({
-                        segments: [{ id: 's1', start: '阿苏蹲在河滩边，用一块沉重的黑卵石', time: '开篇', pov: '阿苏' }],
-                        facts: [
-                          {
-                            scene: 's1',
-                            kind: 'event',
-                            subject: '阿苏',
-                            key: '打制出燧石薄片',
-                            value: '阿苏敲击燧石剥离出锋利石片',
-                            evidence: '沿着自然节理剥离出一片边缘锋利如刀的薄石片',
-                          },
-                        ],
-                        uses: [],
-                        proposals: [],
-                      }),
-                    },
-                  },
-                ],
-              },
-              finish_reason: null,
-            },
-          ],
-        }) +
-        '\n\n',
-    )
-    res.write(
-      'data: ' +
-        JSON.stringify({
-          id: 'chatcmpl-tool',
-          object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
-        }) +
-        '\n\n',
-    )
-    res.write('data: [DONE]\n\n')
-    res.end()
+    assert.deepEqual(toolNames, ['read_task_file', 'write_task_file'])
+    if (toolReqCount === 1) return sendFileTool(res, 'read_task_file', {})
+    sendFileTool(res, 'write_task_file', { content: JSON.stringify({
+      segments: [{ id: 's1', start: '阿苏蹲在河滩边，用一块沉重的黑卵石', time: '开篇', pov: '阿苏' }],
+      facts: [
+        {
+          scene: 's1',
+          kind: 'event',
+          subject: '阿苏',
+          key: '打制出燧石薄片',
+          value: '阿苏敲击燧石剥离出锋利石片',
+          evidence: '沿着自然节理剥离出一片边缘锋利如刀的薄石片',
+        },
+      ],
+      uses: [],
+      proposals: [],
+    }) })
   })
   t.after(() => toolGw.close())
   const { app, scheduler, library } = await buildApp(dir, 'tool-password-123')
@@ -484,7 +449,7 @@ test('归档防超长报错、结构化工具单轮直出与思考字数止损�
   await scheduler.waitGraph(comp.graphId)
   const doneGraph = await req('GET', `/books/${b.id}/workflows/${comp.graphId}`)
   assert.equal(doneGraph.status, 'done')
-  assert.equal(toolReqCount, 1, '调用 submit_archive_bundle 成功后应单轮立即结束，无需额外往返')
+  assert.equal(toolReqCount, 2, '读写文件后应立即结束')
   const facts = library.get(b.id).facts()
   assert.equal(facts.length, 1)
   assert.equal(facts[0].key, '打制出燧石薄片')

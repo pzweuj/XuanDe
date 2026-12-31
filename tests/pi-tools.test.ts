@@ -1,3 +1,4 @@
+import { sendFileTool } from './gateway.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -21,7 +22,7 @@ function sseChunk(delta: Record<string, unknown>, finish_reason: string | null =
   )
 }
 
-test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与执笔零工具隔离', async (t) => {
+test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与执笔文件工具隔离', async (t) => {
   const requests: { body: any; headers: Record<string, unknown> }[] = []
   let badPlanAttempted = false
 
@@ -34,7 +35,14 @@ test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与
     const textOf = (c: any) => (Array.isArray(c) ? c.map((x: any) => x.text ?? '').join('') : String(c ?? ''))
     const messages = body.messages ?? []
     const last = messages.at(-1)
-    const userFirst = textOf(messages.find((m: any) => m.role === 'user')?.content)
+    const fileTask = body.tools?.some((t: any) => t.function.name === 'read_task_file')
+    const source = messages.find((m: any) => m.role === 'tool')
+    if (fileTask && !source) {
+      assert.equal(messages.length, 2)
+      return sendFileTool(res, 'read_task_file', {})
+    }
+    const write = (content: string) => sendFileTool(res, 'write_task_file', { content })
+    const userFirst = fileTask ? textOf(source.content) : textOf(messages.find((m: any) => m.role === 'user')?.content)
 
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
 
@@ -93,128 +101,36 @@ test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与
     if (String(userFirst).includes('按顺序返回 JSON 数组')) {
       if (!badPlanAttempted) {
         badPlanAttempted = true
-        res.write(sseChunk({ role: 'assistant', content: '好的，我先想想怎么分场，等会给你格式。' }))
-        res.write(sseChunk({}, 'stop'))
-        res.end('data: [DONE]\n\n')
-        return
+        return write('invalid JSON')
       }
-      assert.match(textOf(last.content), /未通过结构化校验/)
-      res.write(
-        sseChunk({
-          role: 'assistant',
-          content: JSON.stringify([
-            {
-              pov: '林远',
-              time: '当晚',
-              goal: '验看青铜渡牌',
-              characters: ['沈青'],
-              topics: ['青铜渡牌'],
-              visible: ['渡牌背面的刻痕'],
-              targetWords: 1200,
-              tone: '低沉紧绷',
-            },
-          ]),
-        }),
-      )
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
+      assert.match(textOf(last.content), /JSON 语法错误/)
+      return write(JSON.stringify([{
+        pov: '林远', time: '当晚', goal: '验看青铜渡牌', characters: ['沈青'],
+        topics: ['青铜渡牌'], visible: ['渡牌背面的刻痕'], targetWords: 1200, tone: '低沉紧绷',
+      }]))
     }
-
-    // 3. Curate task via Pi propose_character tool!
-    if (String(userFirst).includes('提炼需要新建或补充更新的重要人物卡与词条百科')) {
-      if (last.role !== 'tool') {
-        res.write(
-          sseChunk({
-            role: 'assistant',
-            tool_calls: [
-              {
-                index: 0,
-                id: 'call_char_1',
-                type: 'function',
-                function: {
-                  name: 'propose_character',
-                  arguments: JSON.stringify({
-                    name: '沈青',
-                    role: 'major',
-                    faction: '渡口船帮',
-                    identity: '掌管渡牌的账房先生',
-                    appearance: '右眉有一道浅疤',
-                    personality: '精于算计，言语带笑',
-                    reason: '第一章新出场的核心人物',
-                    evidence: '沈青右眉带疤，笑着收起沉船木牌',
-                  }),
-                },
-              },
-            ],
-          }),
-        )
-        res.write(sseChunk({}, 'tool_calls'))
-        res.end('data: [DONE]\n\n')
-        return
-      }
-      res.write(sseChunk({ role: 'assistant', content: '已完成本章人物提案提炼。' }))
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
+    if (userFirst.includes('提炼需要新建或补充更新的重要人物卡与词条百科')) {
+      return write(JSON.stringify({ proposals: [{
+        kind: 'character', mode: 'create', reason: '第一章新出场的核心人物',
+        evidence: '沈青右眉带疤，笑着收起沉船木牌',
+        data: { name: '沈青', role: 'major', faction: '渡口船帮', identity: '掌管渡牌的账房先生' },
+      }] }))
     }
-
-    // 4. Chief coordinate with brief & reason
-    if (String(userFirst).includes('选择委派步骤')) {
-      res.write(
-        sseChunk({
-          role: 'assistant',
-          content: JSON.stringify({
-            action: 'write',
-            planFirst: false,
-            reviewAfter: true,
-            brief: '紧扣渡牌刻痕推进试探',
-            reason: '分场已完备，直接进入执笔并安排双重审稿',
-          }),
-        }),
-      )
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
+    if (userFirst.includes('选择委派步骤')) {
+      return write(JSON.stringify({
+        action: 'write', planFirst: false, reviewAfter: true,
+        brief: '紧扣渡牌刻痕推进试探', reason: '分场已完备，直接进入执笔并安排双重审稿',
+      }))
     }
-
-    // 5. Archive segmentation & fact extraction (with optional proposals!)
-    if (String(userFirst).includes('按实际正文分场')) {
-      res.write(
-        sseChunk({
-          role: 'assistant',
-          content: JSON.stringify([{ start: '沈青右眉带疤', time: '开篇', pov: '林远' }]),
-        }),
-      )
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
+    if (userFirst.includes('按实际正文分场')) {
+      return write(JSON.stringify([{ start: '沈青右眉带疤', time: '开篇', pov: '林远' }]))
     }
-    if (String(userFirst).includes('前文索引仅用于关联')) {
-      res.write(sseChunk({ role: 'assistant', content: JSON.stringify({ facts: [], uses: [] }) }))
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
-    }
-
-    // 6. Continuity / Editor review
-    if (String(userFirst).includes('allowedEdits')) {
-      res.write(sseChunk({ role: 'assistant', content: '[]' }))
-      res.write(sseChunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
-      return
-    }
-
-    // 7. Writer (must be a completely fresh ephemeral Agent: ZERO tools, ZERO shared session headers/keys!)
-    assert.equal(body.tools, undefined, 'writer MUST NOT receive any Pi tools')
-    assert.equal(body.prompt_cache_key, undefined, 'writer MUST NOT share prompt_cache_key')
-    assert.equal(req.headers['session-id'], undefined, 'writer MUST NOT send session-id')
-    assert.equal(req.headers['x-session-id'], undefined, 'writer MUST NOT send x-session-id')
-    assert.equal(req.headers['x-client-request-id'], undefined, 'writer MUST NOT send x-client-request-id')
-    assert.equal(messages.length, 2, 'writer MUST start with fresh [system, user] messages only')
-    res.write(sseChunk({ role: 'assistant', content: '林远接过青铜渡牌，指腹摩挲过背面那道细微刻痕。' }))
-    res.write(sseChunk({}, 'stop'))
-    res.end('data: [DONE]\n\n')
+    if (userFirst.includes('前文索引仅用于关联')) return write('{"facts":[],"uses":[]}')
+    if (userFirst.includes('allowedEdits')) return write('[]')
+    assert.deepEqual(body.tools.map((t: any) => t.function.name), ['read_task_file', 'write_task_file'])
+    assert.equal(body.prompt_cache_key, undefined)
+    for (const key of ['session-id', 'x-session-id', 'x-client-request-id']) assert.equal(req.headers[key], undefined)
+    return write('林远接过青铜渡牌，指腹摩挲过背面那道细微刻痕。')
   })
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -319,7 +235,7 @@ test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与
   assert.equal(planDetail.result.scenes[0].targetWords, 1200)
   assert.equal(planDetail.result.scenes[0].tone, '低沉紧绷')
 
-  // D. Save scene & run Chief coordinate -> writer gets targetWords/tone/lore/character & ZERO tools; continuity gets read-only tools!
+  // D. Save scene & run Chief coordinate -> writer gets targetWords/tone/lore/character & only file tools; continuity gets read-only tools!
   await req(bp + '/chapters/' + c2.id + '/scenes', 'PUT', planDetail.result.scenes)
   const coordRun = await req(bp + '/chapters/' + c2.id + '/jobs', 'POST', {
     kind: 'coordinate',
@@ -357,7 +273,7 @@ test('Pi Agent 多轮工具调用、JSON 失败自修复、资产提案闭环与
     'chief should retain cross-turn editorial memory (chiefMemory)',
   )
 
-  // Verify continuity request included research tools while writer had none
+  // Verify continuity request included research tools while writer only had file tools
   const continuityReq = requests.find(
     (r) =>
       JSON.stringify(r.body.messages).includes('allowedEdits') &&

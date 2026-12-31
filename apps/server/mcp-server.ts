@@ -712,6 +712,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
               cfg,
               b.style(),
               resolveWriterRolePrompt(settings.rolePrompt('writer'), 'scene'),
+              settings.systemPrompt(),
             ),
           }
         }
@@ -799,7 +800,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           role === 'writer'
             ? resolveWriterRolePrompt(settings.rolePrompt('writer'), writerMode)
             : settings.rolePrompt(role)
-        const systemPrompt = systemText(role, cfg, style, baseRolePrompt)
+        const systemPrompt = systemText(role, cfg, style, baseRolePrompt, settings.systemPrompt())
         const thinkingLevel = settings.roleThinking(role)
 
         const isolationPolicy =
@@ -2200,7 +2201,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         type: 'object',
         properties: {
           taskId: { type: 'string', description: '推理任务 ID' },
-          text: { type: 'string', description: '模型生成的最终回复文本（如正文、审稿 JSON、分场 JSON 等）' },
+          text: { type: 'string', description: '作者对话或连通性测试的回复。文件任务只能用 toolCalls 提交。' },
           toolCalls: {
             type: 'array',
             description: '可选：需要 XuanDe 执行的内部工具调用列表',
@@ -2554,7 +2555,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
               role: 'user',
               content: {
                 type: 'text',
-                text: `请作为 XuanDe 的外部模型提供方持续接单（target="${target}"）：\n1. 循环调用 model_task_wait(target="${target}", waitSec=25)；\n2. 领到任务后，若任务标记 isolatedSubagent=true（如 writer 执笔），请优先拉起全新无历史子 Agent 并仅传入 task.systemPrompt 与 task.prompt 执行，以严守防剧透隔离；否则直接按 systemPrompt 与 prompt 完成推理；\n3. 完成后调用 model_task_submit(taskId, text) 提交，然后继续等待下一条任务，直到用户要求停止。`,
+                text: `请作为 XuanDe 的外部模型提供方持续接单（target="${target}"）：\n1. 循环调用 model_task_wait(target="${target}", waitSec=25)；\n2. 领到任务后，若任务标记 isolatedSubagent=true（如 writer 执笔），请优先拉起全新无历史子 Agent 并仅传入 task.systemPrompt 与 task.prompt 执行，以严守防剧透隔离；否则直接按 systemPrompt 与 prompt 完成推理；\n3. 如果 tools 包含 read_task_file，通过 model_task_submit 的 toolCalls 先读任务文件，继续接单后用 write_task_file 写入结果；作者对话可用 text 提交，然后继续等待下一条任务，直到用户要求停止。`,
               },
             },
           ],

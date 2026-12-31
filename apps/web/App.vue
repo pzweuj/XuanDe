@@ -321,9 +321,10 @@ const isAssetHubTab = computed(() =>
 
 const appVersion = __XUANDE_VERSION__
 const settingsPage = ref(location.pathname === '/settings' || location.pathname === '/agents')
-type SettingsTab = 'agents' | 'models' | 'mcp' | 'migration' | 'status'
+type SettingsTab = 'agents' | 'system' | 'models' | 'mcp' | 'migration' | 'status'
 const settingsLinks = [
   { id: 'agents', label: 'Agent 设置', shortLabel: 'Agent', icon: 'agents' },
+  { id: 'system', label: '全局提示词', shortLabel: '全局', icon: 'text' },
   { id: 'models', label: '模型设置', shortLabel: '模型', icon: 'layers' },
   { id: 'mcp', label: 'MCP 接入', shortLabel: 'MCP', icon: 'compass' },
   { id: 'migration', label: '数据迁移', shortLabel: '迁移', icon: 'archive' },

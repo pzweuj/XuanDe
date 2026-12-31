@@ -1,3 +1,4 @@
+import { runFileTask } from './pi-file-task.js'
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -7,7 +8,6 @@ import {
   emptyUsage,
   roleMaxTokens,
   roleTemperatures,
-  runAgent,
   systemText,
   type PiActivityLogItem,
   type PiActivityState,
@@ -25,7 +25,7 @@ import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { wordCount, type Book } from './storage.js'
 import { characterSchema, loreSchema, mergeCharacterCustomFields, normalizeProposalData } from './story.js'
 import { normalizeAssetName } from './asset-merger.js'
-import { atomic, fail, hash, id, jsonResult, label, uid } from './util.js'
+import { atomic, fail, hash, id, label, uid } from './util.js'
 
 const reservedVolume = /^(con|aux|nul|prn|com[1-9]|lpt[1-9])$/i
 
@@ -826,7 +826,7 @@ function mergeOrganizePlans(plans: OrganizePlan[]): OrganizePlan {
 
 function summarizeValidatedPlan(raw: string): PlanValidationSummary {
   try {
-    const plan = organizePlanSchema.parse(jsonResult(raw))
+    const plan = organizePlanSchema.parse(JSON.parse(raw))
     const withOutline = plan.chapters.filter((c) => c.outline.trim().length > 0)
     const totalOutlineChars = withOutline.reduce((acc, c) => acc + c.outline.length, 0)
     const notesKeys = [
@@ -1068,7 +1068,7 @@ export class AssetOrganizer {
     }
 
     const rolePrompt = this.settings.rolePrompt('organizer') ?? instructions.organizer
-    const sys = systemText('organizer', cfg, '', rolePrompt)
+    const sys = systemText('organizer', cfg, '', rolePrompt, this.settings.systemPrompt())
 
     void (async () => {
       let sandbox: OrganizerSandbox | undefined
@@ -1101,7 +1101,7 @@ export class AssetOrganizer {
               outputPlanFile: 'plan.json',
               note: hasTruncated
                 ? '存在大文件预览截断！严禁靠猜测或节选/改写来输出大纲与分章小纲。请调用 read_inbox_file 查看排版格式，并用 run_python 编写 Python 脚本从 inbox/ 逐字无损解析完整内容直接写入 plan.json。'
-                : '所有完整文件均已放入 inbox/ 目录；若结构复杂或章节较多，可调用 run_python 编写脚本写入 plan.json，也可直接输出纯 JSON。',
+                : '所有完整文件均已放入 inbox/ 目录；若结构复杂或章节较多，可调用 run_python 编写脚本写入 plan.json，也可用 write_task_file 写入完整 JSON。',
             },
             authorInstruction:
               input.instruction ||
@@ -1109,64 +1109,26 @@ export class AssetOrganizer {
             uploadedFiles: previews,
           })
 
-          const validateSandboxOrText = (text: string): OrganizePlan => {
-            const fromFile = sandbox!.readPlanRaw()
-            if (fromFile !== null) {
-              try {
-                return organizePlanSchema.parse(jsonResult(fromFile))
-              } catch (fileErr) {
-                if (text.trim()) {
-                  try {
-                    return organizePlanSchema.parse(jsonResult(text))
-                  } catch {
-                    // prefer reporting plan.json error below
-                  }
-                }
-                const detail = fileErr instanceof Error ? fileErr.message : String(fileErr)
-                throw new Error(`沙箱 plan.json 校验失败：${detail}`)
-              }
-            }
-            return organizePlanSchema.parse(jsonResult(text))
-          }
-
           // Route through gatewayPool when available so organizer tasks respect gateway concurrency limits.
           const execSandboxAgent = () =>
-            runAgent(cfg, sys, userInput, ac.signal, {
+            runFileTask(cfg, sys, userInput, ac.signal, {
               maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
               temperature: roleTemperatures.organizer,
               timeoutSec,
               thinkingLevel,
               tools: sandbox!.tools,
               maxTurns: 12,
-              allowEmptyWithTools: true,
-              validate: validateSandboxOrText,
+              readPlan: sandbox!.readPlanRaw,
+              validate: (file) => organizePlanSchema.parse(JSON.parse(file)),
               onToolEvent: (evt) => {
-                const a = (evt.args && typeof evt.args === 'object' ? evt.args : {}) as Record<
-                  string,
-                  unknown
-                >
+                const label = evt.toolName === 'run_python' ? '运行 Python 解析脚本'
+                  : evt.toolName === 'write_task_file' ? '写入整理结果'
+                  : evt.toolName === 'read_task_file' ? '读取 input.json' : '读取收件箱文件'
                 if (evt.phase === 'start') {
-                  if (evt.toolName === 'run_python') {
-                    state.stage = '收件箱整理正在临时 Python 沙箱中执行无损解析脚本…'
-                    agentHandle?.onToolStart(evt.toolName, evt.args, '在临时沙箱执行 Python 3 解析脚本')
-                    pushEvent({
-                      at: Date.now(),
-                      kind: 'tool',
-                      text: '调用工具：在临时沙箱执行 Python 3 解析脚本',
-                    })
-                  } else if (evt.toolName === 'read_inbox_file') {
-                    const p = String(a.path ?? '')
-                    const sl = a.startLine ? `（第 ${a.startLine} 行起）` : ''
-                    state.stage = `收件箱整理正在查阅沙箱文件 ${p}…`
-                    agentHandle?.onToolStart(evt.toolName, evt.args, `读取沙箱文件 ${p}${sl}`)
-                    pushEvent({
-                      at: Date.now(),
-                      kind: 'tool',
-                      text: `调用工具：读取沙箱文件 ${p}${sl}`,
-                    })
-                  }
-                } else if (evt.phase === 'end') {
-                  const label = evt.toolName === 'run_python' ? 'Python 脚本完成' : '文件读取完成'
+                  state.stage = label
+                  agentHandle?.onToolStart(evt.toolName, evt.args, label)
+                  pushEvent({ at: Date.now(), kind: 'tool', text: label })
+                } else {
                   const brief = evt.summary ? `：${evt.summary.slice(0, 120)}` : ''
                   agentHandle?.onToolEnd(evt.toolName, evt.args, evt.summary ?? '', Boolean(evt.isError))
                   pushEvent({
@@ -1225,12 +1187,12 @@ export class AssetOrganizer {
             })
 
             const execBatchAgent = () =>
-              runAgent(cfg, sys, userInput, ac.signal, {
+              runFileTask(cfg, sys, userInput, ac.signal, {
                 maxTokens: cfg.maxTokens ?? roleMaxTokens.organizer,
                 temperature: roleTemperatures.organizer,
                 timeoutSec,
                 thinkingLevel,
-                validate: (text) => organizePlanSchema.parse(jsonResult(text)),
+                validate: (text) => organizePlanSchema.parse(JSON.parse(text)),
                 onActivity: (evt) => {
                   agentHandle?.onActivity(evt)
                   state.activity.phase = evt.phase
