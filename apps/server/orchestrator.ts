@@ -1,5 +1,5 @@
 import { chatPrompt, withGlobalPrompt } from './system-prompt.js'
-import { runFileTask } from './pi-file-task.js'
+import { deliverReview, runFileTask } from './pi-file-task.js'
 import { z } from 'zod'
 import {
   applyLocalReplacements,
@@ -613,16 +613,18 @@ export class Orchestrator {
         if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
       }
       payload.text = chunk.text
-      payload.task = isChunked
+      const taskInstruction = isChunked
         ? `当前为长章分段审稿（第 ${chunk.index + 1}/${chunk.total} 段）。请仅针对本段 text 输出 JSON 数组，每项含 quote、severity(critical|major|minor)、type、issue、evidence、suggestion、edit(allowedEdits)。没有问题输出 []。`
         : '按影响从重到轻输出 JSON 数组，每项含 quote（草稿逐字原句）、severity（critical、major 或 minor）、type、issue、evidence、suggestion、edit（allowedEdits 中的一项）。聚焦真正影响逻辑成立或阅读体验的明确问题，没有问题输出 []。'
-      const { data } = await this.invokeRole(book, cid, role, payload, chunkSignal, {
-        ctx,
-        tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
-        allowRetryWithTools: role === 'continuity',
-        maxTokens: isChunked ? 16384 : undefined,
-        validate: (t) => reviewReportSchema.parse(JSON.parse(t)),
-      })
+      const { data } = await deliverReview(chunkSignal, taskInstruction, (task) =>
+        this.invokeRole(book, cid, role, { ...payload, task }, chunkSignal, {
+          ctx,
+          tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+          allowRetryWithTools: role === 'continuity',
+          maxTokens: isChunked ? 16384 : undefined,
+          validate: (t) => reviewReportSchema.parse(JSON.parse(t)),
+        }),
+      )
       const aligned: z.infer<typeof reviewReportSchema> = []
       for (const item of data) {
         const hit =

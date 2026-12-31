@@ -7,6 +7,24 @@ import { runAgent, type AgentTool, type RunAgentOptions } from './runtime-pi.js'
 
 const reply = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} })
 
+class FileDeliveryError extends Error {}
+
+// Only read-only review calls are safe to replay. Keep both attempts in the gateway pool.
+export async function deliverReview<T>(
+  signal: AbortSignal,
+  task: string,
+  invoke: (instruction: string) => Promise<T>,
+): Promise<T> {
+  const instruction = task + '\n必须调用 write_task_file，将 JSON 数组序列化为 content 字符串。无问题也必须调用，参数为 {"content":"[]"}。'
+  try {
+    return await invoke(instruction)
+  } catch (error) {
+    signal.throwIfAborted()
+    if (!(error instanceof FileDeliveryError)) throw error
+    return invoke(instruction + '\n上次交付失败：' + error.message + ' 请重新审读并用工具写入完整文件。')
+  }
+}
+
 // Each invocation owns a private directory. No model-supplied path reaches the filesystem.
 export async function runFileTask<T = string>(
   config: ModelConfig, system: string, input: string, signal: AbortSignal,
@@ -102,7 +120,7 @@ export async function runFileTask<T = string>(
       },
     })
     signal.throwIfAborted()
-    if (!accepted) throw new Error('Pi 文件任务失败，' + failure + '。请确认模型支持工具调用。')
+    if (!accepted) throw new FileDeliveryError('Pi 文件任务失败，' + failure + '。请确认模型支持工具调用。')
     return {
       data: accepted.data, text: readFileSync(output, 'utf8'), usage: res.usage,
       toolTrace: res.toolTrace.map(t => {

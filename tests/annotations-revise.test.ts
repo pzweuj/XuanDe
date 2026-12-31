@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildApp } from '../apps/server/app.js'
 import { gateway } from './gateway.js'
+import { splitReviewChunks } from '../apps/server/context.js'
 import { mergeAnnotationSpans } from '../apps/server/annotations.js'
 
 test('V2 统一批注与确认式修订：AI批注挂载、作者划词、采纳追注、冲突作者优先、重叠合并与多处局部并行精准改写', async (t) => {
@@ -349,3 +350,57 @@ test('定幅扩精工作流（POST /length-adjust）：无基准拦截、一键�
   assert.equal(gDiscarded.summary.resolution, 'discarded')
 })
 
+
+test('长章复审仅补试没有写文件的分片，保留已交付的批注', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuande-review-file-'))
+  let firstSuccess = 'editor/1'
+  const attempts = new Map<string, number>()
+  const mock = await gateway(({ payload }) => {
+    const key = payload.reviewRole + '/' + payload.chunk.index
+    const count = (attempts.get(key) ?? 0) + 1
+    attempts.set(key, count)
+    if (count === 1 && key !== firstSuccess) return { text: '[]', finishReason: 'stop' }
+    return JSON.stringify([{ quote: payload.text.slice(0, 18), issue: key, suggestion: '核对' }])
+  })
+  const { app, scheduler } = await buildApp(dir, 'test-password')
+  t.after(async () => {
+    await app.close()
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/login',
+    payload: { password: 'test-password' },
+  })
+  const cookie = login.headers['set-cookie']!.toString().split(';')[0]
+  const req = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: unknown) => {
+    const res = await app.inject({ method, url: '/api' + url, headers: { cookie }, payload })
+    assert.equal(res.statusCode, 200, `${method} ${url} failed: ${res.body}`)
+    return res.json()
+  }
+
+  const g = await req('POST', '/settings/gateways', { name: 'G', url: mock.url, protocol: 'chat', maxConcurrency: 4 })
+  await req('POST', '/settings/models', { name: 'M', gateway: g.id, model: 'test-model', prompt: '' })
+  const b = await req('POST', '/books', { title: '批注测试书' })
+  const bp = `/books/${b.id}`
+  const ch = await req('POST', `${bp}/chapters`, { title: '第一章 批注闭环', volume: '第一卷' })
+
+
+  const path = bp + '/chapters/' + ch.id
+  const text = Array.from({ length: 400 }, (_, i) => '第' + i + '段。' + '窗外雨势渐密。'.repeat(6)).join('\n')
+  await req('PUT', path + '/draft', { text, base: '', version: '' })
+  const expected = splitReviewChunks(text).length * 2
+  assert.ok(expected >= 6)
+  for (const success of ['editor/1', '']) {
+    firstSuccess = success
+    attempts.clear()
+    const { graphId } = await req('POST', path + '/annotations/review', {})
+    await scheduler.waitGraph(graphId)
+    const annotations = await req('GET', path + '/annotations')
+    assert.equal(attempts.size, expected)
+    for (const [key, count] of attempts) assert.equal(count, key === success ? 1 : 2, key)
+    assert.equal(annotations.length, expected)
+  }
+})

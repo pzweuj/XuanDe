@@ -1,5 +1,5 @@
 import { chatPrompt } from './system-prompt.js'
-import { runFileTask } from './pi-file-task.js'
+import { deliverReview, runFileTask } from './pi-file-task.js'
 import { z } from 'zod'
 import { EventEmitter } from 'node:events'
 import { wordCount, type Book } from './storage.js'
@@ -1415,14 +1415,15 @@ export class Jobs {
           if (chunk.contextBefore) payload.contextBefore = chunk.contextBefore
         }
         payload.text = chunk.text
-        payload.task = taskInstruction
-        const { data: result } = await call(role, payload, {
-          signal: sliceSignal,
-          tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
-          allowRetryWithTools: role === 'continuity',
-          maxTokens: isChunked ? 16384 : undefined,
-          validate: (t) => reports.parse(JSON.parse(t)),
-        })
+        const { data: result } = await deliverReview(sliceSignal, taskInstruction, (task) =>
+          call(role, { ...payload, task }, {
+            signal: sliceSignal,
+            tools: role === 'continuity' ? buildResearchTools(book, cid, 'earlier') : [],
+            allowRetryWithTools: role === 'continuity',
+            maxTokens: isChunked ? 16384 : undefined,
+            validate: (t) => reports.parse(JSON.parse(t)),
+          }),
+        )
         return alignReportQuotes(result, chunk.text)
       }
 
