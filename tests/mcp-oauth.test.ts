@@ -523,3 +523,155 @@ test('Confidential OAuth client Basic auth, /oauth/revoke, and XUANDE_PUBLIC_URL
     await cleanup()
   }
 })
+
+test('Admin-created OAuth client (App ID / Key) supports both Basic and POST secrets and cascades on delete', async () => {
+  const { app, cleanup, password } = await createTestApp()
+  try {
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/login',
+      payload: { password },
+    })
+    assert.equal(loginRes.statusCode, 200)
+    const cookieHeader = String(loginRes.headers['set-cookie']).split(';')[0]
+
+    // Unauthenticated client creation is blocked
+    const unauth = await app.inject({
+      method: 'POST',
+      url: '/api/mcp/oauth/clients',
+      payload: { name: 'Blocked', redirectUris: ['https://app.example.com/cb'] },
+    })
+    assert.equal(unauth.statusCode, 401)
+
+    // Create confidential client (defaults to client_secret_any)
+    const createdRes = await app.inject({
+      method: 'POST',
+      url: '/api/mcp/oauth/clients',
+      headers: { cookie: cookieHeader },
+      payload: {
+        name: 'Custom App',
+        redirectUris: ['https://app.example.com/callback'],
+      },
+    })
+    assert.equal(createdRes.statusCode, 200)
+    const client = createdRes.json()
+    assert.ok(client.id.startsWith('xd_client_'))
+    assert.ok(client.clientSecret.startsWith('xd_csec_'))
+    assert.equal(client.authMethod, 'client_secret_any')
+
+    // List does not expose clientSecret
+    const statusBefore = await app.inject({
+      method: 'GET',
+      url: '/api/mcp/status',
+      headers: { cookie: cookieHeader },
+    })
+    assert.equal(statusBefore.statusCode, 200)
+    assert.equal(statusBefore.json().oauth.clients.length, 1)
+    assert.equal(statusBefore.json().oauth.clients[0].clientSecret, undefined)
+
+    // Authorize + exchange using client_secret_post
+    const pkce = makePkce()
+    const authGet = await app.inject({
+      method: 'GET',
+      url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.id)}&redirect_uri=${encodeURIComponent('https://app.example.com/callback')}&code_challenge=${pkce.challenge}&code_challenge_method=S256`,
+      headers: { cookie: cookieHeader },
+    })
+    const csrf = extractCsrf(authGet.body)
+    const approve = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: { cookie: cookieHeader, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+    })
+    const code = new URL(String(approve.headers.location)).searchParams.get('code') ?? ''
+
+    const tokenPost = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://app.example.com/callback',
+        client_id: client.id,
+        client_secret: client.clientSecret,
+        code_verifier: pkce.verifier,
+      }).toString(),
+    })
+    assert.equal(tokenPost.statusCode, 200)
+    const tokens = tokenPost.json()
+
+    // Refresh using HTTP Basic also works for the same client_secret_any client
+    const basic = Buffer.from(`${client.id}:${client.clientSecret}`).toString('base64')
+    const refreshBasic = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: {
+        authorization: `Basic ${basic}`,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+      }).toString(),
+    })
+    assert.equal(refreshBasic.statusCode, 200)
+    const rotated = refreshBasic.json()
+
+    // Dual authentication methods in one request are rejected
+    const dualAuth = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: {
+        authorization: `Basic ${basic}`,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: rotated.refresh_token,
+        client_secret: client.clientSecret,
+      }).toString(),
+    })
+    assert.equal(dualAuth.statusCode, 400)
+
+    // Use token to create an active MCP session
+    const mcpInit = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${rotated.access_token}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    })
+    assert.equal(mcpInit.statusCode, 200)
+    const sid = String(mcpInit.headers['mcp-session-id'])
+
+    // Delete client cascades to grants, tokens, and live sessions
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/mcp/oauth/clients/${encodeURIComponent(client.id)}`,
+      headers: { cookie: cookieHeader },
+    })
+    assert.equal(delRes.statusCode, 200)
+
+    const afterMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${rotated.access_token}` },
+      payload: { jsonrpc: '2.0', id: 2, method: 'ping' },
+    })
+    assert.equal(afterMcp.statusCode, 401)
+
+    const statusAfter = await app.inject({
+      method: 'GET',
+      url: '/api/mcp/status',
+      headers: { cookie: cookieHeader },
+    })
+    assert.equal(statusAfter.json().oauth.clients.length, 0)
+    assert.equal(statusAfter.json().oauth.grants.length, 0)
+    assert.equal(
+      statusAfter.json().sessions.filter((s: { sessionId: string }) => s.sessionId === sid).length,
+      0,
+    )
+  } finally {
+    await cleanup()
+  }
+})

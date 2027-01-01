@@ -25,6 +25,22 @@ const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/
 const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:$/
 const TOKEN_AUTH_METHODS = new Set(['none', 'client_secret_post', 'client_secret_basic'])
 
+export type OauthClientAuthMethod =
+  | 'client_secret_any'
+  | 'client_secret_post'
+  | 'client_secret_basic'
+  | 'none'
+
+export type OauthClientRecord = {
+  id: string
+  name: string
+  redirectUris: string[]
+  authMethod: OauthClientAuthMethod
+  scope: string
+  created: number
+  grantCount: number
+}
+
 export type OauthGrantRecord = {
   id: string
   clientId: string
@@ -43,6 +59,13 @@ export type OauthTokenIdentity = {
 export interface McpOauthService {
   wwwAuthenticateHeader: (req: FastifyRequest) => string
   authenticateToken: (rawToken: string) => OauthTokenIdentity | null
+  listClients: () => OauthClientRecord[]
+  createClient: (input: {
+    name: string
+    redirectUris: string[]
+    authMethod?: OauthClientAuthMethod
+  }) => OauthClientRecord & { clientSecret?: string }
+  deleteClient: (clientId: string) => void
   listGrants: () => OauthGrantRecord[]
   revokeGrant: (grantId: string) => void
 }
@@ -1234,6 +1257,112 @@ export function installMcpOauth(
         id: `oauth:${row.grantId}`,
         name: `${row.clientName} (OAuth)`,
         prefix: 'xd_oat_…',
+      }
+    },
+
+    listClients(): OauthClientRecord[] {
+      return settings.db
+        .prepare(
+          `SELECT c.id,c.name,c.redirectUris,c.authMethod,c.scope,c.created,
+             COUNT(g.id) AS grantCount
+           FROM oauth_clients c
+           LEFT JOIN oauth_grants g ON g.clientId = c.id AND g.revokedAt IS NULL
+           GROUP BY c.id
+           ORDER BY c.created DESC`,
+        )
+        .all()
+        .map((r) => ({
+          id: String(r.id),
+          name: String(r.name),
+          redirectUris: JSON.parse(String(r.redirectUris)) as string[],
+          authMethod: (String(r.authMethod) || 'none') as OauthClientAuthMethod,
+          scope: String(r.scope),
+          created: Number(r.created),
+          grantCount: Number(r.grantCount ?? 0),
+        }))
+    },
+
+    createClient(input) {
+      const name = input.name.trim().slice(0, 120)
+      if (!name) fail(400, '请输入客户端名称')
+      const redirectUris: string[] = []
+      for (const raw of input.redirectUris) {
+        const clean = raw.trim()
+        if (!clean) continue
+        if (!isAllowedRedirectUri(clean)) {
+          fail(400, `回调地址无效或协议不受支持：${clean}`)
+        }
+        if (!redirectUris.includes(clean)) redirectUris.push(clean)
+      }
+      if (redirectUris.length === 0 || redirectUris.length > 10) {
+        fail(400, '请提供 1 到 10 个有效的回调地址（Redirect URI）')
+      }
+      const authMethod: OauthClientAuthMethod = input.authMethod ?? 'client_secret_any'
+      const allowedMethods: ReadonlySet<string> = new Set([
+        'client_secret_any',
+        'client_secret_post',
+        'client_secret_basic',
+        'none',
+      ])
+      if (!allowedMethods.has(authMethod)) {
+        fail(400, `不支持的鉴权方式：${authMethod}`)
+      }
+      const countRow = settings.db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').get() as { n: number }
+      if (Number(countRow.n) >= MAX_OAUTH_CLIENTS) {
+        fail(429, '已达到 OAuth 客户端数量上限，请先删除不再使用的客户端')
+      }
+      const clientId = 'xd_client_' + randomBytes(16).toString('base64url')
+      const clientSecret =
+        authMethod === 'none' ? undefined : 'xd_csec_' + randomBytes(32).toString('base64url')
+      const secretDigest = clientSecret ? hash(clientSecret) : null
+      const now = Date.now()
+      const grantTypes = ['authorization_code', 'refresh_token']
+      const responseTypes = ['code']
+      settings.db
+        .prepare(
+          'INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created) VALUES(?,?,?,?,?,?,?,?,?)',
+        )
+        .run(
+          clientId,
+          name,
+          secretDigest,
+          authMethod,
+          JSON.stringify(redirectUris),
+          JSON.stringify(grantTypes),
+          JSON.stringify(responseTypes),
+          DEFAULT_SCOPE,
+          now,
+        )
+      return {
+        id: clientId,
+        name,
+        redirectUris,
+        authMethod,
+        scope: DEFAULT_SCOPE,
+        created: now,
+        grantCount: 0,
+        ...(clientSecret ? { clientSecret } : {}),
+      }
+    },
+
+    deleteClient(clientId: string) {
+      const cleanId = clientId.trim()
+      if (!cleanId) fail(400, '无效的 OAuth 客户端 ID')
+      const exists = settings.db.prepare('SELECT id FROM oauth_clients WHERE id=?').get(cleanId)
+      if (!exists) fail(404, 'OAuth 客户端不存在')
+      const grants = settings.db
+        .prepare('SELECT id FROM oauth_grants WHERE clientId=?')
+        .all(cleanId) as Array<{ id: string }>
+      transaction(settings.db, () => {
+        settings.db.prepare('DELETE FROM oauth_clients WHERE id=?').run(cleanId)
+      })
+      for (const [k, v] of pendingAuth) {
+        if (v.clientId === cleanId) pendingAuth.delete(k)
+      }
+      for (const g of grants) {
+        const gid = String(g.id)
+        grantLastUsedWrite.delete(gid)
+        externalHub.disconnectKey(`oauth:${gid}`)
       }
     },
 

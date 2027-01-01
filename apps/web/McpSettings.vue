@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, type McpStatusSnapshot } from './client'
+import { api, type McpOauthClientItem, type McpStatusSnapshot } from './client'
 import UiIcon from './UiIcon.vue'
 import { confirmAction } from './confirmDialog'
 
@@ -17,9 +17,17 @@ const loading = ref(false)
 const keyName = ref('')
 const creatingKey = ref(false)
 const deletingKeyId = ref('')
+const deletingClientId = ref('')
 const deletingGrantId = ref('')
+const oauthClientName = ref('')
+const oauthRedirectUris = ref('')
+const creatingOauthClient = ref(false)
 const revealedKey = ref<{ id: string; name: string; key: string } | null>(null)
+const revealedOauthClient = ref<(McpOauthClientItem & { clientSecret?: string }) | null>(null)
+const oauthClients = computed(() => status.value.oauth?.clients ?? [])
 const oauthGrants = computed(() => status.value.oauth?.grants ?? [])
+const oauthAuthorizeUrl = computed(() => origin.value + (status.value.oauth?.authorizePath || '/oauth/authorize'))
+const oauthTokenUrl = computed(() => origin.value + (status.value.oauth?.tokenPath || '/oauth/token'))
 const clients = {
   claude: { name: 'Claude Code', hint: '在终端运行这条命令。' },
   codex: { name: 'Codex', hint: '将配置添加到 ~/.codex/config.toml。' },
@@ -151,6 +159,66 @@ async function revokeKey(id: string, name: string) {
   }
 }
 
+async function createOauthClient() {
+  if (creatingOauthClient.value) return
+  const name = oauthClientName.value.trim()
+  const redirectUris = oauthRedirectUris.value
+    .split(/[\r\n,]+/)
+    .map((u) => u.trim())
+    .filter(Boolean)
+  if (!name) {
+    emit('notice', '请输入 OAuth 客户端名称')
+    return
+  }
+  if (redirectUris.length === 0) {
+    emit('notice', '请填写至少一个回调地址（Redirect URI）')
+    return
+  }
+  creatingOauthClient.value = true
+  try {
+    const created = await api<McpOauthClientItem & { clientSecret?: string }>('/mcp/oauth/clients', 'POST', {
+      name,
+      redirectUris,
+      authMethod: 'client_secret_any',
+    })
+    revealedOauthClient.value = created
+    oauthClientName.value = ''
+    oauthRedirectUris.value = ''
+    await refresh()
+    emit('notice', '已创建 OAuth 客户端，请妥善保存 Client Secret')
+  } catch (e) {
+    emit('notice', e instanceof Error ? e.message : '创建 OAuth 客户端失败')
+  } finally {
+    creatingOauthClient.value = false
+  }
+}
+
+async function deleteOauthClient(id: string, name: string) {
+  if (deletingClientId.value) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'shield-alert',
+    eyebrow: '安全操作确认',
+    title: '删除 OAuth 客户端',
+    subject: `「${name}」`,
+    message: '确认删除该 OAuth 客户端吗？',
+    warning: '删除后，使用此客户端颁发的全部授权和活跃会话将立即失效，无法恢复。',
+    confirmText: '确认删除',
+  })
+  if (!ok) return
+  deletingClientId.value = id
+  try {
+    await api('/mcp/oauth/clients/' + encodeURIComponent(id), 'DELETE')
+    if (revealedOauthClient.value?.id === id) revealedOauthClient.value = null
+    await refresh()
+    emit('notice', 'OAuth 客户端已删除')
+  } catch (e) {
+    emit('notice', e instanceof Error ? e.message : '删除失败')
+  } finally {
+    deletingClientId.value = ''
+  }
+}
+
 async function revokeGrant(id: string, name: string) {
   if (deletingGrantId.value) return
   const ok = await confirmAction({
@@ -258,7 +326,7 @@ onBeforeUnmount(() => {
     </div>
 
     <details class="disclosure">
-      <summary>密钥与连接<span class="muted">{{ status.keys.length }} 个密钥<template v-if="oauthGrants.length"> · {{ oauthGrants.length }} 个 OAuth 授权</template> · {{ status.sessions.length }} 个会话</span></summary>
+      <summary>密钥与连接<span class="muted">{{ status.keys.length }} 个密钥<template v-if="oauthClients.length"> · {{ oauthClients.length }} 个 OAuth 客户端</template><template v-if="oauthGrants.length"> · {{ oauthGrants.length }} 个 OAuth 授权</template> · {{ status.sessions.length }} 个会话</span></summary>
       <div class="detail-body">
         <div class="mcp-card-head">
           <h3>访问密钥</h3>
@@ -285,6 +353,84 @@ onBeforeUnmount(() => {
           </article>
         </div>
         <p v-else class="empty-hint">暂无密钥。</p>
+        <div class="status-col">
+          <h3>OAuth 客户端（App ID / Key）</h3>
+          <p class="hint">适用于需要手动填写 Client ID 与 Client Secret 的 OAuth 客户端；同时兼容 Basic 与表单凭据校验，需使用 PKCE（S256）。</p>
+          <form v-if="!revealedOauthClient" class="oauth-create-form" @submit.prevent="createOauthClient">
+            <input
+              v-model.trim="oauthClientName"
+              maxlength="120"
+              aria-label="OAuth 客户端名称"
+              placeholder="客户端名称（例如：自定义 MCP 应用）"
+            />
+            <textarea
+              v-model="oauthRedirectUris"
+              rows="2"
+              aria-label="回调地址"
+              placeholder="回调地址（Redirect URI），每行一个，须与客户端配置完全一致"
+            />
+            <div>
+              <button type="submit" class="primary" :disabled="creatingOauthClient">
+                <UiIcon name="plus" />{{ creatingOauthClient ? '创建中…' : '创建 OAuth 客户端' }}
+              </button>
+            </div>
+          </form>
+          <div v-else class="oauth-reveal" role="status">
+            <p class="hint">已创建「{{ revealedOauthClient.name }}」。Client Secret 仅本次可见，请立即保存。</p>
+            <div class="oauth-field">
+              <span>Client ID (App ID)</span>
+              <code>{{ revealedOauthClient.id }}</code>
+              <button type="button" @click="copyText(revealedOauthClient.id, '已复制 Client ID')"><UiIcon name="copy" />复制</button>
+            </div>
+            <div v-if="revealedOauthClient.clientSecret" class="oauth-field">
+              <span>Client Secret (Key)</span>
+              <code>{{ revealedOauthClient.clientSecret }}</code>
+              <button type="button" @click="copyText(revealedOauthClient.clientSecret, '已复制 Client Secret')"><UiIcon name="copy" />复制</button>
+            </div>
+            <div class="oauth-field">
+              <span>授权端点</span>
+              <code>{{ oauthAuthorizeUrl }}</code>
+              <button type="button" @click="copyText(oauthAuthorizeUrl, '已复制授权端点')"><UiIcon name="copy" />复制</button>
+            </div>
+            <div class="oauth-field">
+              <span>令牌端点</span>
+              <code>{{ oauthTokenUrl }}</code>
+              <button type="button" @click="copyText(oauthTokenUrl, '已复制令牌端点')"><UiIcon name="copy" />复制</button>
+            </div>
+            <div class="oauth-field">
+              <span>Scope</span>
+              <code>{{ revealedOauthClient.scope }}</code>
+              <button type="button" @click="copyText(revealedOauthClient.scope, '已复制 Scope')"><UiIcon name="copy" />复制</button>
+            </div>
+            <div>
+              <button type="button" class="link" @click="revealedOauthClient = null">完成并隐藏</button>
+            </div>
+          </div>
+          <div v-if="oauthClients.length" class="key-list">
+            <article v-for="c in oauthClients" :key="c.id" class="key-item">
+              <div class="oauth-client-info">
+                <div class="key-main">
+                  <strong>{{ c.name }}</strong>
+                  <code>{{ c.id }}</code>
+                </div>
+                <div class="key-meta">
+                  <span>回调：{{ c.redirectUris.join('、') }}</span>
+                  <span>有效授权：{{ c.grantCount }}</span>
+                  <span>创建：{{ formatTime(c.created) }}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="danger-btn"
+                :disabled="deletingClientId === c.id"
+                @click="deleteOauthClient(c.id, c.name)"
+              >
+                <UiIcon name="trash" />删除
+              </button>
+            </article>
+          </div>
+          <p v-else class="empty-hint">暂无 OAuth 客户端。</p>
+        </div>
         <div v-if="oauthGrants.length" class="status-col">
           <h3>OAuth 授权（{{ oauthGrants.length }}）</h3>
           <div class="key-list">
@@ -329,6 +475,14 @@ onBeforeUnmount(() => {
 .mcp-card h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
 .key-create-row { display: flex; gap: 10px; flex-wrap: wrap; }
 .key-create-row input { min-width: 0; flex: 1 1 150px; }
+.oauth-create-form { display: grid; gap: 8px; }
+.oauth-create-form input, .oauth-create-form textarea { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; }
+.oauth-reveal { display: grid; gap: 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--paper); padding: 12px; }
+.oauth-field { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 12.5px; }
+.oauth-field span { color: var(--muted); white-space: nowrap; }
+.oauth-field code { min-width: 0; overflow-wrap: anywhere; background: var(--sheet); padding: 3px 7px; border-radius: 6px; font-size: 12px; }
+.oauth-field button { padding: 4px 8px; font-size: 12px; }
+.oauth-client-info { display: grid; gap: 4px; min-width: 0; flex: 1 1 220px; }
 .key-list { display: grid; gap: 10px; }
 .key-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); }
 .key-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -371,5 +525,7 @@ onBeforeUnmount(() => {
   .detail-body { padding-inline: 14px; }
   .tab-bar { gap: 4px; }
   .tab-bar button { padding: 6px; font-size: 12px; }
+  .oauth-field { grid-template-columns: minmax(0, 1fr) auto; }
+  .oauth-field span { grid-column: 1 / -1; }
 }
 </style>

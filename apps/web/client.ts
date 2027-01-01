@@ -575,6 +575,15 @@ export interface ExternalTakeoverConfig {
   mode: 'off' | 'fallback' | 'all'
   roles: Array<keyof typeof roleNames>
 }
+export interface McpOauthClientItem {
+  id: string
+  name: string
+  redirectUris: string[]
+  authMethod: 'client_secret_any' | 'client_secret_post' | 'client_secret_basic' | 'none'
+  scope: string
+  created: number
+  grantCount: number
+}
 export interface McpOauthGrantItem {
   id: string
   clientId: string
@@ -591,6 +600,9 @@ export interface McpStatusSnapshot {
     enabled: boolean
     metadataPath: string
     authorizationServerMetadataPath: string
+    authorizePath?: string
+    tokenPath?: string
+    clients?: McpOauthClientItem[]
     grants: McpOauthGrantItem[]
   }
 }

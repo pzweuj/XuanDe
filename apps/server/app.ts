@@ -400,6 +400,9 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       enabled: true,
       metadataPath: '/.well-known/oauth-protected-resource',
       authorizationServerMetadataPath: '/.well-known/oauth-authorization-server',
+      authorizePath: '/oauth/authorize',
+      tokenPath: '/oauth/token',
+      clients: mcpOauth.listClients(),
       grants: mcpOauth.listGrants(),
     },
   }))
@@ -434,6 +437,24 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.delete('/api/mcp/oauth/grants/:id', async (r) => {
     const gid = uid.parse(params(r).id)
     mcpOauth.revokeGrant(gid)
+    return { ok: true }
+  })
+  app.post('/api/mcp/oauth/clients', async (r) => {
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(120),
+        redirectUris: z.array(z.string().trim().min(1).max(2048)).min(1).max(10),
+        authMethod: z
+          .enum(['client_secret_any', 'client_secret_post', 'client_secret_basic', 'none'])
+          .optional()
+          .default('client_secret_any'),
+      })
+      .parse(r.body ?? {})
+    return mcpOauth.createClient(body)
+  })
+  app.delete('/api/mcp/oauth/clients/:id', async (r) => {
+    const cid = z.string().trim().min(1).max(160).parse(params(r).id)
+    mcpOauth.deleteClient(cid)
     return { ok: true }
   })
   app.post('/api/mcp/quick-setup', async (r) => {
