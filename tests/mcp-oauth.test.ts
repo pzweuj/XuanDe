@@ -65,20 +65,26 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
       assert.deepEqual(meta.scopes_supported, ['mcp'])
     }
 
-    // 3. Authorization Server Metadata (RFC 8414)
-    const asMetaRes = await app.inject({
-      method: 'GET',
-      url: '/.well-known/oauth-authorization-server',
-      headers: { host },
-    })
-    assert.equal(asMetaRes.statusCode, 200)
-    const asMeta = asMetaRes.json()
-    assert.equal(asMeta.issuer, origin)
-    assert.equal(asMeta.authorization_endpoint, `${origin}/oauth/authorize`)
-    assert.equal(asMeta.token_endpoint, `${origin}/oauth/token`)
-    assert.equal(asMeta.registration_endpoint, `${origin}/oauth/register`)
-    assert.equal(asMeta.revocation_endpoint, `${origin}/oauth/revoke`)
-    assert.deepEqual(asMeta.code_challenge_methods_supported, ['S256'])
+    // 3. Authorization Server Metadata (RFC 8414 & OIDC Discovery alias)
+    for (const asPath of [
+      '/.well-known/oauth-authorization-server',
+      '/.well-known/openid-configuration',
+    ]) {
+      const asMetaRes = await app.inject({
+        method: 'GET',
+        url: asPath,
+        headers: { host },
+      })
+      assert.equal(asMetaRes.statusCode, 200)
+      const asMeta = asMetaRes.json()
+      assert.equal(asMeta.issuer, origin)
+      assert.equal(asMeta.authorization_endpoint, `${origin}/oauth/authorize`)
+      assert.equal(asMeta.token_endpoint, `${origin}/oauth/token`)
+      assert.equal(asMeta.registration_endpoint, `${origin}/oauth/register`)
+      assert.equal(asMeta.revocation_endpoint, `${origin}/oauth/revoke`)
+      assert.deepEqual(asMeta.code_challenge_methods_supported, ['S256'])
+      assert.equal(asMeta.authorization_response_iss_parameter_supported, true)
+    }
 
     // 4. Dynamic Client Registration validation
     const badDcr = await app.inject({
@@ -165,6 +171,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     assert.equal(redirectUrl.origin, 'http://127.0.0.1:43210')
     assert.equal(redirectUrl.pathname, '/callback')
     assert.equal(redirectUrl.searchParams.get('state'), 'xyz123')
+    assert.equal(redirectUrl.searchParams.get('iss'), origin)
     const code = redirectUrl.searchParams.get('code') ?? ''
     assert.ok(code.startsWith('xd_code_'))
 
@@ -276,10 +283,12 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'oauth-client', version: '1.0' } },
+        params: { protocolVersion: '2025-11-25', clientInfo: { name: 'oauth-client', version: '1.0' } },
       },
     })
     assert.equal(initOauth.statusCode, 200)
+    assert.equal(initOauth.headers['mcp-protocol-version'], '2025-11-25')
+    assert.equal(initOauth.json().result.protocolVersion, '2025-11-25')
     const oauthSessionId = String(initOauth.headers['mcp-session-id'])
     assert.ok(oauthSessionId)
 

@@ -53,7 +53,7 @@ const mcpDecisionContent = z.string().trim().min(1).max(2000)
 const mcpAnnotationIssue = z.string().trim().min(1).max(4000)
 const mcpChiefMessage = z.string().trim().min(1).max(12000)
 const MAX_JSONRPC_BATCH = 20
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2025-06-18', '2024-11-05'])
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'])
 
 export interface McpAppServices {
   library: Library
@@ -2623,6 +2623,11 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       if (!reply.sent) ac.abort()
     })
 
+    const reqProtocolHeader = req.headers['mcp-protocol-version']
+    let negotiatedProtocol =
+      typeof reqProtocolHeader === 'string' && SUPPORTED_PROTOCOL_VERSIONS.has(reqProtocolHeader.trim())
+        ? reqProtocolHeader.trim()
+        : MCP_PROTOCOL_VERSION
     const responses: Record<string, unknown>[] = []
     for (const item of messages) {
       if (!item || typeof item !== 'object') continue
@@ -2633,11 +2638,15 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
         ac.signal,
       )
       if (newSessionId) sessionId = newSessionId
+      const resultVersion = (response?.result as Record<string, unknown> | undefined)?.protocolVersion
+      if (typeof resultVersion === 'string' && SUPPORTED_PROTOCOL_VERSIONS.has(resultVersion)) {
+        negotiatedProtocol = resultVersion
+      }
       if (response) responses.push(response)
     }
 
     if (sessionId) reply.header('Mcp-Session-Id', sessionId)
-    reply.header('Mcp-Protocol-Version', MCP_PROTOCOL_VERSION)
+    reply.header('Mcp-Protocol-Version', negotiatedProtocol)
 
     if (responses.length === 0) {
       return reply.code(202).send()

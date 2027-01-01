@@ -606,10 +606,11 @@ export function installMcpOauth(
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: [...TOKEN_AUTH_METHODS],
       scopes_supported: [...SUPPORTED_SCOPES],
+      authorization_response_iss_parameter_supported: true,
     }
   }
 
-  // ==================== Discovery Metadata (RFC 9728 & RFC 8414) ====================
+  // ==================== Discovery Metadata (RFC 9728, RFC 8414 & OIDC Discovery) ====================
   for (const path of [
     '/.well-known/oauth-protected-resource',
     '/.well-known/oauth-protected-resource/mcp',
@@ -624,14 +625,19 @@ export function installMcpOauth(
     })
   }
 
-  app.options('/.well-known/oauth-authorization-server', async (_req, reply) => {
-    setOauthCorsHeaders(reply, 'GET, OPTIONS')
-    return reply.code(204).send()
-  })
-  app.get('/.well-known/oauth-authorization-server', async (req, reply) => {
-    setOauthCorsHeaders(reply, 'GET, OPTIONS')
-    return reply.type('application/json; charset=utf-8').send(authorizationServerMetadata(req))
-  })
+  for (const path of [
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/openid-configuration',
+  ]) {
+    app.options(path, async (_req, reply) => {
+      setOauthCorsHeaders(reply, 'GET, OPTIONS')
+      return reply.code(204).send()
+    })
+    app.get(path, async (req, reply) => {
+      setOauthCorsHeaders(reply, 'GET, OPTIONS')
+      return reply.type('application/json; charset=utf-8').send(authorizationServerMetadata(req))
+    })
+  }
 
   // ==================== Dynamic Client Registration (RFC 7591) ====================
   app.options('/oauth/register', async (_req, reply) => {
@@ -830,12 +836,14 @@ export function installMcpOauth(
           .send(renderErrorPage('回调地址不匹配', 'redirect_uri 未在该客户端的注册列表中，已拒绝授权。'))
       }
 
+      const origin = resolvePublicOrigin(req)
       if (responseType !== 'code') {
         return reply.redirect(
           buildRedirectUrl(redirectUri, {
             error: 'unsupported_response_type',
             error_description: 'Only response_type=code is supported',
             state,
+            iss: origin,
           }),
         )
       }
@@ -846,6 +854,7 @@ export function installMcpOauth(
             error: 'invalid_request',
             error_description: 'PKCE with code_challenge_method=S256 is required',
             state,
+            iss: origin,
           }),
         )
       }
@@ -857,17 +866,18 @@ export function installMcpOauth(
             error: 'invalid_scope',
             error_description: 'Requested scope is not supported',
             state,
+            iss: origin,
           }),
         )
       }
 
-      const origin = resolvePublicOrigin(req)
       if (!isValidResource(resource, origin)) {
         return reply.redirect(
           buildRedirectUrl(redirectUri, {
             error: 'invalid_target',
             error_description: `Resource must match ${origin}/mcp`,
             state,
+            iss: origin,
           }),
         )
       }
@@ -926,6 +936,7 @@ export function installMcpOauth(
             error: 'access_denied',
             error_description: 'The author denied the authorization request',
             state: pending.state,
+            iss: resolvePublicOrigin(req),
           }),
         )
       }
@@ -999,6 +1010,7 @@ export function installMcpOauth(
         buildRedirectUrl(pending.redirectUri, {
           code,
           state: pending.state,
+          iss: resolvePublicOrigin(req),
         }),
       )
     })
