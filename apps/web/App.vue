@@ -52,6 +52,8 @@ import {
   initNotificationListeners,
 } from './notifications'
 import {
+  prosePosition,
+  type ProsePosition,
   getTextareaRangeMetrics,
   getTextareaSelectionPosition,
   type SelectionPosition,
@@ -467,9 +469,19 @@ const canEnterReadingMode = computed(
     (!workPage.value || workPage.value === '作品总览'),
 )
 
+let readingEntry: { chapterId: string; position: ProsePosition } | undefined
+
+function prosePane(): HTMLElement | undefined {
+  return reviewSelectMode.value ? reviewPaneRef.value?.paneEl : editor.value
+}
+
 async function enterReadingMode() {
   if (!book.value || !book.value.chapters.length) return
   await flushIfNeeded()
+  const pane = prosePane()
+  readingEntry = pane?.clientHeight && detail.value
+    ? { chapterId: detail.value.id, position: prosePosition(pane) }
+    : undefined
   if (workPage.value) {
     showPage('', false)
   }
@@ -489,11 +501,16 @@ async function enterReadingMode() {
   readingMode.value = true
 }
 
-function exitReadingMode(goToProse = false) {
+async function exitReadingMode(position?: ProsePosition, goToProse = false) {
+  const chapterId = detail.value?.id
   readingMode.value = false
-  if (goToProse) {
-    chapterMode.value = 'prose'
-  }
+  if (goToProse) chapterMode.value = 'prose'
+  if (!position) return
+  await nextTick()
+  const pane = prosePane()
+  if (!pane || detail.value?.id !== chapterId || readingMode.value) return
+  prosePosition(pane, position)
+  syncBackdropScroll()
 }
 
 const layoutStyle = computed(() =>
@@ -3933,6 +3950,7 @@ function archiveRange() {
         >
           <ReadingView
             v-if="isReadingView && book"
+            :entry="readingEntry"
             :book="book"
             :detail="detail"
             :text="text"
@@ -3948,8 +3966,8 @@ function archiveRange() {
             @select-chapter="selectChapter"
             @update:paper-theme="(v) => (paperTheme = v)"
             @update:font-size="(v) => (fontSize = v)"
-            @exit="exitReadingMode()"
-            @exit-to-write="exitReadingMode(true)"
+            @exit="exitReadingMode"
+            @exit-to-write="exitReadingMode(undefined, true)"
           />
           <template v-else>
           <header v-if="mobileFocus" class="mobile-focus-bar" aria-label="沉浸写作栏">

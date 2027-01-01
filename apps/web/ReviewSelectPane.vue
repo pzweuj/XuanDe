@@ -1642,7 +1642,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
 })
 
-defineExpose({ scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
+defineExpose({ paneEl, scrollToOffset, syncGeometry, getScrollTop, setScrollTop })
 </script>
 
 <template>

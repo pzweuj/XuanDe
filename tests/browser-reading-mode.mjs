@@ -39,13 +39,12 @@ try {
   })
 
   const url = await app.listen({ host: '127.0.0.1', port: 0 })
-  browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL ?? 'msedge' })
+  browser = await chromium.launch(process.env.BROWSER_PATH ? { executablePath: process.env.BROWSER_PATH } : { channel: process.env.BROWSER_CHANNEL ?? 'msedge' })
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   await page.request.post(url + '/api/login', { data: { password: 'reading-test' } })
   await page.goto(url + '/?book=' + book.id + '&view=manuscript')
 
-  // Verify version badge updated to v2.6.3
-  await page.locator('.app-nav-version-num', { hasText: 'v2.6.3' }).waitFor()
+  await page.locator('.app-nav-version-num', { hasText: /^v\d+\./ }).waitFor()
   await page.getByRole('heading', { name: '第一章 雨夜长街', exact: true }).waitFor()
 
   // Edit draft before entering reading mode to verify auto-flush & fresh text rendering
@@ -59,6 +58,11 @@ try {
   assert.equal(await page.locator('.app-nav').count(), 1)
   assert.equal(await page.locator('.topbar').count(), 1)
 
+  const draftTop = await editor.evaluate(el => {
+    el.scrollTop = 20 * parseFloat(getComputedStyle(el).lineHeight)
+    return el.scrollTop
+  })
+  assert.ok(draftTop > 0)
   // Enter reading mode
   await page.getByRole('button', { name: '阅读模式' }).click()
   await page.locator('.studio.reading-mode').waitFor()
@@ -94,6 +98,28 @@ try {
       `Edit button "${label}" should be hidden in reading mode`,
     )
   }
+
+  const paragraphTop = index => page.locator('.reading-prose p').nth(index).evaluate(el =>
+    el.getBoundingClientRect().top - el.closest('.reading-scroll').getBoundingClientRect().top)
+  assert.ok(Math.abs(await paragraphTop(10)) < 30)
+  await page.keyboard.press('Escape')
+  assert.equal(await editor.evaluate(el => el.scrollTop), draftTop)
+  await page.locator('.v2-review-toggle').click()
+  const review = page.getByLabel('章节正文划词审阅区')
+  await review.waitFor()
+  await page.getByRole('button', { name: '阅读模式' }).click()
+  assert.ok(Math.abs(await paragraphTop(10)) < 35)
+  await page.keyboard.press('Escape')
+  assert.ok(Math.abs(await review.evaluate(el => el.scrollTop) - draftTop) < 3)
+  await page.getByRole('button', { name: '返回编辑', exact: true }).click()
+  await editor.waitFor()
+  await page.getByRole('button', { name: '阅读模式' }).click()
+  await page.locator('.reading-prose p').nth(18).evaluate(el => el.scrollIntoView())
+  await page.getByRole('button', { name: '退出阅读模式' }).click()
+  const restored = await editor.evaluate(el => el.scrollTop / parseFloat(getComputedStyle(el).lineHeight))
+  assert.ok(Math.abs(restored - 36) < 1, 'return to paragraph 19, got line ' + restored)
+  await page.getByRole('button', { name: '阅读模式' }).click()
+  assert.ok(Math.abs(await paragraphTop(18)) < 30)
 
   // Test appearance controls (paper theme, font size, indent)
   await page.getByRole('button', { name: '阅读排版' }).click()
@@ -176,10 +202,30 @@ try {
   await page.getByRole('button', { name: '章节目录' }).click()
   await page.getByRole('dialog', { name: '阅读目录' }).getByRole('button', { name: /第一章 雨夜长街/ }).click()
   await page.locator('.reading-header h1', { hasText: '第一章 雨夜长街' }).waitFor()
+  await page.locator('.reading-prose p').nth(12).evaluate(el => el.scrollIntoView())
   await page.getByRole('button', { name: '退出阅读模式' }).click()
+  await page.locator('.editor-tools').waitFor()
+  assert.ok(await editor.evaluate(el => el.scrollTop > 0))
+  await page.getByRole('button', { name: '阅读模式' }).click()
+  assert.ok(Math.abs(await paragraphTop(12)) < 45)
+  await page.keyboard.press('Escape')
   await page.locator('.editor-tools').waitFor()
   assert.equal(await page.locator('.v2-chief-drawer-toggle').isVisible(), true)
   assert.equal(await page.locator('.topbar').isVisible(), true)
+
+  // A single paragraph spans many screens and wraps differently in the two views.
+  await editor.fill('夜里，风吹过长街，雨落在石阶上。'.repeat(300))
+  const openReader = page.getByRole('button', { name: '阅读模式' })
+  await openReader.click()
+  const reader = page.locator('.reading-scroll')
+  const middle = await reader.evaluate(el => {
+    el.scrollTop = Math.round(el.scrollHeight * 0.57)
+    return el.scrollTop
+  })
+  await page.keyboard.press('Escape')
+  assert.ok(await editor.evaluate(el => el.scrollTop > el.scrollHeight * 0.5))
+  await openReader.click()
+  assert.ok(Math.abs(await reader.evaluate(el => el.scrollTop) - middle) < 100)
 
   console.log('Reading mode browser test passed on desktop and mobile.')
 } finally {

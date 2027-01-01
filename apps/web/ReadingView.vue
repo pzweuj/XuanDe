@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Book, Chapter, Detail } from './client'
+import { prosePosition, type ProsePosition } from './textarea-caret'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
+  entry?: { chapterId: string; position: ProsePosition }
   book: Book
   detail: Detail
   text: string
@@ -22,7 +24,7 @@ const emit = defineEmits<{
   'select-chapter': [id: string]
   'update:paperTheme': [value: 'paper' | 'sepia' | 'night']
   'update:fontSize': [value: number]
-  exit: []
+  exit: [position: ProsePosition]
   'exit-to-write': []
 }>()
 
@@ -77,10 +79,27 @@ function onReadingScroll() {
   })
 }
 
-function restoreChapterScroll(chapterId: string) {
+let initialScroll: number | undefined
+function exitReading() {
+  const el = scrollRef.value
+  if (!el) return
+  updateReadProgress()
+  const entry = props.entry
+  emit('exit', entry && entry.chapterId === props.detail.id && el.scrollTop === initialScroll
+    ? entry.position : prosePosition(el))
+}
+
+function restoreChapterScroll(chapterId: string, position?: ProsePosition) {
+  initialScroll = undefined
   nextTick(() => {
     const el = scrollRef.value
     if (!el) return
+    if (position) {
+      prosePosition(el, position)
+      initialScroll = el.scrollTop
+      updateReadProgress()
+      return
+    }
     let saved = 0
     try {
       saved = Number(sessionStorage.getItem(scrollMemoryKey(chapterId)) || '0')
@@ -94,6 +113,7 @@ function restoreChapterScroll(chapterId: string) {
 
 interface ReadingBlock {
   text: string
+  start: number
   divider: boolean
 }
 
@@ -101,7 +121,10 @@ const paragraphs = computed<ReadingBlock[]>(() => {
   if (!props.text.trim()) return []
   const lines = props.text.replace(/\r\n?/g, '\n').split('\n')
   const blocks: ReadingBlock[] = []
+  let offset = 0
   for (const line of lines) {
+    const lineStart = offset
+    offset += line.length + 1
     const trimmed = line.trim()
     if (!trimmed) continue
     const divider = /^[-—*·•=_~]{2,}$/.test(trimmed.replace(/\s+/g, ''))
@@ -110,7 +133,7 @@ const paragraphs = computed<ReadingBlock[]>(() => {
       : readingIndent.value
         ? line.replace(/^[\s\u3000]+/, '').trimEnd()
         : line.trimEnd()
-    blocks.push({ text: content, divider })
+    blocks.push({ text: content, divider, start: lineStart + line.indexOf(content) })
   }
   return blocks
 })
@@ -166,7 +189,7 @@ function handleKeydown(e: KeyboardEvent) {
       return
     }
     e.preventDefault()
-    emit('exit')
+    exitReading()
     return
   }
   if (tocOpen.value || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
@@ -187,7 +210,7 @@ function handleKeydown(e: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
-  restoreChapterScroll(props.detail.id)
+  restoreChapterScroll(props.detail.id, props.entry?.chapterId === props.detail.id ? props.entry.position : undefined)
 })
 
 onBeforeUnmount(() => {
@@ -262,7 +285,7 @@ onBeforeUnmount(() => {
           class="reading-exit-btn"
           aria-label="退出阅读模式"
           title="退出阅读模式并返回编辑 (Esc)"
-          @click="emit('exit')"
+          @click="exitReading()"
         >
           <UiIcon name="minimize" />
           <span>退出阅读</span>
@@ -333,6 +356,7 @@ onBeforeUnmount(() => {
           <p
             v-for="(block, idx) in paragraphs"
             :key="idx"
+            :data-seg-start="block.start"
             :class="{ 'reading-divider': block.divider }"
           >
             {{ block.text }}

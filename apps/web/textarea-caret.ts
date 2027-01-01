@@ -176,3 +176,70 @@ export function getTextareaSelectionPosition(
   const above = visibleTop > el.clientHeight - visibleBottom
   return { left: rawCenterX, top: above ? visibleTop : visibleBottom, placement: above ? 'above' : 'below' }
 }
+
+// A draft offset survives changes in line wrapping, paragraph spacing and indentation.
+export type ProsePosition = 'start' | 'end' | { offset: number; y: number }
+
+export function prosePosition(
+  pane: HTMLElement,
+  position?: ProsePosition,
+): ProsePosition {
+  const max = pane.scrollHeight - pane.clientHeight
+  if (position === 'start' || position === 'end') {
+    pane.scrollTop = position === 'start' ? 0 : max
+    return position
+  }
+  if (!position && pane.scrollTop <= 0) return 'start'
+  if (!position && pane.scrollTop >= max - 1) return 'end'
+
+  const textarea = pane instanceof HTMLTextAreaElement
+  const mirror = textarea ? prepareMirror(pane).mirror : null
+  if (mirror && textarea) mirror.textContent = pane.value
+  try {
+    const blocks = mirror ? [mirror] : pane.querySelectorAll<HTMLElement>('[data-seg-start]')
+    if (!blocks.length) return 'start'
+    const origin = mirror
+      ? mirror.getBoundingClientRect().top
+      : pane.getBoundingClientRect().top + pane.clientTop - pane.scrollTop
+    const top = pane.scrollTop - 1
+    const start = (el: HTMLElement) => Number(el.dataset.segStart ?? 0)
+    // Find the first block crossing the viewport, or containing the saved offset.
+    let lo = 0
+    let hi = blocks.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const before = position
+        ? start(blocks[mid + 1]) <= position.offset
+        : blocks[mid].getBoundingClientRect().bottom - origin <= top
+      if (before) lo = mid + 1
+      else hi = mid
+    }
+    const block = blocks[lo]
+    const node = block.firstChild
+    if (!(node instanceof Text) || !node.length) return 'start'
+    const range = document.createRange()
+    function rect(index: number) {
+      range.setStart(node!, index)
+      range.setEnd(node!, index + 1)
+      return range.getBoundingClientRect()
+    }
+    if (position) {
+      const index = Math.max(0, Math.min(node.length - 1, position.offset - start(block)))
+      pane.scrollTop = rect(index).top - origin - position.y
+      return position
+    }
+    lo = 0
+    hi = node.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (rect(mid).bottom - origin <= top) lo = mid + 1
+      else hi = mid
+    }
+    // Reading mode omits blank lines and leading indentation.
+    const skip = node.data.slice(lo).search(/\S/)
+    if (skip > 0) lo += skip
+    return { offset: start(block) + lo, y: rect(lo).top - origin - pane.scrollTop }
+  } finally {
+    if (mirror) mirror.textContent = ''
+  }
+}
