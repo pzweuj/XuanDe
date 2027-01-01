@@ -17,7 +17,9 @@ const loading = ref(false)
 const keyName = ref('')
 const creatingKey = ref(false)
 const deletingKeyId = ref('')
+const deletingGrantId = ref('')
 const revealedKey = ref<{ id: string; name: string; key: string } | null>(null)
+const oauthGrants = computed(() => status.value.oauth?.grants ?? [])
 const clients = {
   claude: { name: 'Claude Code', hint: '在终端运行这条命令。' },
   codex: { name: 'Codex', hint: '将配置添加到 ~/.codex/config.toml。' },
@@ -149,6 +151,31 @@ async function revokeKey(id: string, name: string) {
   }
 }
 
+async function revokeGrant(id: string, name: string) {
+  if (deletingGrantId.value) return
+  const ok = await confirmAction({
+    tone: 'danger',
+    icon: 'shield-alert',
+    eyebrow: '安全操作确认',
+    title: '吊销 OAuth 授权',
+    subject: `「${name}」`,
+    message: '确认吊销该客户端的 OAuth 授权吗？',
+    warning: '吊销后，该客户端的访问令牌和刷新令牌将立即失效，并断开活跃会话，需要重新授权。',
+    confirmText: '确认吊销',
+  })
+  if (!ok) return
+  deletingGrantId.value = id
+  try {
+    await api('/mcp/oauth/grants/' + id, 'DELETE')
+    await refresh()
+    emit('notice', 'OAuth 授权已吊销')
+  } catch (e) {
+    emit('notice', e instanceof Error ? e.message : '吊销失败')
+  } finally {
+    deletingGrantId.value = ''
+  }
+}
+
 let pollTimer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   void refresh()
@@ -201,7 +228,7 @@ onBeforeUnmount(() => {
         <p class="hint" v-if="revealedKey" role="status">
           {{ clients[clientTab].hint }}配置含新密钥「{{ revealedKey.name }}」，仅本次可见，请妥善保存。
         </p>
-        <p class="hint" v-else>生成后复制到客户端。已有密钥可直接使用配置模板。</p>
+        <p class="hint" v-else>生成后复制到客户端。已有密钥可直接使用配置模板；支持 OAuth 2.0 的客户端也可直接填写 MCP 地址完成授权。</p>
         <details class="preview" :key="revealedKey?.id">
           <summary>{{ revealedKey ? '查看完整配置' : '查看配置模板' }}</summary>
           <p class="hint" v-if="!revealedKey">{{ clients[clientTab].hint }}请将占位符替换为已有密钥。</p>
@@ -231,7 +258,7 @@ onBeforeUnmount(() => {
     </div>
 
     <details class="disclosure">
-      <summary>密钥与连接<span class="muted">{{ status.keys.length }} 个密钥 · {{ status.sessions.length }} 个会话</span></summary>
+      <summary>密钥与连接<span class="muted">{{ status.keys.length }} 个密钥<template v-if="oauthGrants.length"> · {{ oauthGrants.length }} 个 OAuth 授权</template> · {{ status.sessions.length }} 个会话</span></summary>
       <div class="detail-body">
         <div class="mcp-card-head">
           <h3>访问密钥</h3>
@@ -258,6 +285,29 @@ onBeforeUnmount(() => {
           </article>
         </div>
         <p v-else class="empty-hint">暂无密钥。</p>
+        <div v-if="oauthGrants.length" class="status-col">
+          <h3>OAuth 授权（{{ oauthGrants.length }}）</h3>
+          <div class="key-list">
+            <article v-for="g in oauthGrants" :key="g.id" class="key-item">
+              <div class="key-main">
+                <strong>{{ g.clientName }}</strong>
+                <code>{{ g.scope }}</code>
+              </div>
+              <div class="key-meta">
+                <span>授权：{{ formatTime(g.created) }}</span>
+                <span>最近使用：{{ formatTime(g.lastUsed) }}</span>
+              </div>
+              <button
+                type="button"
+                class="danger-btn"
+                :disabled="deletingGrantId === g.id"
+                @click="revokeGrant(g.id, g.clientName)"
+              >
+                <UiIcon name="trash" />吊销
+              </button>
+            </article>
+          </div>
+        </div>
         <div class="status-col">
           <h3>已连接 MCP 会话（{{ status.sessions.length }}）</h3>
           <div v-if="status.sessions.length" class="status-list">

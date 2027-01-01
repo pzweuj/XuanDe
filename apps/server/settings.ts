@@ -221,6 +221,13 @@ export class Settings {
       `ALTER TABLE gateways ADD COLUMN requestFrom TEXT NOT NULL DEFAULT 'server';`,
       `CREATE TABLE mcp_keys(id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, lastUsed INTEGER);`,
       `CREATE TABLE app_prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+      `CREATE TABLE oauth_clients(id TEXT PRIMARY KEY, name TEXT NOT NULL, secretDigest TEXT, authMethod TEXT NOT NULL, redirectUris TEXT NOT NULL, grantTypes TEXT NOT NULL, responseTypes TEXT NOT NULL, scope TEXT NOT NULL, created INTEGER NOT NULL);
+       CREATE TABLE oauth_codes(digest TEXT PRIMARY KEY, clientId TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE, redirectUri TEXT NOT NULL, codeChallenge TEXT NOT NULL, codeChallengeMethod TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT, expires INTEGER NOT NULL);
+       CREATE TABLE oauth_grants(id TEXT PRIMARY KEY, clientId TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE, clientName TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT, created INTEGER NOT NULL, lastUsed INTEGER, revokedAt INTEGER);
+       CREATE TABLE oauth_tokens(digest TEXT PRIMARY KEY, kind TEXT NOT NULL, grantId TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE, clientId TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE, expires INTEGER NOT NULL, created INTEGER NOT NULL);
+       CREATE INDEX idx_oauth_tokens_grant ON oauth_tokens(grantId);
+       CREATE INDEX idx_oauth_tokens_expires ON oauth_tokens(expires);
+       CREATE INDEX idx_oauth_codes_expires ON oauth_codes(expires);`,
     ])
     const file = join(root, 'secrets', 'gateway.key')
     if (!existsSync(file)) {
@@ -249,15 +256,16 @@ export class Settings {
     this.stmtPrefGet = this.db.prepare('SELECT value FROM app_prefs WHERE key=?')
     this.stmtPrefSet = this.db.prepare('INSERT OR REPLACE INTO app_prefs(key,value) VALUES(?,?)')
   }
-  login(password: string) {
+  verifyPassword(password: string): boolean {
+    if (!password) return false
     const user = this.db.prepare('SELECT * FROM author').get()!
-    if (
-      !timingSafeEqual(
-        scryptSync(password, String(user.salt), 64),
-        Buffer.from(String(user.digest), 'hex'),
-      )
+    return timingSafeEqual(
+      scryptSync(password, String(user.salt), 64),
+      Buffer.from(String(user.digest), 'hex'),
     )
-      fail(401, '密码不正确')
+  }
+  login(password: string) {
+    if (!this.verifyPassword(password)) fail(401, '密码不正确')
     const now = Date.now()
     this.db.prepare('DELETE FROM sessions WHERE expires<=?').run(now)
     const token = randomBytes(32).toString('base64url')

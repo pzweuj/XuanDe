@@ -133,7 +133,10 @@ docker compose pull && docker compose up -d
 
 ## MCP 接入与本地 Agent 协作
 
-进入「设置 → MCP 接入」，选择 Claude Code、Codex 或 Antigravity / JSON，点击「生成密钥和配置」，将配置复制到客户端。已有密钥可直接填入配置模板。XuanDe 通过 Streamable HTTP 提供 `/mcp` 端点，使用 `Authorization: Bearer <MCP_KEY>` 鉴权。
+进入「设置 → MCP 接入」，选择 Claude Code、Codex 或 Antigravity / JSON，点击「生成密钥和配置」，将配置复制到客户端。已有密钥可直接填入配置模板。XuanDe 通过 Streamable HTTP 提供 `/mcp` 端点，同时支持：
+
+- **静态密钥鉴权**：`Authorization: Bearer <MCP_KEY>`（也兼容 `X-XuanDe-Key: <MCP_KEY>`）。
+- **OAuth 2.0 兼容鉴权**（PKCE S256 + 动态客户端注册 + 刷新令牌轮换）：支持 OAuth 的 MCP 客户端可直接填写 `/mcp` 地址发起授权，服务器提供 RFC 9728（`/.well-known/oauth-protected-resource`）、RFC 8414（`/.well-known/oauth-authorization-server`）、RFC 7591（`POST /oauth/register`）、`/oauth/authorize`、`/oauth/token` 与 `/oauth/revoke`。若部署在反向代理后，可通过 `XUANDE_PUBLIC_URL`（如 `https://xuande.example.com`）或 `TRUST_PROXY=true` 指定对外地址。
 
 接入一次即可按任务选择执行方式。直接在本地 Agent 的对话中说出作品、章节和要求即可。
 

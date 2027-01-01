@@ -575,10 +575,24 @@ export interface ExternalTakeoverConfig {
   mode: 'off' | 'fallback' | 'all'
   roles: Array<keyof typeof roleNames>
 }
+export interface McpOauthGrantItem {
+  id: string
+  clientId: string
+  clientName: string
+  scope: string
+  created: number
+  lastUsed: number | null
+}
 export interface McpStatusSnapshot {
   keys: McpKeyItem[]
   sessions: McpSessionItem[]
   endpointPath: string
+  oauth?: {
+    enabled: boolean
+    metadataPath: string
+    authorizationServerMetadataPath: string
+    grants: McpOauthGrantItem[]
+  }
 }
 export interface ModelEntry {
   id: string

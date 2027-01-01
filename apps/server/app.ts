@@ -2,6 +2,7 @@ import Fastify, { type FastifyRequest } from 'fastify'
 import { installBrowserGateway } from './browser-gateway.js'
 import { BRIDGE_SCRIPT_SOURCE } from './bridge-script.js'
 import { ExternalModelHub } from './external-models.js'
+import { installMcpOauth } from './mcp-oauth.js'
 import { installMcpServer } from './mcp-server.js'
 import { extname, join, resolve } from 'node:path'
 import { createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -255,6 +256,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       socket.destroy()
     }
   })
+  const mcpOauth = installMcpOauth(app, settings, externalHub, cookie)
   installMcpServer(app, {
     library,
     settings,
@@ -264,6 +266,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     blueprint,
     agentRegistry,
     externalHub,
+    oauth: mcpOauth,
   })
   app.get('/health', async () => ({ ok: true }))
   const attempts = new Map<string, { since: number; count: number }>()
@@ -393,6 +396,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     endpointPath: '/mcp',
     bridgePath: '/api/mcp/bridge',
     bridgeScriptPath: '/mcp/bridge.mjs',
+    oauth: {
+      enabled: true,
+      metadataPath: '/.well-known/oauth-protected-resource',
+      authorizationServerMetadataPath: '/.well-known/oauth-authorization-server',
+      grants: mcpOauth.listGrants(),
+    },
   }))
   app.put('/api/mcp/takeover', async (r) => {
     const body = z
@@ -420,6 +429,11 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const kid = uid.parse(params(r).id)
     settings.deleteMcpKey(kid)
     externalHub.disconnectKey(kid)
+    return { ok: true }
+  })
+  app.delete('/api/mcp/oauth/grants/:id', async (r) => {
+    const gid = uid.parse(params(r).id)
+    mcpOauth.revokeGrant(gid)
     return { ok: true }
   })
   app.post('/api/mcp/quick-setup', async (r) => {

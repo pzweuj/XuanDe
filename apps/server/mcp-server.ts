@@ -17,6 +17,7 @@ import {
   type ReferenceChapterResolver,
 } from './context.js'
 import type { ExternalModelHub } from './external-models.js'
+import type { McpOauthService } from './mcp-oauth.js'
 import { archiveReverseSyncTargetSchema, type Orchestrator } from './orchestrator.js'
 import { resolveWriterRolePrompt, type WriterMode } from './role-prompts.js'
 import { systemText } from './runtime-pi.js'
@@ -63,6 +64,7 @@ export interface McpAppServices {
   blueprint: BlueprintService
   agentRegistry: AgentRegistry
   externalHub: ExternalModelHub
+  oauth?: McpOauthService
 }
 
 interface McpToolContext {
@@ -2289,7 +2291,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       'Access-Control-Allow-Headers',
       'Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-XuanDe-Key',
     )
-    reply.header('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version')
+    reply.header('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate')
   }
 
   const authenticate = (req: FastifyRequest, reply: FastifyReply) => {
@@ -2305,7 +2307,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       return null
     }
     const rawKey = extractMcpKey(req)
-    const keyInfo = svc.settings.authenticateMcpKey(rawKey)
+    const keyInfo = svc.settings.authenticateMcpKey(rawKey) ?? svc.oauth?.authenticateToken(rawKey) ?? null
     if (!keyInfo) {
       const nextCount = (failed && failed.until > now - 60_000 ? failed.count : 0) + 1
       authFailures.set(ip, {
@@ -2313,9 +2315,12 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
         until: nextCount >= 20 ? now + 60_000 : now,
       })
       if (authFailures.size > 500) authFailures.clear()
+      if (svc.oauth) {
+        reply.header('WWW-Authenticate', svc.oauth.wwwAuthenticateHeader(req))
+      }
       reply.code(401).send({
         jsonrpc: '2.0',
-        error: { code: -32001, message: 'Unauthorized: invalid or missing XuanDe MCP Key' },
+        error: { code: -32001, message: 'Unauthorized: invalid or missing XuanDe MCP Key or OAuth token' },
         id: null,
       })
       return null
