@@ -630,3 +630,32 @@ test('runAgent 工具轮次耗尽(toolUse)、空 toolUse 与 upstream stream clo
   )
   assert.equal(r3.data[0].goal, '从断流重试中恢复分场')
 })
+
+test('归档遇 502 MALFORMED_FUNCTION_CALL 后重新读取并用字符串写入', async t => {
+  const { runFileTask } = await import('../apps/server/pi-file-task.js')
+  const { z } = await import('zod')
+  const calls: any[] = []
+  const gw = await startFlakyGateway((body, _attempt, _req, res) => {
+    const writer = body.tools.find((tool: any) => tool.function.name === 'write_task_file')
+    const content = writer?.function.parameters.properties.content
+    calls.push(content)
+    if (!writer) return sendFileTool(res, 'read_task_file', {})
+    if (content.anyOf) {
+      res.writeHead(502, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ message: 'upstream returned zero output with finishReason MALFORMED_FUNCTION_CALL', type: 'server_error', code: 'internal_server_error' }))
+      return
+    }
+    sendFileTool(res, 'write_task_file', { content: '{"facts":["归档成功"]}' })
+  })
+  t.after(() => gw.close())
+  const schema = z.object({ facts: z.array(z.string()) })
+  const result = await runFileTask(
+    { id: 'm', name: 'archive', model: 'test-model', prompt: '', protocol: 'chat', url: gw.url, key: 'k' },
+    '归档', '{}', AbortSignal.timeout(15000),
+    { resultSchema: schema, validate: text => schema.parse(JSON.parse(text)) },
+  )
+  assert.deepEqual(result.data, { facts: ['归档成功'] })
+  assert.ok(calls[1].anyOf)
+  assert.equal(calls.at(-2), undefined)
+  assert.equal(calls.at(-1).type, 'string')
+})

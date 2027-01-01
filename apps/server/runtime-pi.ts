@@ -396,6 +396,7 @@ export class ThinkingOverflowError extends Error {
 export interface RunAgentOptions<T = string> {
   fileTask?: boolean
   needsInputRead?: () => boolean
+  retryMalformedFileCall?: () => void
   fileReminder?: () => string
   delta?: (s: string) => void
   maxTokens?: number
@@ -1025,6 +1026,18 @@ export async function runAgent<T = string>(
         (toolEvidence.length > 0 ? input + formatToolEvidenceNote() : initialPrompt)
 
       const errMsg = promptErr
+      if (options.retryMalformedFileCall && /\bMALFORMED_FUNCTION_CALL\b/i.test(errMsg)) {
+        if (options.shouldStopAfterTools?.()) return
+        options.retryMalformedFileCall()
+        emitProgress('repairing', true, {
+          at: Date.now(),
+          kind: 'retry',
+          text: '上游返回无效工具调用，改用 JSON 字符串写入并重试',
+        })
+        resetAgentSession()
+        currentPrompt = input + '\n请重新读取 input.json，再调用 write_task_file。content 必须是完整 JSON 序列化后的字符串。'
+        continue
+      }
       if (agent.state.tools.length > 0 && isUnsupportedToolsErr(errMsg)) {
         if (options.fileTask) throw new Error('文件任务需要支持工具调用的模型和网关')
         agent.state.tools = []

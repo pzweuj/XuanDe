@@ -161,6 +161,13 @@ export async function runFileTask<T = string>(
       ...options, fileTask: true, tools, historyMessages: undefined, delta: undefined,
       validate: undefined, maxTurns: (options.maxTurns ?? 6) + 4,
       needsInputRead: () => !read,
+      // Replay only self-contained tasks. Extra tools may have side effects.
+      retryMalformedFileCall: resultSchema && !review && !options.tools?.length ? () => {
+        read = false
+        const writer = tools.find(tool => tool.name === 'write_task_file')!
+        writer.description = '将完整 JSON 结果序列化为字符串传给 content，写入 result.json。'
+        writer.parameters = { ...writer.parameters, properties: { content: stringSchema } }
+      } : undefined,
       fileReminder: resultSchema ? reminder : undefined,
       shouldStopAfterTools: () => !!accepted,
       allowEmptyWithTools: true, allowRetryWithTools: true,
