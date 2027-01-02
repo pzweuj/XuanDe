@@ -627,12 +627,17 @@ export class Jobs {
       callSignal.throwIfAborted()
       const cfg = this.settings.profile(role)
       const effectiveRolePrompt = this.settings.rolePrompt(role)
+      const writerStylePreset =
+        role === 'writer'
+          ? this.settings.resolveWriterStylePreset(book.bookMeta().writerStylePreset)
+          : null
       const baseSystem = systemText(
         role,
         cfg,
         role === 'writer' || role === 'editor' ? book.style() : '',
         effectiveRolePrompt,
         this.settings.systemPrompt(),
+        writerStylePreset,
       )
       const sys = input.kind === 'discuss' ? chatPrompt(baseSystem) : baseSystem
       // Enforce hard-isolation anti-spoiler sanitization on every Writer payload

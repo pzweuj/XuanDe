@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import { atomic, closeDb, fail, hash, id, migrate, openDb, parseChineseNumber, read, transaction, uid } from './util.js'
+import { bookWriterStylePresetSchema } from './writer-presets.js'
 import {
   chapterStoryboardSchema,
   characterSchema,
@@ -347,6 +348,7 @@ export class Book {
     lastChapterId: string
     lastChapterAt: number
     styleReferences: StyleReference[]
+    writerStylePreset: string
   } {
     const rows = this.db.prepare('SELECT key,value FROM book_meta').all() as {
       key: string
@@ -374,6 +376,7 @@ export class Book {
       lastChapterId: map.lastChapterId ?? '',
       lastChapterAt: Number(map.lastChapterAt || 0) || 0,
       styleReferences,
+      writerStylePreset: map.writerStylePreset ?? '',
     }
   }
   touchChapter(cid: string, at = Date.now()) {
@@ -393,6 +396,7 @@ export class Book {
     chapterWordTolerance?: number
     locked?: boolean
     styleReferences?: StyleReference[]
+    writerStylePreset?: string
   }) {
     transaction(this.db, () => {
       if (input.synopsis !== undefined)
@@ -423,6 +427,12 @@ export class Book {
         this.db
           .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
           .run('styleReferences', JSON.stringify(clean))
+      }
+      if (input.writerStylePreset !== undefined) {
+        const clean = bookWriterStylePresetSchema.parse(input.writerStylePreset)
+        this.db
+          .prepare('INSERT OR REPLACE INTO book_meta VALUES(?,?)')
+          .run('writerStylePreset', clean)
       }
     })
     return this.bookMeta()

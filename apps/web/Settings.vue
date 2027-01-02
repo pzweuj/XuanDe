@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, reactive, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, reactive, watch } from 'vue'
 import {
   api,
   roleNames,
@@ -11,10 +11,12 @@ import {
   type ImportMigrationResult,
   type ModelEntry,
   type ThinkingLevel,
+  type WriterStyleCatalog,
 } from './client'
 import SystemPromptPanel from './SystemPromptPanel.vue'
 import GatewayCard from './GatewayCard.vue'
 import ModelCard from './ModelCard.vue'
+import WriterStyleLibrary from './WriterStyleLibrary.vue'
 import UiIcon from './UiIcon.vue'
 import {
   browserPermission,
@@ -30,6 +32,7 @@ type SettingsTab = 'agents' | 'system' | 'models' | 'mcp' | 'migration' | 'statu
 const emit = defineEmits<{
   notice: [message: string]
   changed: [hasModels: boolean]
+  writerStylesChanged: [catalog: WriterStyleCatalog]
   imported: [result: ImportMigrationResult]
   switchTab: [tab: SettingsTab]
   jumpAgent: [item: AgentRuntimeItem]
@@ -44,11 +47,13 @@ const data = ref<{
   externalTakeover?: ExternalTakeoverConfig
   modelReady?: boolean
   system?: { prompt: string; defaultPrompt: string }
+  writerStyles?: WriterStyleCatalog
   agents?: Record<keyof typeof roleNames, { prompt: string; defaultPrompt: string; thinkingLevel: ThinkingLevel }>
 }>({ gateways: [], models: [], bindings: {} })
 const props = defineProps<{
   tab: SettingsTab
   initialRole?: keyof typeof roleNames
+  initialFocus?: string
   modelReady?: boolean
   agentActiveCount?: number
   agentRunningCount?: number
@@ -138,7 +143,23 @@ async function refresh() {
   data.value = { ...settings, gateways, models: settings.models.filter((m) => ids.has(m.gateway)) }
   dataLoaded.value = true
   emit('changed', Boolean(data.value.modelReady ?? data.value.models.length > 0))
+  if (data.value.writerStyles) emit('writerStylesChanged', data.value.writerStyles)
 }
+function onWriterStylesUpdated(catalog: WriterStyleCatalog) {
+  data.value = { ...data.value, writerStyles: catalog }
+  emit('writerStylesChanged', catalog)
+}
+async function maybeScrollToFocus() {
+  if (props.tab !== 'agents' || props.initialFocus !== 'writer-styles') return
+  if (selected.value !== 'writer') selected.value = 'writer'
+  await nextTick()
+  if (dataLoaded.value) {
+    document.getElementById('writer-styles')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
+watch(() => [props.initialFocus, props.tab, dataLoaded.value] as const, () => {
+  void maybeScrollToFocus()
+})
 const notifyBusy = ref(false)
 const notifyStatus = computed<{ tone: 'off' | 'ok' | 'warn'; text: string }>(() => {
   if (!notifyEnabled.value) {
@@ -185,6 +206,7 @@ onMounted(async () => {
   await refresh()
   for (const role of Object.keys(roleNames) as (keyof typeof roleNames)[])
     prompts[role] = data.value.agents![role].prompt
+  await maybeScrollToFocus()
 })
 async function savePrompt(reset=false){
   const role=selected.value
@@ -280,7 +302,8 @@ async function onMigrationImported(result: ImportMigrationResult) {
       </div>
     </header>
     <SystemPromptPanel v-if="data.system" v-show="tab === 'system'"
-      :active="tab === 'system'" :system="data.system" :books="books" :current-book-id="currentBookId"
+      :active="tab === 'system'" :system="data.system" :writer-styles="data.writerStyles"
+      :books="books" :current-book-id="currentBookId"
       @saved="data.system.prompt = $event" @notice="emit('notice', $event)" />
     <div v-if="data.agents" v-show="tab === 'models'" class="models-sections">
       <section ref="gatewaysSection" class="config-section" aria-labelledby="gateways-heading">
@@ -406,12 +429,20 @@ async function onMigrationImported(result: ImportMigrationResult) {
             </label>
           </div>
         </div>
+        <WriterStyleLibrary
+          v-if="selected === 'writer' && data.writerStyles"
+          id="writer-styles"
+          :catalog="data.writerStyles"
+          @updated="onWriterStylesUpdated"
+          @notice="emit('notice', $event)"
+        />
       </section>
       <nav class="section-index" aria-label="本页定位">
         <h2>本页</h2>
         <button @click="$el.querySelector('#role-model').scrollIntoView({ block: 'center' })">角色模型</button>
         <button @click="$el.querySelector('#role-thinking').scrollIntoView({ block: 'center' })">思考强度</button>
         <button @click="$el.querySelector('#role-prompt').focus()">系统提示词</button>
+        <button v-if="selected === 'writer'" @click="$el.querySelector('#writer-styles')?.scrollIntoView({ block: 'start', behavior: 'smooth' })">风格预设库</button>
       </nav>
     </div>
     <McpSettings v-if="tab === 'mcp'" @notice="emit('notice', $event)" />

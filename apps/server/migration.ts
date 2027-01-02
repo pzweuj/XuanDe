@@ -21,6 +21,7 @@ import {
   type Settings,
   type ThinkingLevel,
 } from './settings.js'
+import { writerStyleConfigExportSchema } from './writer-presets.js'
 import { APP_VERSION, closeDb, fail, id, openDb, transaction, uid } from './util.js'
 import {
   extractZipFileEntries,
@@ -77,6 +78,7 @@ const migrationAgentSettingsSchema = z.object({
   systemPrompt: z.string().trim().min(1).max(20000).nullable().optional(),
   rolePrompts: z.record(z.string(), z.string().nullable()),
   roleThinking: z.record(z.string(), z.enum(thinkingLevels)),
+  writerStylePresets: writerStyleConfigExportSchema.optional(),
 })
 
 const migrationGatewayConfigSchema = z.object({
@@ -351,7 +353,12 @@ export function exportMigrationToFile(
         rolePrompts[role] = settings.rolePrompt(role) ?? null
         roleThinking[role] = settings.roleThinking(role)
       }
-      manifest.agentSettings = { rolePrompts, roleThinking, systemPrompt: settings.systemPromptOverride() }
+      manifest.agentSettings = {
+        rolePrompts,
+        roleThinking,
+        systemPrompt: settings.systemPromptOverride(),
+        writerStylePresets: settings.exportWriterStyleConfig(),
+      }
     }
 
     if (input.includeGateways) {
@@ -802,6 +809,9 @@ export function importMigrationZip(
             if (level && (thinkingLevels as readonly string[]).includes(level)) {
               settings.setRoleThinking(role, level)
             }
+          }
+          if (manifest.agentSettings.writerStylePresets) {
+            settings.importWriterStyleConfig(manifest.agentSettings.writerStylePresets)
           }
           agentSettingsImported = true
         }

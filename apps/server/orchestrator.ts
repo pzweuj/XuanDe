@@ -288,10 +288,13 @@ export class Orchestrator {
       isEphemeralWriter && opts.writerMode
         ? resolveWriterRolePrompt(this.settings.rolePrompt(role), opts.writerMode, { hasStyleRefs })
         : this.settings.rolePrompt(role)
+    const writerStylePreset = isEphemeralWriter
+      ? this.settings.resolveWriterStylePreset(book.bookMeta().writerStylePreset)
+      : null
     const global = this.settings.systemPrompt()
     const base = opts.systemOverride
       ? withGlobalPrompt(opts.systemOverride, global, role)
-      : systemText(role, cfg, style, baseRolePrompt, global)
+      : systemText(role, cfg, style, baseRolePrompt, global, writerStylePreset)
     const sys = opts.authorChat ? chatPrompt(base) : base
 
     // Hard-isolation sanitizer firewall on EVERY writer invocation

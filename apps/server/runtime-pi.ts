@@ -24,6 +24,7 @@ import type {
   ExternalToolDef,
 } from './external-models.js'
 import { instructions } from './role-prompts.js'
+import type { WriterStylePreset } from './writer-presets.js'
 
 const sharedHttpAgent = new http.Agent({
   keepAlive: true,
@@ -518,6 +519,8 @@ export const roleMaxTokens: Record<Role, number> = {
 export interface PiPromptLayers {
   appendSystem: string
   agentsMd: string
+  writerStyle: string
+  writerStyleName: string
   bookStyle: string
 }
 
@@ -526,10 +529,15 @@ export function resolvePromptLayers(
   config: Pick<ModelConfig, 'prompt'>,
   style = '',
   rolePrompt = instructions[role],
+  writerStylePreset?: Pick<WriterStylePreset, 'name' | 'prompt'> | null,
 ): PiPromptLayers {
+  const writerStyle = role === 'writer' ? (writerStylePreset?.prompt ?? '').trim() : ''
+  const writerStyleName = writerStyle ? (writerStylePreset?.name ?? '').trim() : ''
   return {
     appendSystem: (config.prompt ?? '').trim(),
     agentsMd: (rolePrompt ?? '').trim(),
+    writerStyle,
+    writerStyleName,
     bookStyle: (style ?? '').trim(),
   }
 }
@@ -540,8 +548,15 @@ export function systemText(
   style = '',
   rolePrompt = instructions[role],
   globalPrompt?: string,
+  writerStylePreset?: Pick<WriterStylePreset, 'name' | 'prompt'> | null,
 ) {
-  const { appendSystem, agentsMd, bookStyle } = resolvePromptLayers(role, config, style, rolePrompt)
+  const { appendSystem, agentsMd, writerStyle, writerStyleName, bookStyle } = resolvePromptLayers(
+    role,
+    config,
+    style,
+    rolePrompt,
+    writerStylePreset,
+  )
   const sections: string[] = []
   if (appendSystem) {
     sections.push(`# System Instructions (APPEND_SYSTEM.md)\n\n${appendSystem}`)
@@ -549,6 +564,10 @@ export function systemText(
   const projectParts: string[] = []
   if (agentsMd) {
     projectParts.push(`## AGENTS.md (role: ${role})\n\n${agentsMd}`)
+  }
+  if (writerStyle) {
+    const label = writerStyleName ? `执笔风格预设：${writerStyleName}` : '执笔风格预设'
+    projectParts.push(`## writer-style.md (${label})\n\n${writerStyle}`)
   }
   if (bookStyle) {
     projectParts.push(`## style.md (本书文风)\n\n${bookStyle}`)

@@ -47,6 +47,11 @@ import {
 import { destroyHttpAgents, generate, systemText } from './runtime-pi.js'
 import { instructions, resolveWriterRolePrompt, storyboardCheckSystemPrompt } from './role-prompts.js'
 import { chatPrompt, defaultSystemPrompt, filePrompt, withGlobalPrompt } from './system-prompt.js'
+import {
+  bookWriterStylePresetSchema,
+  writerStyleIdSchema,
+  writerStylePresetInputSchema,
+} from './writer-presets.js'
 import { findPythonBinary } from './organizer-sandbox.js'
 import { material, sourceStamp, type ReferenceChapterResolver } from './context.js'
 import {
@@ -398,6 +403,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
   app.get('/api/settings', async () => ({
     ...settings.list(),
     system: { prompt: settings.systemPrompt(), defaultPrompt: defaultSystemPrompt },
+    writerStyles: settings.writerStyleCatalog(),
     agents: Object.fromEntries(
       roles.map((role) => [
         role,
@@ -409,6 +415,23 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       ]),
     ),
   }))
+  app.get('/api/writer-styles', async () => settings.writerStyleCatalog())
+  app.post('/api/settings/writer-styles', async (r) => {
+    const preset = settings.saveWriterStylePreset(writerStylePresetInputSchema.parse(r.body))
+    return { preset, ...settings.writerStyleCatalog() }
+  })
+  app.put('/api/settings/writer-styles/default', async (r) => {
+    const { presetId } = z
+      .object({ presetId: writerStyleIdSchema.or(z.literal('')).nullable() })
+      .parse(r.body ?? {})
+    settings.setDefaultWriterStylePresetId(presetId)
+    return settings.writerStyleCatalog()
+  })
+  app.delete('/api/settings/writer-styles/:id', async (r) => {
+    const presetId = writerStyleIdSchema.parse(params(r).id)
+    const res = settings.deleteWriterStylePreset(presetId)
+    return { ...res, ...settings.writerStyleCatalog() }
+  })
   const systemPromptSchema = z.string().trim().min(1).max(20000)
   app.put('/api/settings/system', async (r) => {
     const { prompt } = z.object({ prompt: systemPromptSchema.nullable() }).parse(r.body)
@@ -416,12 +439,13 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return { prompt: settings.systemPrompt() }
   })
   app.post('/api/settings/system/preview', async (r) => {
-    const { role, prompt, bookId, mode, writerMode } = z.object({
+    const { role, prompt, bookId, mode, writerMode, writerStylePreset } = z.object({
       role: z.enum(roles),
       prompt: systemPromptSchema.optional(),
       bookId: uid.optional(),
       mode: z.enum(['task', 'chat', 'storyboard']).default('task'),
       writerMode: z.enum(['draft', 'scene', 'local', 'chapter', 'length', 'standard']).default('draft'),
+      writerStylePreset: bookWriterStylePresetSchema.optional(),
     }).parse(r.body)
     if (mode === 'chat' && role !== 'chief' && role !== 'planner') fail(400, '该角色不支持作者对话')
     if (mode === 'storyboard' && role !== 'chief') fail(400, '分镜核查仅适用于主编')
@@ -429,15 +453,25 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const candidates: Role[] = role === 'organizer' ? ['organizer', 'chief', 'archivist', 'planner'] : [role]
     const binding = candidates.find(candidate => settings.hasRoleModel(candidate))
     const cfg = binding ? settings.profile(binding) : undefined
-    const style = bookId && (role === 'writer' || role === 'editor') ? library.get(bookId).style() : ''
+    const targetBook = bookId ? library.get(bookId) : null
+    const style = targetBook && (role === 'writer' || role === 'editor') ? targetBook.style() : ''
     const custom = settings.rolePrompt(role)
     const rolePrompt = role === 'writer' && writerMode !== 'standard'
       ? resolveWriterRolePrompt(custom, writerMode) : custom
+    const effectivePresetId =
+      role === 'writer'
+        ? writerStylePreset !== undefined
+          ? writerStylePreset
+          : targetBook?.bookMeta().writerStylePreset
+        : undefined
+    const activeWriterStyle =
+      role === 'writer' ? settings.resolveWriterStylePreset(effectivePresetId) : null
     const base = mode === 'storyboard'
       ? withGlobalPrompt(storyboardCheckSystemPrompt, global)
-      : systemText(role, cfg ?? { prompt: '' }, style, rolePrompt, global)
+      : systemText(role, cfg ?? { prompt: '' }, style, rolePrompt, global, activeWriterStyle)
     return {
       model: cfg?.name ?? null,
+      writerStylePreset: activeWriterStyle ? { id: activeWriterStyle.id, name: activeWriterStyle.name } : null,
       systemPrompt: mode === 'chat' ? chatPrompt(base)
         : filePrompt(base, role !== 'writer', role === 'organizer' && !!findPythonBinary()),
     }
@@ -702,8 +736,17 @@ export async function buildApp(root: string, password?: string, web = resolve('d
           .optional(),
         chapterWordTolerance: z.number().int().min(5).max(50).optional(),
         styleReferences: styleReferenceListSchema.optional(),
+        writerStylePreset: bookWriterStylePresetSchema.optional(),
       })
       .parse(r.body)
+    if (
+      v.writerStylePreset !== undefined &&
+      v.writerStylePreset !== '' &&
+      v.writerStylePreset !== 'none' &&
+      !settings.listWriterStylePresets().some((p) => p.id === v.writerStylePreset)
+    ) {
+      fail(400, '指定的执笔风格预设不存在')
+    }
     if (v.title !== undefined) b.rename(v.title)
     const meta = b.saveBookMeta({
       synopsis: v.synopsis,
@@ -712,8 +755,24 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       chapterTargetWords: v.chapterTargetWords,
       chapterWordTolerance: v.chapterWordTolerance,
       styleReferences: v.styleReferences,
+      writerStylePreset: v.writerStylePreset,
     })
     return { id: b.bookId, title: b.title, meta }
+  })
+  app.put(bp + '/writer-style', async (r) => {
+    const b = book(r)
+    const { writerStylePreset } = z
+      .object({ writerStylePreset: bookWriterStylePresetSchema })
+      .parse(r.body ?? {})
+    if (
+      writerStylePreset &&
+      writerStylePreset !== 'none' &&
+      !settings.listWriterStylePresets().some((p) => p.id === writerStylePreset)
+    ) {
+      fail(400, '指定的执笔风格预设不存在')
+    }
+    const meta = b.saveBookMeta({ writerStylePreset })
+    return { writerStylePreset: meta.writerStylePreset, meta }
   })
   app.put(bp + '/style-references', async (r) => {
     const b = book(r)
@@ -1049,7 +1108,14 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const cfg = settings.hasRoleModel('writer') ? settings.profile('writer') : { prompt: '' }
     return {
       materials: material(b, ch.id, ch.scenes[i], b.sceneDays(ch.id, ch.scenes)[i], [], '', ch.scenes.length),
-      instructions: systemText('writer', cfg, b.style(), settings.rolePrompt('writer'), settings.systemPrompt()),
+      instructions: systemText(
+        'writer',
+        cfg,
+        b.style(),
+        settings.rolePrompt('writer'),
+        settings.systemPrompt(),
+        settings.resolveWriterStylePreset(b.bookMeta().writerStylePreset),
+      ),
       dependencies: b
         .earlier(ch.id)
         .filter((c) => c.archive !== 'ready')

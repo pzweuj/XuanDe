@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, computeWordBudget, states, type Book, type Chapter } from './client'
+import { api, computeWordBudget, states, type Book, type Chapter, type WriterStyleCatalog } from './client'
 import { exportMigrationZip } from './migrationApi'
 import UiIcon, { type IconName } from './UiIcon.vue'
 import { confirmAction } from './confirmDialog'
 
 const props = withDefaults(
-  defineProps<{ book: Book; current?: Chapter; modelReady?: boolean; locking?: boolean }>(),
+  defineProps<{
+    book: Book
+    current?: Chapter
+    modelReady?: boolean
+    locking?: boolean
+    writerStyles?: WriterStyleCatalog
+  }>(),
   { modelReady: true, locking: false },
 )
 const emit = defineEmits<{
@@ -255,6 +261,23 @@ function resourceSummary(key: string) {
     return `${a} 条已确认正史`
   }
   if (key === 'timeline') return `${props.book.stats?.readyCount ?? 0} 章已建立时间脉络`
+  if (key === 'style') {
+    const noteText = props.book.notes.style?.trim() ?? ''
+    const sel = (props.book.meta?.writerStylePreset ?? '').trim()
+    const preset =
+      sel === 'none' || !props.writerStyles
+        ? undefined
+        : (sel
+            ? props.writerStyles.presets.find((p) => p.id === sel)
+            : undefined) ??
+          (props.writerStyles.defaultId
+            ? props.writerStyles.presets.find((p) => p.id === props.writerStyles!.defaultId)
+            : undefined)
+    if (preset) {
+      return `风格：${preset.name}` + (noteText ? ` · ${noteText.slice(0, 60)}` : ' · 未填补充文风')
+    }
+    return noteText.slice(0, 80) || '尚未填写'
+  }
   return props.book.notes[key as keyof Book['notes']]?.trim().slice(0, 80) || '尚未填写'
 }
 

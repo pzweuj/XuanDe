@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { api, roleNames, type BookSummary } from './client'
+import { api, roleNames, type BookSummary, type WriterStyleCatalog } from './client'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
   active: boolean
   system: { prompt: string; defaultPrompt: string }
+  writerStyles?: WriterStyleCatalog
   books?: BookSummary[]
   currentBookId?: string
 }>()
@@ -14,10 +15,15 @@ const draft = ref(props.system.prompt)
 const role = ref<keyof typeof roleNames>('chief')
 const mode = ref('task')
 const writerMode = ref('draft')
+const writerStyleOverride = ref('__auto__')
 const bookId = ref(props.currentBookId ?? '')
 const saving = ref(false)
 const dirty = computed(() => draft.value.trim() !== props.system.prompt)
-const preview = ref<{ model: string | null; systemPrompt: string }>()
+const preview = ref<{
+  model: string | null
+  writerStylePreset?: { id: string; name: string } | null
+  systemPrompt: string
+}>()
 const error = ref('')
 const useStyle = computed(() => role.value === 'writer' || role.value === 'editor')
 watch(() => props.system.prompt, (value, old) => {
@@ -27,7 +33,7 @@ watch(role, () => { mode.value = 'task' })
 watch(() => props.books, books => {
   if (books && !books.some(b => b.id === bookId.value)) bookId.value = ''
 })
-watch([() => props.active, draft, role, mode, writerMode, bookId], (_, __, cleanup) => {
+watch([() => props.active, draft, role, mode, writerMode, writerStyleOverride, bookId], (_, __, cleanup) => {
   if (!props.active) return
   error.value = ''
   if (!draft.value.trim()) {
@@ -38,9 +44,19 @@ watch([() => props.active, draft, role, mode, writerMode, bookId], (_, __, clean
   const controller = new AbortController()
   const timer = setTimeout(async () => {
     try {
-      const result = await api<{ model: string | null; systemPrompt: string }>('/settings/system/preview', 'POST', {
-        role: role.value, mode: mode.value, writerMode: writerMode.value, prompt: draft.value,
+      const result = await api<{
+        model: string | null
+        writerStylePreset?: { id: string; name: string } | null
+        systemPrompt: string
+      }>('/settings/system/preview', 'POST', {
+        role: role.value,
+        mode: mode.value,
+        writerMode: writerMode.value,
+        prompt: draft.value,
         bookId: useStyle.value && bookId.value ? bookId.value : undefined,
+        ...(role.value === 'writer' && writerStyleOverride.value !== '__auto__'
+          ? { writerStylePreset: writerStyleOverride.value }
+          : {}),
       }, { signal: controller.signal })
       if (!controller.signal.aborted) preview.value = result
     } catch (err) {
@@ -94,7 +110,7 @@ async function save(reset = false) {
         <h2 id="preview-title">最终系统提示词预览</h2>
         <span v-if="preview">{{ preview.systemPrompt.length }} 字</span>
       </header>
-      <p>使用当前草稿和已保存的角色设置，不调用模型。{{ preview?.model ? '绑定模型 · ' + preview.model : '未绑定模型时省略模型提示词。' }}</p>
+      <p>使用当前草稿和已保存的角色设置，不调用模型。{{ preview?.model ? '绑定模型 · ' + preview.model : '未绑定模型时省略模型提示词。' }}<template v-if="preview?.writerStylePreset"> · 执笔风格：{{ preview.writerStylePreset.name }}</template></p>
       <div class="filters">
         <label>角色
           <select v-model="role"><option v-for="(name, key) in roleNames" :key="key" :value="key">{{ name }}</option></select>
@@ -110,6 +126,13 @@ async function save(reset = false) {
             <option value="draft">整章起草</option><option value="scene">分场起草</option>
             <option value="local">局部改写</option><option value="chapter">整章修订</option>
             <option value="length">定幅扩精</option><option value="standard">通用执笔</option>
+          </select>
+        </label>
+        <label v-if="role === 'writer' && writerStyles">执笔风格
+          <select v-model="writerStyleOverride">
+            <option value="__auto__">按作品/全局默认</option>
+            <option value="none">不使用预设</option>
+            <option v-for="preset in writerStyles.presets" :key="preset.id" :value="preset.id">{{ preset.name }}</option>
           </select>
         </label>
         <label v-if="useStyle">作品文风

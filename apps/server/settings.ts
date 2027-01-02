@@ -12,6 +12,20 @@ import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { atomic, fail, hash, id, label, migrate, openDb, transaction, uid } from './util.js'
+import {
+  BUILTIN_WRITER_PRESETS,
+  MAX_CUSTOM_WRITER_PRESETS,
+  getBuiltinWriterStyle,
+  isBuiltinWriterStyleId,
+  writerStyleConfigExportSchema,
+  writerStyleFieldsSchema,
+  writerStylePresetInputSchema,
+  type WriterStyleCatalog,
+  type WriterStyleConfigExport,
+  type WriterStyleFields,
+  type WriterStylePreset,
+  type WriterStylePresetInput,
+} from './writer-presets.js'
 
 export const roles = [
   'chief',
@@ -695,6 +709,213 @@ export class Settings {
   }
   setRoleThinking(role: Role, level: ThinkingLevel) {
     this.db.prepare('INSERT OR REPLACE INTO role_thinking VALUES(?,?)').run(role, level)
+  }
+  private writerStyleOverrides(): Record<string, WriterStyleFields> {
+    const raw = this.getPref('writer_style_overrides')
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      const out: Record<string, WriterStyleFields> = {}
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!getBuiltinWriterStyle(k)) continue
+        const res = writerStyleFieldsSchema.safeParse(v)
+        if (res.success) out[k] = res.data
+      }
+      return out
+    } catch {
+      return {}
+    }
+  }
+  private writerStyleCustom(): Array<WriterStyleFields & { id: string }> {
+    const raw = this.getPref('writer_style_custom')
+    if (!raw) return []
+    try {
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return []
+      const res = writerStyleConfigExportSchema.shape.custom.safeParse(parsed)
+      return res.success ? res.data : []
+    } catch {
+      return []
+    }
+  }
+  listWriterStylePresets(): WriterStylePreset[] {
+    const overrides = this.writerStyleOverrides()
+    const builtins: WriterStylePreset[] = BUILTIN_WRITER_PRESETS.map((base) => {
+      const ov = overrides[base.id]
+      if (!ov) return { ...base, customized: false }
+      const changed =
+        ov.name !== base.name ||
+        ov.category !== base.category ||
+        ov.description !== base.description ||
+        ov.prompt !== base.prompt
+      return {
+        id: base.id,
+        name: ov.name,
+        category: ov.category,
+        description: ov.description,
+        prompt: ov.prompt,
+        builtin: true,
+        customized: changed,
+      }
+    })
+    const custom: WriterStylePreset[] = this.writerStyleCustom().map((c) => ({
+      id: c.id,
+      name: c.name,
+      category: c.category,
+      description: c.description,
+      prompt: c.prompt,
+      builtin: false,
+    }))
+    return [...builtins, ...custom]
+  }
+  defaultWriterStylePresetId(): string {
+    const raw = (this.getPref('writer_style_default') ?? '').trim()
+    if (!raw) return ''
+    return this.listWriterStylePresets().some((p) => p.id === raw) ? raw : ''
+  }
+  setDefaultWriterStylePresetId(presetId: string | null): string {
+    const clean = (presetId ?? '').trim()
+    if (!clean) {
+      this.setPref('writer_style_default', '')
+      return ''
+    }
+    if (!this.listWriterStylePresets().some((p) => p.id === clean)) {
+      fail(400, '指定的执笔风格预设不存在')
+    }
+    this.setPref('writer_style_default', clean)
+    return clean
+  }
+  saveWriterStylePreset(rawInput: WriterStylePresetInput): WriterStylePreset {
+    const input = writerStylePresetInputSchema.parse(rawInput)
+    if (input.id && isBuiltinWriterStyleId(input.id)) {
+      const base = getBuiltinWriterStyle(input.id)
+      if (!base) fail(404, '内置执笔风格预设不存在')
+      const overrides = this.writerStyleOverrides()
+      const sameAsDefault =
+        input.name === base.name &&
+        input.category === base.category &&
+        input.description === base.description &&
+        input.prompt === base.prompt
+      if (sameAsDefault) {
+        delete overrides[base.id]
+      } else {
+        overrides[base.id] = {
+          name: input.name,
+          category: input.category,
+          description: input.description,
+          prompt: input.prompt,
+        }
+      }
+      this.setPref('writer_style_overrides', JSON.stringify(overrides))
+      return {
+        id: base.id,
+        name: input.name,
+        category: input.category,
+        description: input.description,
+        prompt: input.prompt,
+        builtin: true,
+        customized: !sameAsDefault,
+      }
+    }
+    const custom = this.writerStyleCustom()
+    if (input.id) {
+      const idx = custom.findIndex((c) => c.id === input.id)
+      if (idx < 0) fail(404, '自定义执笔风格预设不存在')
+      const updated = {
+        id: input.id,
+        name: input.name,
+        category: input.category,
+        description: input.description,
+        prompt: input.prompt,
+      }
+      custom[idx] = updated
+      this.setPref('writer_style_custom', JSON.stringify(custom))
+      return { ...updated, builtin: false }
+    }
+    if (custom.length >= MAX_CUSTOM_WRITER_PRESETS) {
+      fail(400, `最多支持创建 ${MAX_CUSTOM_WRITER_PRESETS} 套自定义执笔风格`)
+    }
+    const created = {
+      id: id(),
+      name: input.name,
+      category: input.category,
+      description: input.description,
+      prompt: input.prompt,
+    }
+    custom.push(created)
+    this.setPref('writer_style_custom', JSON.stringify(custom))
+    return { ...created, builtin: false }
+  }
+  deleteWriterStylePreset(presetId: string): {
+    deleted: boolean
+    resetBuiltin?: boolean
+    preset?: WriterStylePreset
+  } {
+    const clean = presetId.trim()
+    if (isBuiltinWriterStyleId(clean)) {
+      const base = getBuiltinWriterStyle(clean)
+      if (!base) fail(404, '内置执笔风格预设不存在')
+      const overrides = this.writerStyleOverrides()
+      delete overrides[base.id]
+      this.setPref('writer_style_overrides', JSON.stringify(overrides))
+      return { deleted: false, resetBuiltin: true, preset: { ...base, customized: false } }
+    }
+    const custom = this.writerStyleCustom()
+    const next = custom.filter((c) => c.id !== clean)
+    if (next.length === custom.length) fail(404, '自定义执笔风格预设不存在')
+    transaction(this.db, () => {
+      this.setPref('writer_style_custom', JSON.stringify(next))
+      if ((this.getPref('writer_style_default') ?? '').trim() === clean) {
+        this.setPref('writer_style_default', '')
+      }
+    })
+    return { deleted: true }
+  }
+  writerStyleCatalog(): WriterStyleCatalog {
+    return {
+      presets: this.listWriterStylePresets(),
+      defaultId: this.defaultWriterStylePresetId(),
+    }
+  }
+  resolveWriterStylePreset(bookPresetId?: string | null): WriterStylePreset | null {
+    const clean = (bookPresetId ?? '').trim()
+    if (clean === 'none') return null
+    const all = this.listWriterStylePresets()
+    if (clean) {
+      const direct = all.find((p) => p.id === clean)
+      if (direct) return direct
+    }
+    const defId = this.defaultWriterStylePresetId()
+    if (!defId) return null
+    return all.find((p) => p.id === defId) ?? null
+  }
+  exportWriterStyleConfig(): WriterStyleConfigExport {
+    return {
+      defaultId: this.defaultWriterStylePresetId(),
+      overrides: this.writerStyleOverrides(),
+      custom: this.writerStyleCustom(),
+    }
+  }
+  importWriterStyleConfig(raw: WriterStyleConfigExport) {
+    const parsed = writerStyleConfigExportSchema.parse(raw)
+    const overrides: Record<string, WriterStyleFields> = {}
+    for (const [k, v] of Object.entries(parsed.overrides)) {
+      if (getBuiltinWriterStyle(k)) overrides[k] = v
+    }
+    const custom = parsed.custom
+      .filter((c) => !isBuiltinWriterStyleId(c.id))
+      .slice(0, MAX_CUSTOM_WRITER_PRESETS)
+    const validIds = new Set([
+      ...BUILTIN_WRITER_PRESETS.map((p) => p.id),
+      ...custom.map((c) => c.id),
+    ])
+    const defaultId = parsed.defaultId && validIds.has(parsed.defaultId) ? parsed.defaultId : ''
+    transaction(this.db, () => {
+      this.setPref('writer_style_overrides', JSON.stringify(overrides))
+      this.setPref('writer_style_custom', JSON.stringify(custom))
+      this.setPref('writer_style_default', defaultId)
+    })
   }
   list() {
     const externalTakeover = this.externalTakeover()

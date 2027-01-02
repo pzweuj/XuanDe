@@ -35,6 +35,7 @@ import {
   type StyleReferencesMode,
   type DraftMode,
   type WorkflowGraph,
+  type WriterStyleCatalog,
 } from './client'
 import UiIcon from './UiIcon.vue'
 import ActionDialog from './ActionDialog.vue'
@@ -43,6 +44,7 @@ import { closeBrowserGateway } from './browserGateway'
 import { clearConfirmDialogs } from './confirmDialog'
 
 const StyleRefBar = defineAsyncComponent(() => import('./StyleRefBar.vue'))
+const BookWriterStyleCard = defineAsyncComponent(() => import('./BookWriterStyleCard.vue'))
 const Assistant = defineAsyncComponent(() => import('./Assistant.vue'))
 const ChiefChat = defineAsyncComponent(() => import('./ChiefChat.vue'))
 const SelectionToolbar = defineAsyncComponent(() => import('./SelectionToolbar.vue'))
@@ -434,6 +436,9 @@ const settingsEntryTitle = computed(() => {
   return '设置（Agent、模型、MCP、迁移、运行状态）'
 })
 const settingsRole = ref<keyof typeof roleNames | undefined>(currentSettingsRole())
+const settingsFocus = ref<string | undefined>(undefined)
+const writerStyles = ref<WriterStyleCatalog>({ presets: [], defaultId: '' })
+const savingWriterStyle = ref(false)
 function currentSettingsRole(): keyof typeof roleNames | undefined {
   const role = new URLSearchParams(location.search).get('role')
   return role && role in roleNames ? (role as keyof typeof roleNames) : undefined
@@ -741,11 +746,15 @@ async function navigateSettings(
   open: boolean,
   tab: SettingsTab = 'agents',
   role?: keyof typeof roleNames,
+  focus?: string,
 ) {
   if (open) {
     await flushIfNeeded()
     lastSettingsTab.value = tab
+    settingsFocus.value = focus
     if (tab === 'status') markAgentFailuresSeen()
+  } else {
+    settingsFocus.value = undefined
   }
   const qs = new URLSearchParams()
   if (tab !== 'agents') qs.set('section', tab)
@@ -754,6 +763,9 @@ async function navigateSettings(
   changeUrl(open ? '/settings' + suffix : bookPath('manuscript'))
   await syncPage()
   mobilePane.value = '正文'
+}
+function openWriterStyleLibrary() {
+  void navigateSettings(true, 'agents', 'writer', 'writer-styles')
 }
 async function toggleSettingsHub() {
   if (settingsPage.value) {
@@ -1274,7 +1286,7 @@ async function init() {
   const hintChapter = safeIdRe.test(rawHintChapter) ? rawHintChapter : ''
 
   const booksPromise = api<BookSummary[]>('/books')
-  const settingsPromise = api<{ models?: unknown[]; modelReady?: boolean }>('/settings').catch(() => null)
+  const settingsPromise = api<{ models?: unknown[]; modelReady?: boolean; writerStyles?: WriterStyleCatalog }>('/settings').catch(() => null)
   const bookPromise =
     hintBook && !isSettings && view !== 'bookshelf'
       ? api<Book>('/books/' + encodeURIComponent(hintBook)).catch(() => null)
@@ -1289,6 +1301,7 @@ async function init() {
   void settingsPromise.then((s) => {
     if (s) {
       modelReady.value = Boolean(s.modelReady ?? (Array.isArray(s.models) && s.models.length > 0))
+      if (s.writerStyles) writerStyles.value = s.writerStyles
     }
   })
   const target = resolveTargetBook(books.value, query.get('book'))
@@ -2554,6 +2567,34 @@ async function discardPendingRevision(targetGraph?: WorkflowGraph | null) {
     caught(e)
   } finally {
     discardingRevision.value = false
+  }
+}
+
+async function saveBookWriterStyle(presetId: string) {
+  if (!book.value || bookLocked.value || savingWriterStyle.value) return
+  savingWriterStyle.value = true
+  try {
+    const res = await api<{ writerStylePreset: string; meta: Book['meta'] }>(
+      `/books/${book.value.id}/writer-style`,
+      'PUT',
+      { writerStylePreset: presetId },
+    )
+    if (book.value) {
+      book.value.meta = { ...book.value.meta, ...res.meta, writerStylePreset: res.writerStylePreset }
+    }
+    if (res.writerStylePreset === 'none') {
+      notice('已为本书关闭执笔风格预设')
+    } else if (!res.writerStylePreset) {
+      const def = writerStyles.value.presets.find((p) => p.id === writerStyles.value.defaultId)
+      notice(def ? `已切换为跟随全局默认（${def.name}）` : '已切换为跟随全局默认（无预设）')
+    } else {
+      const preset = writerStyles.value.presets.find((p) => p.id === res.writerStylePreset)
+      notice(`已切换执笔风格：${preset?.name ?? res.writerStylePreset}`)
+    }
+  } catch (e) {
+    caught(e)
+  } finally {
+    savingWriterStyle.value = false
   }
 }
 
@@ -3875,6 +3916,7 @@ function archiveRange() {
         v-if="settingsPage"
         :tab="settingsTab"
         :initial-role="settingsRole"
+        :initial-focus="settingsFocus"
         :model-ready="modelReady"
         :agent-active-count="agentActiveCount"
         :agent-running-count="agentRunningCount"
@@ -3886,6 +3928,7 @@ function archiveRange() {
         :debug-target="debugTarget"
         @notice="notice"
         @changed="modelReady = $event"
+        @writer-styles-changed="writerStyles = $event"
         @imported="handleMigrationImported"
         @switch-tab="navigateSettings(true, $event)"
         @jump-agent="jumpFromAgent"
@@ -3900,6 +3943,7 @@ function archiveRange() {
         :current="activeChapterSummary"
         :model-ready="modelReady"
         :locking="lockingBookId === book.id"
+        :writer-styles="writerStyles"
         @chapter="selectChapter"
         @create="nameItem('新建章节')"
         @import="showPage('导入手稿')"
@@ -4973,6 +5017,16 @@ function archiveRange() {
             />
 
             <div v-else class="notes-editor">
+              <BookWriterStyleCard
+                v-if="noteTab === 'style' && book"
+                :book-id="book.id"
+                :value="book.meta?.writerStylePreset ?? ''"
+                :catalog="writerStyles"
+                :readonly="bookLocked"
+                :saving="savingWriterStyle"
+                @change="saveBookWriterStyle"
+                @manage="openWriterStyleLibrary"
+              />
               <label :for="'book-note-' + noteTab">{{ noteLabels[noteTab as keyof Notes] }}</label>
               <textarea
                 :id="'book-note-' + noteTab"

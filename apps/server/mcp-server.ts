@@ -24,6 +24,7 @@ import { systemText } from './runtime-pi.js'
 import { collectBookSecrets, sanitizeWriterPayload } from './sanitizer.js'
 import type { WorkflowScheduler } from './scheduler.js'
 import { externalTakeoverModes, roles, type Role, type Settings } from './settings.js'
+import { bookWriterStylePresetSchema } from './writer-presets.js'
 import type { Book, Library } from './storage.js'
 import {
   annotationStatuses,
@@ -209,6 +210,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           targetWords: { type: 'number', description: '全书目标字数' },
           chapterTargetWords: { type: 'number', description: '单章基准字数（0 表示不限，或 200-50000）' },
           chapterWordTolerance: { type: 'number', description: '单章字数容差百分比（5-50）' },
+          writerStylePreset: { type: 'string', description: '可选：本书执笔风格预设 ID（传空串跟随全局默认，传 none 显式关闭，传预设 ID 如 builtin:xianxia）' },
           locked: { type: 'boolean', description: '设置或解除作品只读锁定' },
         },
         required: ['bookId'],
@@ -221,9 +223,21 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           args.genre !== undefined ||
           args.targetWords !== undefined ||
           args.chapterTargetWords !== undefined ||
-          args.chapterWordTolerance !== undefined
+          args.chapterWordTolerance !== undefined ||
+          args.writerStylePreset !== undefined
         const onlyUnlock = args.locked === false && !hasOtherField
         if (!onlyUnlock && (hasOtherField || args.locked !== true)) assertUnlocked(b)
+        const writerStylePreset =
+          args.writerStylePreset !== undefined
+            ? bookWriterStylePresetSchema.parse(args.writerStylePreset)
+            : undefined
+        if (
+          writerStylePreset &&
+          writerStylePreset !== 'none' &&
+          !settings.listWriterStylePresets().some((p) => p.id === writerStylePreset)
+        ) {
+          fail(400, '指定的执笔风格预设不存在')
+        }
         if (args.title !== undefined) b.rename(label.parse(args.title))
         const meta = b.saveBookMeta({
           synopsis: typeof args.synopsis === 'string' ? args.synopsis : undefined,
@@ -235,6 +249,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             typeof args.chapterWordTolerance === 'number'
               ? Math.round(args.chapterWordTolerance)
               : undefined,
+          writerStylePreset,
           locked: typeof args.locked === 'boolean' ? args.locked : undefined,
         })
         return { id: b.bookId, title: b.title, meta }
@@ -725,6 +740,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
               b.style(),
               resolveWriterRolePrompt(settings.rolePrompt('writer'), 'scene'),
               settings.systemPrompt(),
+              settings.resolveWriterStylePreset(b.bookMeta().writerStylePreset),
             ),
           }
         }
@@ -812,7 +828,18 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           role === 'writer'
             ? resolveWriterRolePrompt(settings.rolePrompt('writer'), writerMode)
             : settings.rolePrompt(role)
-        const systemPrompt = systemText(role, cfg, style, baseRolePrompt, settings.systemPrompt())
+        const activeWriterStyle =
+          role === 'writer'
+            ? settings.resolveWriterStylePreset(b?.bookMeta().writerStylePreset)
+            : null
+        const systemPrompt = systemText(
+          role,
+          cfg,
+          style,
+          baseRolePrompt,
+          settings.systemPrompt(),
+          activeWriterStyle,
+        )
         const thinkingLevel = settings.roleThinking(role)
 
         const isolationPolicy =
@@ -1068,6 +1095,9 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           thinkingLevel,
           isolationPolicy,
           subagentGuidance: subagentGuidanceByRole[role],
+          ...(activeWriterStyle
+            ? { writerStylePreset: { id: activeWriterStyle.id, name: activeWriterStyle.name } }
+            : {}),
           systemPrompt,
           payload,
           ...(sanitizer ? { sanitizer } : {}),

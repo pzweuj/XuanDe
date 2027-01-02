@@ -319,6 +319,19 @@ export interface VolumeMeta {
   summary: string
   position: number
 }
+export interface WriterStylePreset {
+  id: string
+  name: string
+  category: string
+  description: string
+  prompt: string
+  builtin: boolean
+  customized?: boolean
+}
+export interface WriterStyleCatalog {
+  presets: WriterStylePreset[]
+  defaultId: string
+}
 export interface BookMeta {
   synopsis: string
   genre: string
@@ -329,6 +342,7 @@ export interface BookMeta {
   lastChapterId?: string
   lastChapterAt?: number
   styleReferences?: StyleReference[]
+  writerStylePreset?: string
 }
 export interface WordBudget {
   target: number
