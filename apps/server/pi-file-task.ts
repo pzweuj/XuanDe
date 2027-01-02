@@ -47,8 +47,12 @@ export async function runFileTask<T = string>(
     if (resultSchema) {
       const schema = z.toJSONSchema(resultSchema, {
         io: 'input',
-        // Server-generated IDs and defaults must not become examples for the model.
-        override: ({ jsonSchema }) => { delete jsonSchema.default },
+        // Server-generated IDs, defaults, and verbose length facets bloat tool schemas without helping output quality.
+        override: ({ jsonSchema }) => {
+          delete jsonSchema.default
+          delete jsonSchema.maxLength
+          delete jsonSchema.maxItems
+        },
       })
       delete schema.$schema
       contentSchema = { anyOf: [schema, stringSchema] }
@@ -157,7 +161,7 @@ export async function runFileTask<T = string>(
       })
     }
     const prompt = filePrompt(system, !!options.validate, !!options.readPlan)
-    const res = await runAgent(config, prompt, `请读取 input.json（${input.length} 字符）并完成文件任务。`, signal, {
+    const res = await runAgent(config, prompt, '请读取 input.json 并完成文件任务。', signal, {
       ...options, fileTask: true, tools, historyMessages: undefined, delta: undefined,
       validate: undefined, maxTurns: (options.maxTurns ?? 6) + 4,
       needsInputRead: () => !read,

@@ -1753,3 +1753,245 @@ defineExpose({ paneEl, scrollToOffset, syncGeometry, getScrollTop, setScrollTop 
     </div>
   </div>
 </template>
+
+<style>
+/* Custom Touch/Mouse Review-Select Mode (Zero Native OS Callout) */
+.review-select-shell {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.review-select-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--info-border);
+  background: var(--info-soft-bg);
+  color: var(--info-ink);
+  font-size: 12px;
+  flex: none;
+}
+.review-select-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.review-select-tip .ui-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.review-tip-mobile {
+  display: none;
+}
+.review-select-banner-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.review-select-pane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  cursor: text;
+}
+.review-select-pane.is-dragging {
+  cursor: grabbing;
+  touch-action: none;
+}
+.review-select-pane.is-dragging .review-sel-handle {
+  pointer-events: none;
+}
+.review-select-pane.is-dragging .review-select-content span {
+  transition: none;
+}
+.review-select-content {
+  padding: 0 8px 36px 0;
+  font-family: 'STIX Two Text', 'Songti SC', 'SimSun', serif;
+  line-height: 2;
+  letter-spacing: 0.025em;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.review-select-content span[data-seg-start] {
+  border-radius: 3px;
+  transition: background-color 0.12s ease;
+}
+.review-select-content .hl-continuity {
+  background-color: rgba(245, 158, 11, 0.2);
+  box-shadow: inset 0 -2px 0 rgba(217, 119, 6, 0.85);
+}
+.review-select-content .hl-continuity.is-active {
+  background-color: rgba(245, 158, 11, 0.36);
+  box-shadow: inset 0 -2.5px 0 rgba(180, 83, 9, 0.95);
+}
+.review-select-content .hl-editor {
+  background-color: rgba(139, 92, 246, 0.18);
+  box-shadow: inset 0 -2px 0 rgba(124, 58, 237, 0.82);
+}
+.review-select-content .hl-editor.is-active {
+  background-color: rgba(139, 92, 246, 0.34);
+  box-shadow: inset 0 -2.5px 0 rgba(109, 40, 217, 0.95);
+}
+.review-select-content .hl-author {
+  background-color: rgba(14, 165, 233, 0.2);
+  box-shadow: inset 0 -2px 0 rgba(2, 132, 199, 0.86);
+}
+.review-select-content .hl-author.is-active {
+  background-color: rgba(14, 165, 233, 0.36);
+  box-shadow: inset 0 -2.5px 0 rgba(3, 105, 161, 0.95);
+}
+.review-select-content .review-sel-mark {
+  background-color: rgba(36, 75, 102, 0.24) !important;
+  color: inherit;
+  border-radius: 2px;
+}
+.editor[data-paper-theme='sepia'] .review-select-content .review-sel-mark {
+  background-color: rgba(138, 90, 20, 0.26) !important;
+}
+.editor[data-paper-theme='night'] .review-select-banner {
+  background: rgba(74, 134, 179, 0.16);
+  border-color: rgba(115, 172, 209, 0.38);
+  color: #a9d0ea;
+}
+.editor[data-paper-theme='night'] .review-select-banner button {
+  background: #25282d;
+  border-color: #363b42;
+  color: #dcdad3;
+}
+.editor[data-paper-theme='night'] .review-select-content {
+  color: #e6e3db;
+}
+.editor[data-paper-theme='night'] .review-select-content .hl-continuity {
+  background-color: rgba(245, 158, 11, 0.26);
+  box-shadow: inset 0 -2px 0 rgba(251, 191, 36, 0.9);
+}
+.editor[data-paper-theme='night'] .review-select-content .hl-editor {
+  background-color: rgba(167, 139, 250, 0.24);
+  box-shadow: inset 0 -2px 0 rgba(196, 181, 253, 0.9);
+}
+.editor[data-paper-theme='night'] .review-select-content .hl-author {
+  background-color: rgba(56, 189, 248, 0.24);
+  box-shadow: inset 0 -2px 0 rgba(125, 211, 252, 0.92);
+}
+.editor[data-paper-theme='night'] .review-select-content .review-sel-mark {
+  background-color: rgba(96, 165, 250, 0.48) !important;
+  color: #ffffff;
+}
+
+/* Draggable Start/End Handles */
+.review-sel-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 6;
+  width: 32px;
+  margin-left: -16px;
+  touch-action: none;
+  cursor: ew-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  will-change: transform;
+}
+.review-sel-handle::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2.5px;
+  margin-left: -1.25px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.review-handle-pin {
+  position: absolute;
+  left: 50%;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--sheet);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  touch-action: none;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+.review-handle-pin::after {
+  content: '';
+  position: absolute;
+  inset: -14px;
+  border-radius: 999px;
+  touch-action: none;
+}
+.review-sel-handle-start .review-handle-pin {
+  top: -11px;
+}
+.review-sel-handle-start.pin-compact .review-handle-pin {
+  top: -3px;
+}
+.review-sel-handle-end .review-handle-pin {
+  bottom: -11px;
+}
+.review-sel-handle.is-active-handle .review-handle-pin {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 6px rgba(36, 75, 102, 0.2), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+.editor[data-paper-theme='night'] .review-sel-handle::before,
+.editor[data-paper-theme='night'] .review-handle-pin {
+  background: #60a5fa;
+}
+.editor[data-paper-theme='night'] .review-handle-pin {
+  border-color: #1b1d20;
+}
+.editor[data-paper-theme='night'] .review-sel-handle.is-active-handle .review-handle-pin {
+  box-shadow: 0 0 0 6px rgba(96, 165, 250, 0.28), 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+@media (max-width: 850px), (pointer: coarse) {
+  .review-sel-handle {
+    width: 44px;
+    margin-left: -22px;
+  }
+  .review-handle-pin {
+    width: 18px;
+    height: 18px;
+    margin-left: -9px;
+  }
+  .review-handle-pin::after {
+    inset: -16px;
+  }
+  .review-sel-handle-start .review-handle-pin {
+    top: -14px;
+  }
+  .review-sel-handle-start.pin-compact .review-handle-pin {
+    top: -2px;
+  }
+  .review-sel-handle-end .review-handle-pin {
+    bottom: -14px;
+  }
+}
+</style>

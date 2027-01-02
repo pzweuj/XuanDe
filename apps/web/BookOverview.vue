@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, computeWordBudget, exportMigrationZip, states, type Book, type Chapter } from './client'
+import { api, computeWordBudget, states, type Book, type Chapter } from './client'
+import { exportMigrationZip } from './migrationApi'
 import UiIcon, { type IconName } from './UiIcon.vue'
 import { confirmAction } from './confirmDialog'
 
@@ -366,7 +367,7 @@ async function removeBook() {
               <a
                 class="export-menu-item"
                 role="menuitem"
-                :href="`/api/books/${book.id}/export?format=md`"
+                :href="`/api/books/${encodeURIComponent(book.id)}/export?format=md`"
                 download
                 @click="exportMenuOpen = false"
               >
@@ -376,7 +377,7 @@ async function removeBook() {
               <a
                 class="export-menu-item"
                 role="menuitem"
-                :href="`/api/books/${book.id}/export?format=txt`"
+                :href="`/api/books/${encodeURIComponent(book.id)}/export?format=txt`"
                 download
                 @click="exportMenuOpen = false"
               >

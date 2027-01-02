@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   roleNames,
@@ -11,7 +11,8 @@ import {
   type WorkflowNode,
 } from './client'
 import UiIcon from './UiIcon.vue'
-import RetryModelDialog from './RetryModelDialog.vue'
+
+const RetryModelDialog = defineAsyncComponent(() => import('./RetryModelDialog.vue'))
 
 const props = defineProps<{
   bookId: string

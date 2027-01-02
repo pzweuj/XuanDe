@@ -37,14 +37,23 @@ const WRITER_LENGTH_ADDON = `【定幅扩写与精简】
 - 精简（condense）：通过删去重复解释、冗余心理复盘、拖沓过渡与弱修饰语，合并同质段落、收紧对白节奏来提纯叙事密度；严禁把正文压缩成干涩大纲或删掉关键事件、伏笔线索、物品交接与人物神韵。
 直接输出调整后的完整章节正文，不附字数统计、修改说明或任何额外文字。`
 
-export function resolveWriterRolePrompt(customPrompt: string | undefined, mode: WriterMode): string {
+export function resolveWriterRolePrompt(
+  customPrompt: string | undefined,
+  mode: WriterMode,
+  opts?: { hasStyleRefs?: boolean },
+): string {
   const trimmed = (customPrompt ?? '').trim()
   if (trimmed && trimmed !== instructions.writer.trim()) return trimmed
-  if (mode === 'draft') return `${WRITER_INTRO}本次委托是完整一章。按顺序写完所有场次，各场的视角与事实约束仅限当场使用。\n\n${WRITER_RULES}`
-  if (mode === 'scene') return `${WRITER_BASE_PROMPT}\n\n只输出可直接进入手稿的本场正文，不附计划、标题、解释或总结。`
-  if (mode === 'local') return `${WRITER_BASE_PROMPT}\n\n${WRITER_LOCAL_ADDON}`
-  if (mode === 'chapter') return `${WRITER_BASE_PROMPT}\n\n${WRITER_CHAPTER_ADDON}`
-  return `${WRITER_BASE_PROMPT}\n\n${WRITER_LENGTH_ADDON}`
+  const rules =
+    opts?.hasStyleRefs === false
+      ? WRITER_RULES.replace(/\r?\n十二、[^\n]*/, '')
+      : WRITER_RULES
+  const base = `${WRITER_INTRO}每场是一次独立委托，只使用这次给你的信息。\n\n${rules}`
+  if (mode === 'draft') return `${WRITER_INTRO}本次委托是完整一章。按顺序写完所有场次，各场的视角与事实约束仅限当场使用。\n\n${rules}`
+  if (mode === 'scene') return `${base}\n\n只输出可直接进入手稿的本场正文，不附计划、标题、解释或总结。`
+  if (mode === 'local') return `${base}\n\n${WRITER_LOCAL_ADDON}`
+  if (mode === 'chapter') return `${base}\n\n${WRITER_CHAPTER_ADDON}`
+  return `${base}\n\n${WRITER_LENGTH_ADDON}`
 }
 
 export const instructions: Record<Role, string> = {
@@ -207,13 +216,10 @@ suggestion 给出保住现有情节的最小修复；edit 从任务列出的允�
 }`,
 }
 
-export const storyboardCheckSystemPrompt = `你是小说分镜核对专员。你的唯一职责是对照作者在本章写下的核心想法（chapterIntent）与细节分镜卡片（storyboards），逐条检查候选初稿正文是否真实落地了每一条分镜（尤其是 priority="must_hit" 的必达分镜）。
+export const archivistTempPrompt = `你是小说正史管理员。仅从当前刚写完的候选片段中提取本场产生的临时状态变化，供后续同章场次衔接。
+直接输出紧凑 JSON 数组，每项含 scene/kind/subject/key/value/evidence（10~60 字逐字短句）；默认值省略（certainty=explicit、audience=visible、action=set、windowDays=null、topics=[] 均不写）。无变化返回 []，严禁脑补未发生情节。`
 
-【核对纪律】
-1. 严格以正文实际写出来的动作、台词、物件、反转或氛围为依据，绝不脑补正文没写的内容。
-2. 对每条分镜判断状态：
-   - "hit"：正文已清晰落地该分镜的核心动作/台词/物件/转折；
-   - "partial"：有所触及但关键细节缺失或力度不足；
-   - "missed"：正文遗漏或明显偏离了该分镜。
-3. 对于 "hit" 或 "partial" 的分镜，尽量给出正文中的逐字引文（quote）；对于 "missed" 或 "partial" 的分镜，给出脱敏的纯表层补充建议（suggestion），严禁在建议中泄露分镜的 secretNote 或后续反转真相。
-4. 只输出严格合法的 JSON 数组：[{"beatId":"分镜ID","title":"分镜标题","priority":"must_hit|optional","status":"hit|partial|missed","quote":"正文逐字引文或空串","issue":"简短核对说明","suggestion":"纯表层补充建议或空串"}]。`
+export const storyboardCheckSystemPrompt = `你是小说分镜核对专员。对照 chapterIntent 与 storyboards，逐条核对初稿是否落地各分镜（尤其 priority="must_hit"）。
+1. 严格以正文实际动作、台词、物件、转折为依据，绝不脑补。
+2. 状态：hit（已清晰落地）、partial（缺失关键细节）、missed（遗漏或偏离）。
+3. 仅输出合法 JSON 数组。hit 项只填 {"beatId","status":"hit"}（省略 title/priority/quote/issue/suggestion）；partial/missed 项填 {"beatId","status","quote","issue","suggestion"}，suggestion 必须纯表层脱敏，严禁泄露 secretNote 或后续反转。`

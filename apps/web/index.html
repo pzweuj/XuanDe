@@ -13,23 +13,7 @@
     <link rel="apple-touch-icon" href="/xuande-icon.png" sizes="180x180" />
     <meta name="theme-color" content="#ede9e0" />
     <title>XuanDe</title>
-    <script>
-      ;(function () {
-        try {
-          var t = localStorage.getItem('xuande.colorTheme')
-          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-            t = 'dark'
-          }
-          if (t === 'dark') {
-            document.documentElement.dataset.theme = 'dark'
-            var m = document.querySelector('meta[name="theme-color"]')
-            if (m) m.setAttribute('content', '#14161a')
-          } else {
-            document.documentElement.dataset.theme = 'light'
-          }
-        } catch (e) {}
-      })()
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="app"></div>

@@ -155,6 +155,7 @@ const sharedBuildOptions = {
   format: 'esm',
   bundle: true,
   minify: true,
+  charset: 'utf8',
   legalComments: 'eof',
   define: {
     __XUANDE_APP_VERSION__: JSON.stringify(rootPkg.version),
@@ -165,19 +166,62 @@ const sharedBuildOptions = {
   },
 }
 
-// 1. Standalone Pi runtime bundle (still used by dist/server/app.js in local browser tests).
-await build({
-  ...sharedBuildOptions,
-  entryPoints: ['apps/server/runtime-pi.ts'],
-  outfile: 'dist/server/runtime-pi.js',
-})
+const openaiLitePath = path.resolve('apps/server/openai-lite.ts')
+const xuandeSlimPlugin = {
+  name: 'xuande-slim',
+  setup(build) {
+    build.onResolve({ filter: /^openai$/ }, () => ({ path: openaiLitePath }))
+    build.onResolve({ filter: /^@fastify\/ajv-compiler$/ }, () => ({
+      path: 'ajv-compiler',
+      namespace: 'xuande-stub',
+    }))
+    build.onResolve({ filter: /^@fastify\/fast-json-stringify-compiler$/ }, () => ({
+      path: 'fjs-compiler',
+      namespace: 'xuande-stub',
+    }))
+    build.onResolve({ filter: /^light-my-request$/ }, () => ({
+      path: 'light-my-request',
+      namespace: 'xuande-stub',
+    }))
+    build.onResolve({ filter: /logger-pino\.js$/ }, () => ({
+      path: 'logger-pino',
+      namespace: 'xuande-stub',
+    }))
+    build.onResolve({ filter: /locales[\\/]index\.js$/ }, (args) =>
+      /zod/i.test(args.importer) ? { path: 'zod-locales', namespace: 'xuande-stub' } : null,
+    )
+    build.onLoad({ filter: /.*/, namespace: 'xuande-stub' }, (args) => {
+      if (args.path === 'ajv-compiler') {
+        return { contents: 'module.exports = () => () => () => true', loader: 'js' }
+      }
+      if (args.path === 'fjs-compiler') {
+        return { contents: 'module.exports = () => () => JSON.stringify', loader: 'js' }
+      }
+      if (args.path === 'light-my-request') {
+        return {
+          contents: "module.exports = () => { throw new Error('inject unavailable in production bundle') }",
+          loader: 'js',
+        }
+      }
+      if (args.path === 'logger-pino') {
+        return {
+          contents: "module.exports = { createPinoLogger: () => { throw new Error('pino disabled') }, serializers: {} }",
+          loader: 'js',
+        }
+      }
+      return { contents: 'export {}', loader: 'js' }
+    })
+  },
+}
 
-// 2. Full self-contained server bundle for zero-node_modules production runtime.
+// Full self-contained server bundle for zero-node_modules production runtime.
+// (Local browser tests load tsc-emitted dist/server/runtime-pi.js directly.)
 const mainResult = await build({
   ...sharedBuildOptions,
   entryPoints: ['apps/server/main.ts'],
   outfile: 'dist/server/main.js',
   metafile: true,
+  plugins: [xuandeSlimPlugin],
 })
 
 writeThirdPartyLicenses(mainResult.metafile)

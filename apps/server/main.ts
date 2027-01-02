@@ -24,6 +24,7 @@ const password = process.env.XUANDE_PASSWORD_FILE
   ? readFileSync(process.env.XUANDE_PASSWORD_FILE, 'utf8').trimEnd()
   : process.env.XUANDE_PASSWORD
 const { app } = await buildApp(resolve(process.env.DATA_DIR ?? 'data'), password)
+delete process.env.XUANDE_PASSWORD
 const address = await app.listen({
   host: process.env.HOST ?? '0.0.0.0',
   port: Number(process.env.PORT ?? 3000),

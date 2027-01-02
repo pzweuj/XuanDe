@@ -37,15 +37,17 @@ import {
   type WorkflowGraph,
 } from './client'
 import UiIcon from './UiIcon.vue'
-import StyleRefBar from './StyleRefBar.vue'
-import Assistant from './Assistant.vue'
-import ChiefChat from './ChiefChat.vue'
-import SelectionToolbar from './SelectionToolbar.vue'
-import AgentNotificationToast from './AgentNotificationToast.vue'
 import ActionDialog from './ActionDialog.vue'
 import ConfirmDialogHost from './ConfirmDialogHost.vue'
-import WorkflowTraceCard from './WorkflowTraceCard.vue'
+import { closeBrowserGateway } from './browserGateway'
 import { clearConfirmDialogs } from './confirmDialog'
+
+const StyleRefBar = defineAsyncComponent(() => import('./StyleRefBar.vue'))
+const Assistant = defineAsyncComponent(() => import('./Assistant.vue'))
+const ChiefChat = defineAsyncComponent(() => import('./ChiefChat.vue'))
+const SelectionToolbar = defineAsyncComponent(() => import('./SelectionToolbar.vue'))
+const AgentNotificationToast = defineAsyncComponent(() => import('./AgentNotificationToast.vue'))
+const WorkflowTraceCard = defineAsyncComponent(() => import('./WorkflowTraceCard.vue'))
 import {
   clearAllNotifications,
   dispatchTaskNotification,
@@ -246,7 +248,7 @@ function toggleColorTheme() {
   } else {
     if (paperTheme.value === 'paper' || paperTheme.value === 'sepia') {
       lastLightPaperTheme.value = paperTheme.value
-      localStorage.setItem('xuande.lastLightPaperTheme', paperTheme.value)
+      safeSetItem('xuande.lastLightPaperTheme', paperTheme.value)
     }
     colorTheme.value = 'dark'
     paperTheme.value = 'night'
@@ -256,19 +258,19 @@ function toggleColorTheme() {
 watch(
   colorTheme,
   (v) => {
-    localStorage.setItem('xuande.colorTheme', v)
+    safeSetItem('xuande.colorTheme', v)
     applyColorTheme(v)
   },
   { immediate: true },
 )
 watch(paperTheme, (v) => {
-  localStorage.setItem('xuande.theme', v)
+  safeSetItem('xuande.theme', v)
   if (v === 'paper' || v === 'sepia') {
     lastLightPaperTheme.value = v
-    localStorage.setItem('xuande.lastLightPaperTheme', v)
+    safeSetItem('xuande.lastLightPaperTheme', v)
   }
 })
-watch(fontSize, (v) => localStorage.setItem('xuande.fontSize', String(v)))
+watch(fontSize, (v) => safeSetItem('xuande.fontSize', String(v)))
 
 const currentWordCount = computed(() => countWords(text.value))
 const currentWordBudget = computed(() =>
@@ -334,7 +336,7 @@ const settingsLinks = [
 ] as const
 
 const agentSummary = ref<AgentRuntimeSummary | null>(null)
-const seenFailureAt = ref<number>(Number(localStorage.getItem('xuande.agentsSeenFailureAt') || 0))
+const seenFailureAt = ref<number>(Number(safeGetItem('xuande.agentsSeenFailureAt') || 0))
 let stopAgentSummaryStream: (() => void) | null = null
 
 const agentActiveCount = computed(() => agentSummary.value?.activeCount ?? 0)
@@ -363,7 +365,7 @@ function markAgentFailuresSeen(at = Date.now()) {
   const target = Math.max(at, agentSummary.value?.latestFailureAt ?? 0)
   if (target > seenFailureAt.value) {
     seenFailureAt.value = target
-    localStorage.setItem('xuande.agentsSeenFailureAt', String(target))
+    safeSetItem('xuande.agentsSeenFailureAt', String(target))
   }
 }
 
@@ -437,15 +439,15 @@ function currentSettingsRole(): keyof typeof roleNames | undefined {
   return role && role in roleNames ? (role as keyof typeof roleNames) : undefined
 }
 const sidebarOpen = ref(false)
-const desktopNavCollapsed = ref(localStorage.getItem('xuande.desktopNavCollapsed') === '1')
+const desktopNavCollapsed = ref(safeGetItem('xuande.desktopNavCollapsed') === '1')
 function toggleDesktopNav() {
   desktopNavCollapsed.value = !desktopNavCollapsed.value
-  localStorage.setItem('xuande.desktopNavCollapsed', desktopNavCollapsed.value ? '1' : '0')
+  safeSetItem('xuande.desktopNavCollapsed', desktopNavCollapsed.value ? '1' : '0')
 }
 const bookContentsRef = ref<HTMLElement | null>(null)
 const assistantVisible = ref(safeGetItem('xuande.assistantVisible') === '1')
 watch(assistantVisible, (v) => safeSetItem('xuande.assistantVisible', v ? '1' : '0'))
-const assistantWidth = ref<number>(Number(localStorage.getItem('xuande.assistantWidth') || 0))
+const assistantWidth = ref<number>(Number(safeGetItem('xuande.assistantWidth') || 0))
 const editorSelection = ref<{ start: number; text: string }>({ start: 0, text: '' })
 const selectionPos = ref<SelectionPosition | null>(null)
 const modelReady = ref(true)
@@ -522,12 +524,12 @@ const layoutStyle = computed(() =>
 function setAssistantWidth(width: number) {
   const clamped = Math.max(290, Math.min(580, Math.round(width)))
   assistantWidth.value = clamped
-  localStorage.setItem('xuande.assistantWidth', String(clamped))
+  safeSetItem('xuande.assistantWidth', String(clamped))
 }
 
 function resetAssistantWidth() {
   assistantWidth.value = 0
-  localStorage.removeItem('xuande.assistantWidth')
+  safeRemoveItem('xuande.assistantWidth')
 }
 
 function closeMobileDrawer() {
@@ -937,14 +939,14 @@ let activeSyncSeq = 0
 
 function recordSeenServerActivity(at?: number) {
   if (!at || !Number.isFinite(at) || at <= 0) return
-  const prev = Number(localStorage.getItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
-  if (at > prev) localStorage.setItem(LAST_SERVER_ACTIVITY_KEY, String(at))
+  const prev = Number(safeGetItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
+  if (at > prev) safeSetItem(LAST_SERVER_ACTIVITY_KEY, String(at))
 }
 
 function syncLocalChapterFromBook(b: Book) {
   const serverId = b.meta?.lastChapterId
   if (serverId && b.chapters.some((c) => c.id === serverId)) {
-    localStorage.setItem('xuande.chapter.' + b.id, serverId)
+    safeSetItem('xuande.chapter.' + b.id, serverId)
   }
   recordSeenServerActivity(b.meta?.lastChapterAt)
 }
@@ -960,7 +962,7 @@ function resolveActiveChapter(b: Book | undefined, explicitId?: string): Chapter
     const hit = b.chapters.find((c) => c.id === serverId)
     if (hit) return hit
   }
-  const localId = localStorage.getItem('xuande.chapter.' + b.id)
+  const localId = safeGetItem('xuande.chapter.' + b.id)
   if (localId) {
     const hit = b.chapters.find((c) => c.id === localId)
     if (hit) return hit
@@ -974,7 +976,7 @@ function resolveTargetBook(list: BookSummary[], queryBook: string | null): BookS
     const hit = list.find((b) => b.id === queryBook)
     if (hit) return hit
   }
-  const seenAt = Number(localStorage.getItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
+  const seenAt = Number(safeGetItem(LAST_SERVER_ACTIVITY_KEY) || 0) || 0
   let latest: BookSummary | undefined
   for (const b of list) {
     const at = b.lastChapterAt ?? 0
@@ -983,7 +985,7 @@ function resolveTargetBook(list: BookSummary[], queryBook: string | null): BookS
   if (latest && (latest.lastChapterAt ?? 0) > seenAt) {
     return latest
   }
-  return list.find((b) => b.id === localStorage.getItem('xuande.book')) ?? list[0]
+  return list.find((b) => b.id === safeGetItem('xuande.book')) ?? list[0]
 }
 
 function syncActiveChapter(bookId: string, chapterId: string) {
@@ -1264,19 +1266,22 @@ async function init() {
   const isSettings = location.pathname === '/settings'
   const view = query.get('view')
   const needsManuscript = !isSettings && view === 'manuscript'
-  const hintBook = query.get('book') || localStorage.getItem('xuande.book') || ''
-  const hintChapter =
-    query.get('chapter') || (hintBook ? localStorage.getItem('xuande.chapter.' + hintBook) || '' : '')
+  const safeIdRe = /^[A-Za-z0-9_-]{1,80}$/
+  const rawHintBook = query.get('book') || safeGetItem('xuande.book') || ''
+  const hintBook = safeIdRe.test(rawHintBook) ? rawHintBook : ''
+  const rawHintChapter =
+    query.get('chapter') || (hintBook ? safeGetItem('xuande.chapter.' + hintBook) || '' : '')
+  const hintChapter = safeIdRe.test(rawHintChapter) ? rawHintChapter : ''
 
   const booksPromise = api<BookSummary[]>('/books')
   const settingsPromise = api<{ models?: unknown[]; modelReady?: boolean }>('/settings').catch(() => null)
   const bookPromise =
     hintBook && !isSettings && view !== 'bookshelf'
-      ? api<Book>('/books/' + hintBook).catch(() => null)
+      ? api<Book>('/books/' + encodeURIComponent(hintBook)).catch(() => null)
       : Promise.resolve(null)
   const chapterPromise =
     hintBook && hintChapter && needsManuscript
-      ? api<Detail>('/books/' + hintBook + '/chapters/' + hintChapter).catch(() => null)
+      ? api<Detail>('/books/' + encodeURIComponent(hintBook) + '/chapters/' + encodeURIComponent(hintChapter)).catch(() => null)
       : Promise.resolve(null)
 
   books.value = await booksPromise
@@ -1295,7 +1300,7 @@ async function init() {
       book.value = prefetchedBook
       lastBookFetchAt = Date.now()
       selectedBook.value = target.id
-      localStorage.setItem('xuande.book', target.id)
+      safeSetItem('xuande.book', target.id)
       syncLocalChapterFromBook(prefetchedBook)
       detail.value = undefined
       text.value = ''
@@ -1306,7 +1311,7 @@ async function init() {
         const first = resolveActiveChapter(prefetchedBook, explicitChapter)?.id
         if (prefetchedChapter && first === prefetchedChapter.id) {
           setDetail(prefetchedChapter)
-          localStorage.setItem('xuande.chapter.' + target.id, first)
+          safeSetItem('xuande.chapter.' + target.id, first)
           if (explicitChapter) syncActiveChapter(target.id, first)
         } else if (first) {
           await openChapter(first, { syncActive: Boolean(explicitChapter) })
@@ -1370,8 +1375,17 @@ async function confirmLogoutWithSave() {
 function signedOut() {
   confirmLogoutOpen.value = false
   clearConfirmDialogs()
+  closeBrowserGateway()
   readingMode.value = false
   noteDrafts.clear()
+  books.value = []
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('xuande.draftBackup.')) localStorage.removeItem(key)
+    }
+  } catch {
+    // ignore restricted storage
+  }
   authed.value = false
   book.value = undefined
   detail.value = undefined
@@ -1510,7 +1524,7 @@ async function openBook(id: string, chapter?: string, loadChapter = true) {
   book.value = await api<Book>('/books/' + id)
   lastBookFetchAt = Date.now()
   selectedBook.value = id
-  localStorage.setItem('xuande.book', id)
+  safeSetItem('xuande.book', id)
   syncLocalChapterFromBook(book.value)
   detail.value = undefined
   text.value = ''
@@ -1634,7 +1648,7 @@ async function openChapter(id: string, opts?: { syncActive?: boolean; preserveCh
     if (seq !== chapterReqSeq) return
     setDetail(d, { preserveChapterMode: opts?.preserveChapterMode })
     const bid = book.value!.id
-    localStorage.setItem('xuande.chapter.' + bid, id)
+    safeSetItem('xuande.chapter.' + bid, id)
     if (opts?.syncActive !== false) {
       syncActiveChapter(bid, id)
     }

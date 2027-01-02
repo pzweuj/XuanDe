@@ -8,7 +8,7 @@ import type { WorkflowScheduler } from './scheduler.js'
 import { DEFAULT_TIMEOUT_SEC, type Role, type Settings } from './settings.js'
 import { characterInputSchema, loreInputSchema } from './story.js'
 import type { Book } from './storage.js'
-import { atomic, fail, id, label, prose, runParallelFailFast, uid } from './util.js'
+import { atomic, fail, id, label, makeSessionId, prose, runParallelFailFast, uid } from './util.js'
 
 export const blueprintGenerateSchema = z.object({
   masterOutline: prose.refine((s) => s.trim().length > 0, '请提供故事总大纲'),
@@ -113,9 +113,7 @@ export class BlueprintService {
     const thinkingLevel = this.settings.roleThinking(role)
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
     const gatewayKey = cfg.gatewayId ?? cfg.url
-    const sessionId = sessionSuffix
-      ? `xuande:${book.bookId}:${role}:${cfg.id}:${sessionSuffix}`
-      : `xuande:${book.bookId}:${role}:${cfg.id}`
+    const sessionId = makeSessionId(book.bookId, role, cfg.id, sessionSuffix ?? '')
     const agentHandle = this.registry?.register(
       {
         source: 'workflow',
@@ -370,102 +368,51 @@ export class BlueprintService {
           await runParallelFailFast(
             ctx.signal,
             volumeEntries.map(([volName, volData]) => async (volSignal) => {
-              const batchSize = Math.max(5, Math.min(15, input.batchSize))
-              let priorBatchTail: Array<{ title: string; outline: string }> = []
-
-              for (let start = 0; start < volData.chapters.length; start += batchSize) {
-                volSignal.throwIfAborted()
-                const slice = volData.chapters.slice(start, start + batchSize)
-                const targets = slice.filter((item) => {
-                  const ch = book.chapter(item.id)
-                  const hasDraftOrRev = Boolean(ch.revision || book.draft(ch).text.trim())
-                  const hasExistingOutline = Boolean(book.chapterOutline(item.id).trim())
-                  if (hasDraftOrRev) {
-                    skippedCount++
-                    return false
-                  }
-                  if (hasExistingOutline && !input.overwriteExisting) {
-                    skippedCount++
-                    return false
-                  }
-                  return true
-                })
-
-                if (!targets.length) {
-                  priorBatchTail = slice.slice(-3).map((item) => ({
-                    title: item.title,
-                    outline: book.chapterOutline(item.id).slice(0, 400),
-                  }))
-                  continue
-                }
-
-                batchCount++
-                ctx.setActivity(
-                  `策划正在接力撰写「${volName}」第 ${start + 1}–${Math.min(volData.chapters.length, start + batchSize)} 章小纲…`,
-                )
-                const parsed = await this.callRole(
-                  book,
-                  'planner',
-                  {
-                    bookTitle: book.title,
-                    masterOutline: input.masterOutline.slice(0, 6000),
-                    volume: {
-                      name: volName,
-                      summary: volData.summary,
-                      startAnchor: volData.startAnchor,
-                      endAnchor: volData.endAnchor,
-                      totalChapters: volData.chapters.length,
-                    },
-                    batchRange: {
-                      from: start + 1,
-                      to: Math.min(volData.chapters.length, start + batchSize),
-                    },
-                    previousBatchEnding: priorBatchTail,
-                    nextVolumeHint:
-                      start + batchSize < volData.chapters.length
-                        ? volData.chapters.slice(start + batchSize, start + batchSize + 3).map((c) => c.title)
-                        : [],
-                    targetChapters: targets.map((t) => ({
-                      chapterId: t.id,
-                      title: t.title,
-                      brief: t.brief,
-                    })),
-                    task:
-                      '请为本批次指定章节逐章撰写详实、可直接指导创作的章节小纲。' +
-                      '紧扣本卷卷纲与首尾锚点，顺畅承接上一批末尾章节的剧情落点，避免后半段敷衍缩水。' +
-                      '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
+              const res = await this.runVolumeOutlinesRelay(book, {
+                volName,
+                chapters: volData.chapters,
+                batchSize: input.batchSize,
+                overwriteExisting: input.overwriteExisting,
+                initialPriorTail: [],
+                signal: volSignal,
+                ctx,
+                activityText: (from, to) =>
+                  `策划正在接力撰写「${volName}」第 ${from}–${to} 章小纲…`,
+                buildPayload: (targets, priorTail, start) => ({
+                  bookTitle: book.title,
+                  masterOutline: input.masterOutline.slice(0, 6000),
+                  volume: {
+                    name: volName,
+                    summary: volData.summary,
+                    startAnchor: volData.startAnchor,
+                    endAnchor: volData.endAnchor,
+                    totalChapters: volData.chapters.length,
                   },
-                  volSignal,
-                  batchOutlineInputSchema,
-                  (t) => {
-                    const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
-                    return Array.isArray(data) ? data : data.chapters
+                  batchRange: {
+                    from: start + 1,
+                    to: Math.min(volData.chapters.length, start + Math.max(5, Math.min(15, input.batchSize))),
                   },
-                  ctx.withGatewaySlot,
-                  ctx,
-                  volName,
-                )
-
-                const writtenInBatch: Array<{ title: string; outline: string }> = []
-                const allowPositionalFallback = parsed.length === targets.length
-                const normTitle = (s: string) => s.replace(/\s+/g, '').trim()
-                for (let idx = 0; idx < targets.length; idx++) {
-                  const target = targets[idx]
-                  const matched =
-                    parsed.find((p) => p.chapterId === target.id) ??
-                    parsed.find((p) => p.title && normTitle(p.title) === normTitle(target.title)) ??
-                    (allowPositionalFallback ? parsed[idx] : undefined)
-                  if (matched?.outline?.trim()) {
-                    book.saveOutlineUnchecked(target.id, matched.outline.trim())
-                    generatedCount++
-                    writtenInBatch.push({ title: target.title, outline: matched.outline.trim() })
-                  }
-                }
-                priorBatchTail = writtenInBatch.slice(-3).map((x) => ({
-                  title: x.title,
-                  outline: x.outline.slice(0, 400),
-                }))
-              }
+                  previousBatchEnding: priorTail,
+                  nextVolumeHint:
+                    start + input.batchSize < volData.chapters.length
+                      ? volData.chapters
+                          .slice(start + input.batchSize, start + input.batchSize + 3)
+                          .map((c) => c.title)
+                      : [],
+                  targetChapters: targets.map((t) => ({
+                    chapterId: t.id,
+                    title: t.title,
+                    brief: t.brief ?? '',
+                  })),
+                  task:
+                    '请为本批次指定章节逐章撰写详实、可直接指导创作的章节小纲。' +
+                    '紧扣本卷卷纲与首尾锚点，顺畅承接上一批末尾章节的剧情落点，避免后半段敷衍缩水。' +
+                    '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲（200~500字，含核心冲突、关键推进与章末悬念/落点）"}]}。',
+                }),
+              })
+              generatedCount += res.generated
+              skippedCount += res.skipped
+              batchCount += res.batchCount
             }),
             '同任务其他卷小纲生成失败，已中止其余卷',
           )
@@ -492,6 +439,93 @@ export class BlueprintService {
         outlines: results.get('planner_batch_outlines') ?? {},
       }),
     })
+  }
+
+  private async runVolumeOutlinesRelay(
+    book: Book,
+    opts: {
+      volName: string
+      chapters: Array<{ id: string; title: string; brief?: string }>
+      batchSize: number
+      overwriteExisting: boolean
+      initialPriorTail: Array<{ title: string; outline: string }>
+      buildPayload: (
+        targets: Array<{ id: string; title: string; brief?: string }>,
+        priorTail: Array<{ title: string; outline: string }>,
+        start: number,
+      ) => Record<string, unknown>
+      activityText: (from: number, to: number) => string
+      signal: AbortSignal
+      ctx: import('./scheduler.js').NodeContext
+    },
+  ) {
+    const batchSize = Math.max(5, Math.min(15, opts.batchSize))
+    let generated = 0
+    let skipped = 0
+    let batchCount = 0
+    const updatedChapterIds: string[] = []
+    let priorTail = opts.initialPriorTail
+
+    for (let start = 0; start < opts.chapters.length; start += batchSize) {
+      opts.signal.throwIfAborted()
+      const slice = opts.chapters.slice(start, start + batchSize)
+      const targets = slice.filter((item) => {
+        const ch = book.chapter(item.id)
+        const hasDraftOrRev = Boolean(ch.revision || book.draft(ch).text.trim())
+        const hasOutline = Boolean(book.chapterOutline(item.id).trim())
+        if (hasDraftOrRev || (hasOutline && !opts.overwriteExisting)) {
+          skipped++
+          return false
+        }
+        return true
+      })
+      if (!targets.length) {
+        priorTail = slice.slice(-3).map((item) => ({
+          title: item.title,
+          outline: book.chapterOutline(item.id).slice(0, 400),
+        }))
+        continue
+      }
+      batchCount++
+      opts.ctx.setActivity(
+        opts.activityText(start + 1, Math.min(opts.chapters.length, start + batchSize)),
+      )
+      const parsed = await this.callRole(
+        book,
+        'planner',
+        opts.buildPayload(targets, priorTail, start),
+        opts.signal,
+        batchOutlineInputSchema,
+        (t) => {
+          const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
+          return Array.isArray(data) ? data : data.chapters
+        },
+        opts.ctx.withGatewaySlot,
+        opts.ctx,
+        opts.volName,
+      )
+      const written: Array<{ title: string; outline: string }> = []
+      const allowPositionalFallback = parsed.length === targets.length
+      const normTitle = (s: string) => s.replace(/\s+/g, '').trim()
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i]
+        const matched =
+          parsed.find((p) => p.chapterId === target.id) ??
+          parsed.find((p) => p.title && normTitle(p.title) === normTitle(target.title)) ??
+          (allowPositionalFallback ? parsed[i] : undefined)
+        if (matched?.outline?.trim()) {
+          book.saveOutlineUnchecked(target.id, matched.outline.trim())
+          generated++
+          updatedChapterIds.push(target.id)
+          written.push({ title: target.title, outline: matched.outline.trim() })
+        }
+      }
+      priorTail = written.slice(-3).map((x) => ({
+        title: x.title,
+        outline: x.outline.slice(0, 400),
+      }))
+    }
+    return { generated, skipped, batchCount, updatedChapterIds }
   }
 
   /**
@@ -528,106 +562,44 @@ export class BlueprintService {
       label: `策划 · 生成「${volName}」章节小纲（${volChapters.length} 章）`,
       inputSummary: `${volChapters.length} 章 · 每批 ${input.batchSize} 章接力`,
       run: async (ctx: import('./scheduler.js').NodeContext) => {
-        const batchSize = Math.max(5, Math.min(15, input.batchSize))
-        let generated = 0
-        let skippedLocked = 0
-        const updatedChapterIds: string[] = []
-        let priorTail: Array<{ title: string; outline: string }> = []
-
-        // Seed context from the chapter immediately preceding the first selected chapter in this volume
         const firstPos = volChapters[0].position
         const prevCh = allChapters.filter((c) => c.position < firstPos).at(-1)
-        if (prevCh) {
-          const prevOutline = book.chapterOutline(prevCh.id)
-          if (prevOutline.trim()) {
-            priorTail = [{ title: prevCh.title, outline: prevOutline.slice(0, 400) }]
-          }
-        }
-
-        for (let start = 0; start < volChapters.length; start += batchSize) {
-          ctx.signal.throwIfAborted()
-          const slice = volChapters.slice(start, start + batchSize)
-          const targets = slice.filter((ch) => {
-            const hasDraftOrRev = Boolean(ch.revision || book.draft(ch).text.trim())
-            const hasOutline = Boolean(book.chapterOutline(ch.id).trim())
-            if (hasDraftOrRev) {
-              skippedLocked++
-              return false
-            }
-            if (hasOutline && !input.overwriteExisting) {
-              skippedLocked++
-              return false
-            }
-            return true
-          })
-
-          if (!targets.length) {
-            priorTail = slice.slice(-3).map((c) => ({
+        const prevOutline = prevCh ? book.chapterOutline(prevCh.id) : ''
+        const initialPriorTail =
+          prevCh && prevOutline.trim()
+            ? [{ title: prevCh.title, outline: prevOutline.slice(0, 400) }]
+            : []
+        const res = await this.runVolumeOutlinesRelay(book, {
+          volName,
+          chapters: volChapters,
+          batchSize: input.batchSize,
+          overwriteExisting: input.overwriteExisting,
+          initialPriorTail,
+          signal: ctx.signal,
+          ctx,
+          activityText: (from, to) => `策划正在接力补齐「${volName}」第 ${from}–${to} 章…`,
+          buildPayload: (targets, priorTail) => ({
+            bookTitle: book.title,
+            masterOutline: masterOutline.slice(0, 5000),
+            volume: { name: volName, summary: volumesByName.get(volName) ?? '' },
+            authorInstruction: input.instruction || '',
+            previousChapters: priorTail,
+            targetChapters: targets.map((c) => ({
+              chapterId: c.id,
               title: c.title,
-              outline: book.chapterOutline(c.id).slice(0, 400),
-            }))
-            continue
-          }
-
-          ctx.setActivity(
-            `策划正在接力补齐「${volName}」第 ${start + 1}–${Math.min(volChapters.length, start + batchSize)} 章…`,
-          )
-
-          const parsed = await this.callRole(
-            book,
-            'planner',
-            {
-              bookTitle: book.title,
-              masterOutline: masterOutline.slice(0, 5000),
-              volume: {
-                name: volName,
-                summary: volumesByName.get(volName) ?? '',
-              },
-              authorInstruction: input.instruction || '',
-              previousChapters: priorTail,
-              targetChapters: targets.map((c) => ({
-                chapterId: c.id,
-                title: c.title,
-                existingOutline: book.chapterOutline(c.id).slice(0, 400),
-              })),
-              task:
-                '请为目标章节批量撰写或局部重排章节小纲，严格承接前文落点并贴合卷纲与作者要求。' +
-                '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲"}]}。',
-            },
-            ctx.signal,
-            batchOutlineInputSchema,
-            (t) => {
-              const data = batchOutlineAnswerSchema.parse(JSON.parse(t))
-              return Array.isArray(data) ? data : data.chapters
-            },
-            ctx.withGatewaySlot,
-            ctx,
-            volName,
-          )
-
-          const written: Array<{ title: string; outline: string }> = []
-          const allowPositionalFallback = parsed.length === targets.length
-          const normTitle = (s: string) => s.replace(/\s+/g, '').trim()
-          for (let i = 0; i < targets.length; i++) {
-            const ch = targets[i]
-            const matched =
-              parsed.find((p) => p.chapterId === ch.id) ??
-              parsed.find((p) => p.title && normTitle(p.title) === normTitle(ch.title)) ??
-              (allowPositionalFallback ? parsed[i] : undefined)
-            if (matched?.outline?.trim()) {
-              book.saveOutlineUnchecked(ch.id, matched.outline.trim())
-              generated++
-              updatedChapterIds.push(ch.id)
-              written.push({ title: ch.title, outline: matched.outline.trim() })
-            }
-          }
-          priorTail = written.slice(-3).map((x) => ({
-            title: x.title,
-            outline: x.outline.slice(0, 400),
-          }))
+              existingOutline: book.chapterOutline(c.id).slice(0, 400),
+            })),
+            task:
+              '请为目标章节批量撰写或局部重排章节小纲，严格承接前文落点并贴合卷纲与作者要求。' +
+              '返回严格 JSON 对象：{chapters:[{chapterId:"传入的chapterId",title:"章标题",outline:"该章详细小纲"}]}。',
+          }),
+        })
+        return {
+          volume: volName,
+          generated: res.generated,
+          skippedLocked: res.skipped,
+          updatedChapterIds: res.updatedChapterIds,
         }
-
-        return { volume: volName, generated, skippedLocked, updatedChapterIds }
       },
     }))
 

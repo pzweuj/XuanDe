@@ -143,6 +143,9 @@ function spawnShellSafe(bin, cliArgs, cwd) {
   })
 }
 
+const MAX_OUTPUT_CHARS = 8 * 1024 * 1024
+const MAX_WS_BUFFERED = 4 * 1024 * 1024
+
 function killChildTree(child) {
   try {
     if (process.platform === 'win32') {
@@ -157,220 +160,216 @@ function killChildTree(child) {
       } catch {
         child.kill('SIGTERM')
       }
+      const timer = setTimeout(() => {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          try { child.kill('SIGKILL') } catch {}
+        }
+      }, 3000)
+      timer.unref?.()
     } else {
       child.kill('SIGTERM')
     }
   } catch {}
 }
 
-async function runClaudeTask(ws, task, signal) {
-  const send = (frame) => {
+function makeSender(ws, taskId, signal) {
+  return (frame) => {
     if (!signal.aborted && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ id: task.id, ...frame }))
+      ws.send(JSON.stringify({ id: taskId, ...frame }))
     }
   }
-  const model = effectiveModel(task.model)
-  const cliArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence']
-  if (!allowTools) cliArgs.push('--tools', '')
-  if (model) cliArgs.push('--model', model)
-  // On Windows, avoid passing multi-line/untrusted system prompts through cmd.exe CLI args
-  // (prevents command injection & 8191-char command-line truncation); pass via stdin instead.
-  const passSystemInStdin = process.platform === 'win32'
-  if (task.system && !passSystemInStdin) cliArgs.push('--system-prompt', task.system)
+}
 
-  const prompt = composeConversationPrompt(task, passSystemInStdin)
-  const child = spawnShellSafe('claude', cliArgs, workDir)
+async function runSubprocessTask({ ws, task, signal, label, spawnChild, stdinData, onStdout, finalize }) {
+  const send = makeSender(ws, task.id, signal)
+  const child = spawnChild()
   const onAbort = () => killChildTree(child)
   signal.addEventListener('abort', onAbort, { once: true })
+  let stderr = ''
+  let overflowed = false
+
+  const guardOverflow = (len) => {
+    if (len > MAX_OUTPUT_CHARS && !overflowed) {
+      overflowed = true
+      killChildTree(child)
+      send({ type: 'error', message: `${label} 输出超出 8MB 上限` })
+    }
+    return overflowed
+  }
+
+  child.stdout.on('data', (chunk) => {
+    if (!overflowed) onStdout(chunk.toString('utf8'), send, guardOverflow)
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+  })
+  child.stdin.end(stdinData)
+
+  await new Promise((resolve) => {
+    child.on('error', (err) => {
+      signal.removeEventListener('abort', onAbort)
+      send({ type: 'error', message: `无法启动${label}：` + err.message })
+      resolve()
+    })
+    child.on('close', (code) => {
+      signal.removeEventListener('abort', onAbort)
+      if (signal.aborted || overflowed) return resolve()
+      const finalText = finalize()
+      if (code !== 0 && !finalText.trim()) {
+        send({ type: 'error', message: `${label} 退出码 ${code}：${stderr.trim() || '未知错误'}` })
+      } else {
+        send({ type: 'done', text: finalText })
+      }
+      resolve()
+    })
+  })
+}
+
+async function runClaudeTask(ws, task, signal) {
+  const model = effectiveModel(task.model)
+  const cliArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence']
+  if (!allowTools) cliArgs.push(process.platform === 'win32' ? '--tools=' : '--tools', ...(process.platform === 'win32' ? [] : ['']))
+  if (model) cliArgs.push('--model', model)
+  const passSystemInStdin = process.platform === 'win32'
+  if (task.system && !passSystemInStdin) cliArgs.push('--system-prompt', task.system)
 
   let buffer = ''
   let finalText = ''
   let streamedAny = false
-  let stderr = ''
-
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk.toString('utf8')
-    let nl
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim()
-      buffer = buffer.slice(nl + 1)
-      if (!line) continue
-      try {
-        const evt = JSON.parse(line)
-        if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta' && evt.delta.text) {
-          streamedAny = true
-          finalText += evt.delta.text
-          send({ type: 'delta', text: evt.delta.text })
-        } else if (evt.type === 'assistant' && Array.isArray(evt.message?.content)) {
-          const text = evt.message.content
-            .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-            .map((b) => b.text)
-            .join('')
-          if (text && !streamedAny) {
+  return runSubprocessTask({
+    ws,
+    task,
+    signal,
+    label: '本机 claude CLI',
+    spawnChild: () => spawnShellSafe('claude', cliArgs, workDir),
+    stdinData: composeConversationPrompt(task, passSystemInStdin),
+    onStdout(text, send, check) {
+      buffer += text
+      let nl
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim()
+        buffer = buffer.slice(nl + 1)
+        if (!line) continue
+        try {
+          const evt = JSON.parse(line)
+          if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta' && evt.delta.text) {
             streamedAny = true
-            finalText = text
-            send({ type: 'delta', text })
+            finalText += evt.delta.text
+            if (check(finalText.length)) return
+            send({ type: 'delta', text: evt.delta.text })
+          } else if (evt.type === 'assistant' && Array.isArray(evt.message?.content)) {
+            const out = evt.message.content
+              .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+              .map((b) => b.text)
+              .join('')
+            if (out && !streamedAny) {
+              streamedAny = true
+              finalText = out
+              if (check(finalText.length)) return
+              send({ type: 'delta', text: out })
+            }
+          } else if (evt.type === 'result' && typeof evt.result === 'string' && evt.result && !finalText) {
+            finalText = evt.result
           }
-        } else if (evt.type === 'result' && typeof evt.result === 'string' && evt.result) {
-          if (!finalText) finalText = evt.result
+        } catch {
+          streamedAny = true
+          finalText += line + '\n'
+          if (check(finalText.length)) return
+          send({ type: 'delta', text: line + '\n' })
         }
-      } catch {
-        // Non-JSON plain output fallback
-        streamedAny = true
-        finalText += line + '\n'
-        send({ type: 'delta', text: line + '\n' })
       }
-    }
-  })
-  child.stderr.on('data', (chunk) => {
-    stderr = (stderr + chunk.toString('utf8')).slice(-4000)
-  })
-  child.stdin.end(prompt)
-
-  await new Promise((resolve) => {
-    child.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort)
-      send({ type: 'error', message: '无法启动本机 claude CLI：' + err.message })
-      resolve()
-    })
-    child.on('close', (code) => {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) return resolve()
-      if (buffer.trim() && !finalText) finalText = buffer.trim()
-      if (code !== 0 && !finalText.trim()) {
-        send({ type: 'error', message: `claude CLI 退出码 ${code}：${stderr.trim() || '未知错误'}` })
-      } else {
-        send({ type: 'done', text: finalText })
-      }
-      resolve()
-    })
+      check(buffer.length)
+    },
+    finalize: () => (buffer.trim() && !finalText ? buffer.trim() : finalText),
   })
 }
 
 async function runCodexTask(ws, task, signal) {
-  const send = (frame) => {
-    if (!signal.aborted && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ id: task.id, ...frame }))
-    }
-  }
   const model = effectiveModel(task.model)
   const cliArgs = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--json', '-']
   if (model) cliArgs.splice(1, 0, '-m', model)
 
-  const prompt = composeConversationPrompt(task, true)
-  const child = spawnShellSafe('codex', cliArgs, workDir)
-  const onAbort = () => killChildTree(child)
-  signal.addEventListener('abort', onAbort, { once: true })
-
   let buffer = ''
   let finalText = ''
-  let stderr = ''
-
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk.toString('utf8')
-    let nl
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim()
-      buffer = buffer.slice(nl + 1)
-      if (!line) continue
-      try {
-        const evt = JSON.parse(line)
-        if (evt.type === 'item.completed' && evt.item?.type === 'agent_message' && typeof evt.item.text === 'string') {
-          finalText = evt.item.text
-          send({ type: 'delta', text: evt.item.text })
-        } else if (evt.type === 'message.delta' && typeof evt.delta === 'string') {
-          finalText += evt.delta
-          send({ type: 'delta', text: evt.delta })
-        } else if (typeof evt.text === 'string' && evt.role === 'assistant') {
-          finalText += evt.text
-          send({ type: 'delta', text: evt.text })
+  return runSubprocessTask({
+    ws,
+    task,
+    signal,
+    label: '本机 codex CLI',
+    spawnChild: () => spawnShellSafe('codex', cliArgs, workDir),
+    stdinData: composeConversationPrompt(task, true),
+    onStdout(text, send, check) {
+      buffer += text
+      let nl
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim()
+        buffer = buffer.slice(nl + 1)
+        if (!line) continue
+        try {
+          const evt = JSON.parse(line)
+          if (evt.type === 'item.completed' && evt.item?.type === 'agent_message' && typeof evt.item.text === 'string') {
+            finalText = evt.item.text
+            if (check(finalText.length)) return
+            send({ type: 'delta', text: evt.item.text })
+          } else if (evt.type === 'message.delta' && typeof evt.delta === 'string') {
+            finalText += evt.delta
+            if (check(finalText.length)) return
+            send({ type: 'delta', text: evt.delta })
+          } else if (typeof evt.text === 'string' && evt.role === 'assistant') {
+            finalText += evt.text
+            if (check(finalText.length)) return
+            send({ type: 'delta', text: evt.text })
+          }
+        } catch {
+          // ignore non-json telemetry lines
         }
-      } catch {
-        // ignore non-json telemetry lines
       }
-    }
-  })
-  child.stderr.on('data', (chunk) => {
-    stderr = (stderr + chunk.toString('utf8')).slice(-4000)
-  })
-  child.stdin.end(prompt)
-
-  await new Promise((resolve) => {
-    child.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort)
-      send({ type: 'error', message: '无法启动本机 codex CLI：' + err.message })
-      resolve()
-    })
-    child.on('close', (code) => {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) return resolve()
-      if (code !== 0 && !finalText.trim()) {
-        send({ type: 'error', message: `codex CLI 退出码 ${code}：${stderr.trim() || '未知错误'}` })
-      } else {
-        send({ type: 'done', text: finalText })
-      }
-      resolve()
-    })
+      check(buffer.length)
+    },
+    finalize: () => finalText,
   })
 }
 
 async function runCustomTask(ws, task, signal) {
-  const send = (frame) => {
-    if (!signal.aborted && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ id: task.id, ...frame }))
-    }
-  }
+  const send = makeSender(ws, task.id, signal)
   if (!customCmd) {
     send({ type: 'error', message: 'custom 模式缺少 --cmd 参数' })
     return
   }
-  const child = spawn(customCmd, {
-    cwd: workDir,
-    shell: true,
-    detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: buildChildEnv(),
-  })
-  const onAbort = () => killChildTree(child)
-  signal.addEventListener('abort', onAbort, { once: true })
-
   let out = ''
-  let stderr = ''
-  child.stdout.on('data', (chunk) => {
-    const text = chunk.toString('utf8')
-    out += text
-    send({ type: 'delta', text })
-  })
-  child.stderr.on('data', (chunk) => {
-    stderr = (stderr + chunk.toString('utf8')).slice(-4000)
-  })
-  child.stdin.end(JSON.stringify(task))
-
-  await new Promise((resolve) => {
-    child.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort)
-      send({ type: 'error', message: '无法执行自定义命令：' + err.message })
-      resolve()
-    })
-    child.on('close', (code) => {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) return resolve()
-      if (code !== 0 && !out.trim()) {
-        send({ type: 'error', message: `自定义命令退出码 ${code}：${stderr.trim() || '未知错误'}` })
-      } else {
-        send({ type: 'done', text: out })
-      }
-      resolve()
-    })
+  return runSubprocessTask({
+    ws,
+    task,
+    signal,
+    label: '自定义命令',
+    spawnChild: () =>
+      spawn(customCmd, {
+        cwd: workDir,
+        shell: true,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: buildChildEnv(),
+      }),
+    stdinData: JSON.stringify(task),
+    onStdout(text, s, check) {
+      out += text
+      if (check(out.length)) return
+      s({ type: 'delta', text })
+    },
+    finalize: () => out,
   })
 }
 
-async function forwardHttp(ws, task, signal) {
-  const send = (frame) => {
-    if (!signal.aborted && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ id: task.id, ...frame }))
-    }
+async function waitForWsDrain(ws, signal) {
+  while (!signal.aborted && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > MAX_WS_BUFFERED) {
+    await new Promise((r) => setTimeout(r, 25))
   }
+}
+
+async function forwardHttp(ws, task, signal) {
+  const send = makeSender(ws, task.id, signal)
   try {
     const base = (upstreamOverride || task.url || '').replace(/\/+$/, '')
     if (!/^https?:\/\//i.test(base)) {
@@ -381,6 +380,7 @@ async function forwardHttp(ws, task, signal) {
     const sendUpstreamKey = Boolean(upstreamKey) && (Boolean(upstreamOverride) || isLoopbackUrl(base))
     const res = await fetch(base + path, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         ...(sendUpstreamKey ? { Authorization: 'Bearer ' + upstreamKey } : {}),
@@ -397,7 +397,10 @@ async function forwardHttp(ws, task, signal) {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        if (value) send({ type: 'chunk', text: value })
+        if (value) {
+          await waitForWsDrain(ws, signal)
+          send({ type: 'chunk', text: value })
+        }
       }
     }
     send({ type: 'end' })
@@ -449,6 +452,10 @@ function connect() {
       return
     }
     if (frame.type === 'http_request') {
+      if (mode !== 'openai') {
+        ws.send(JSON.stringify({ id: frame.id, type: 'error', message: '当前桥接不是 openai 模式，拒绝执行 HTTP 转发请求' }))
+        return
+      }
       if (activeTasks.size >= maxConcurrency) {
         ws.send(JSON.stringify({ id: frame.id, type: 'error', message: `本地桥接并发已达上限（${maxConcurrency}），请稍后重试` }))
         return

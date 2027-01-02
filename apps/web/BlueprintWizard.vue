@@ -231,3 +231,105 @@ function onGraphFailed(g: WorkflowGraph) {
     </div>
   </section>
 </template>
+
+<style>
+/* Blueprint Wizard */
+.v2-blueprint {
+  display: grid;
+  gap: 14px;
+}
+.v2-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.v2-section-head h3 {
+  margin: 0 0 4px;
+}
+.v2-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+.v2-blueprint-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 960px) {
+  .v2-blueprint-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.v2-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+.v2-check-row {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 14px;
+  font-size: 0.85rem;
+}
+.v2-check-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+  line-height: 1.45;
+}
+.v2-blueprint-side {
+  display: grid;
+  gap: 12px;
+}
+.v2-vol-list {
+  display: grid;
+  gap: 10px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+.v2-vol-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--paper);
+}
+.v2-vol-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.v2-vol-head .v2-mini-btn {
+  margin-left: auto;
+}
+.v2-vol-summary {
+  margin: 6px 0;
+  font-size: 0.83rem;
+  color: var(--muted);
+  white-space: pre-line;
+}
+.v2-ch-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.v2-ch-chip {
+  font-size: 0.78rem;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.v2-ch-chip.has-outline {
+  border-color: var(--ok-border);
+  background: var(--ok-soft-bg);
+}
+.v2-dot-ok {
+  color: var(--ok-dot);
+  font-size: 10px;
+}
+</style>

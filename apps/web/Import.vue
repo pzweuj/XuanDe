@@ -18,7 +18,17 @@ async function decode() {
   )
 }
 async function pick(e: Event) {
-  files.value = Array.from((e.target as HTMLInputElement).files ?? [])
+  const picked = Array.from((e.target as HTMLInputElement).files ?? [])
+  if (picked.length > 200) {
+    alert('单次最多导入 200 个文件')
+    return
+  }
+  const totalBytes = picked.reduce((sum, f) => sum + f.size, 0)
+  if (totalBytes > 50 * 1024 * 1024) {
+    alert('单次导入文件总大小不能超过 50 MB')
+    return
+  }
+  files.value = picked
   await decode()
 }
 function move(i: number, d: number) {

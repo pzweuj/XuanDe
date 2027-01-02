@@ -16,7 +16,7 @@ import {
   verifyFacts,
   type ReferenceChapterResolver,
 } from './context.js'
-import type { ExternalModelHub } from './external-models.js'
+import { isValidMcpSessionId, type ExternalModelHub } from './external-models.js'
 import { isAllowedMcpOrigin, type McpOauthService } from './mcp-oauth.js'
 import { archiveReverseSyncTargetSchema, type Orchestrator } from './orchestrator.js'
 import { resolveWriterRolePrompt, type WriterMode } from './role-prompts.js'
@@ -45,7 +45,7 @@ import {
   styleReferenceListSchema,
   type Scene,
 } from './story.js'
-import { APP_VERSION, atomic, fail, hash, id, label, prose, transaction, uid } from './util.js'
+import { APP_VERSION, atomic, fail, hash, id, IpRateLimiter, label, prose, stripEmpty, transaction, uid } from './util.js'
 import { taskSchema, type Jobs } from './workflows.js'
 
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -171,7 +171,11 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         const b = getBook(args)
         b.sync()
         const facts = b.facts()
-        const chapters = b.chapterSummaries(facts)
+        const rawChapters = b.chapterSummaries(facts)
+        const chapters = rawChapters.map((ch) => {
+          const { scenes: _scenes, ...rest } = ch as Record<string, unknown>
+          return stripEmpty(rest)
+        })
         const characters = b.characters()
         const lore = b.lore()
         return {
@@ -184,7 +188,7 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           characterCount: characters.length,
           loreCount: lore.length,
           stats: b.stats({
-            chapters,
+            chapters: rawChapters,
             facts,
             characterCount: characters.length,
             loreCount: lore.length,
@@ -410,8 +414,14 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
         )
         const details = b.details(ch.id)
         const annotations =
-          args.includeAnnotations === false ? undefined : listReconciledAnnotations(b, ch.id)
-        return { ...details, annotations }
+          args.includeAnnotations === false
+            ? undefined
+            : listReconciledAnnotations(b, ch.id).map((a) => stripEmpty(a))
+        const compactDraft =
+          details.text && details.draft && details.draft.text === details.text
+            ? { base: details.draft.base, version: details.draft.version, sameAsText: true }
+            : details.draft
+        return stripEmpty({ ...details, draft: compactDraft, annotations })
       },
     },
     {
@@ -977,16 +987,26 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
             if (!ch) fail(400, `获取审稿（${role}）材料包时请提供 chapterId 或 chapterTitle`)
             const details = b.details(ch.id)
             const text = details.draft.text || (ch.revision ? b.revision(ch.revision) : '')
+            const rawChars = b.characters()
+            const rawLore = b.lore()
             payload = {
               chapter: { id: ch.id, title: ch.title, volume: ch.volume, targetWords: ch.targetWords },
-              style: role === 'editor' ? b.style() : undefined,
+              ...(role === 'editor' ? { style: b.style() } : {}),
               outline: details.outline,
               storyboard: details.storyboard,
               scenes: details.scenes,
-              decisions: b.activeDecisionsForChapter(ch.id),
-              recentFacts: b.facts(ch.id).filter((f) => f.status === 'accepted').slice(-80),
-              characters: b.characters(),
-              lore: b.lore(),
+              decisions: b.activeDecisionsForChapter(ch.id).map((d) => stripEmpty(d)),
+              recentFacts: b.facts(ch.id).filter((f) => f.status === 'accepted').slice(-80).map((f) =>
+                role === 'editor'
+                  ? stripEmpty({ kind: f.kind, subject: f.subject, key: f.key, value: f.value, audience: f.audience, action: f.action, day: f.day })
+                  : stripEmpty({ scene: f.scene, kind: f.kind, subject: f.subject, key: f.key, value: f.value, action: f.action, day: f.day }),
+              ),
+              ...(role === 'continuity'
+                ? {
+                    characters: rawChars.map((c) => stripEmpty(c)),
+                    lore: rawLore.map((l) => stripEmpty(l)),
+                  }
+                : {}),
               draft: text,
             }
             outputContract = {
@@ -1468,10 +1488,11 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           if (current.text.indexOf(quote, idx + 1) >= 0) {
             fail(409, 'replaceQuote 在工作稿中出现多次，请提供更长上下文以唯一定位')
           }
-          nextText =
+          nextText = prose.parse(
             current.text.slice(0, idx) +
-            String(args.replacement ?? '') +
-            current.text.slice(idx + quote.length)
+              String(args.replacement ?? '') +
+              current.text.slice(idx + quote.length),
+          )
         } else if (typeof args.text === 'string') {
           nextText = prose.parse(args.text)
         } else {
@@ -1567,7 +1588,10 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
           return { ok: true, updated: b.batchUpdateAnnotationsStatus(ch.id, ids, st) }
         }
         if (action === 'delete') {
-          b.deleteAnnotation(uid.parse(args.annotationId))
+          const aid = uid.parse(args.annotationId)
+          const existing = b.getAnnotation(aid)
+          if (existing.chapter !== ch.id) fail(404, '批注不属于当前章节')
+          b.deleteAnnotation(aid)
           return { ok: true }
         }
         fail(400, '不支持的 action')
@@ -1949,13 +1973,13 @@ function buildTools(svc: McpAppServices): McpToolDef[] {
               b,
               typeof args.chapterId === 'string' ? args.chapterId : undefined,
               30,
-              args.compact === true,
+              args.compact !== false,
             ),
           }
         }
         const gid = uid.parse(args.graphId)
         if (action === 'get') {
-          return scheduler.getGraph(b, gid, args.compact === true)
+          return scheduler.getGraph(b, gid, args.compact !== false)
         }
         if (action === 'cancel') {
           scheduler.getGraph(b, gid)
@@ -2281,7 +2305,12 @@ const MCP_PROMPTS = [
 export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = APP_VERSION) {
   const tools = buildTools(svc)
   const toolMap = new Map(tools.map((t) => [t.name, t]))
-  const authFailures = new Map<string, { windowStart: number; count: number; bannedUntil: number }>()
+  const authLimiter = new IpRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    banMs: 60_000,
+    maxEntries: 500,
+  })
 
   const validateOrigin = (
     req: FastifyRequest,
@@ -2316,28 +2345,13 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     reply.header('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate')
   }
 
-  const pruneAuthFailures = (now: number) => {
-    for (const [ip, entry] of authFailures) {
-      if (entry.bannedUntil > 0 ? entry.bannedUntil <= now : now - entry.windowStart > 60_000) {
-        authFailures.delete(ip)
-      }
-    }
-    while (authFailures.size >= 500) {
-      const oldest = authFailures.keys().next().value
-      if (!oldest) break
-      authFailures.delete(oldest)
-    }
-  }
-
   const authenticate = (
     req: FastifyRequest,
     reply: FastifyReply,
   ): { id: string; name: string; prefix: string; oauthClientId?: string } | null => {
     const ip = req.ip || 'unknown'
-    const now = Date.now()
-    const failed = authFailures.get(ip)
-    if (failed && failed.bannedUntil > now) {
-      reply.header('Retry-After', String(Math.max(1, Math.ceil((failed.bannedUntil - now) / 1000))))
+    if (authLimiter.isBlocked(ip)) {
+      reply.header('Retry-After', String(authLimiter.retryAfterSec(ip)))
       reply.code(429).send({
         jsonrpc: '2.0',
         error: { code: -32002, message: 'Too many failed authentication attempts, try again later' },
@@ -2359,19 +2373,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
           }
         : null
     if (!keyInfo) {
-      if (rawKey !== '') {
-        if (!failed || failed.bannedUntil > 0 || now - failed.windowStart > 60_000) {
-          pruneAuthFailures(now)
-          authFailures.set(ip, { windowStart: now, count: 1, bannedUntil: 0 })
-        } else {
-          const nextCount = failed.count + 1
-          authFailures.set(ip, {
-            windowStart: failed.windowStart,
-            count: nextCount,
-            bannedUntil: nextCount >= 20 ? now + 60_000 : 0,
-          })
-        }
-      }
+      if (rawKey !== '') authLimiter.record(ip)
       if (svc.oauth) {
         reply.header('WWW-Authenticate', svc.oauth.wwwAuthenticateHeader(req, { invalidToken: Boolean(rawKey) }))
       }
@@ -2382,7 +2384,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       })
       return null
     }
-    if (failed) authFailures.delete(ip)
+    authLimiter.reset(ip)
     return keyInfo
   }
 
@@ -2489,7 +2491,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
           content: [
             {
               type: 'text',
-              text: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
+              text: typeof result === 'string' ? result : JSON.stringify(result),
             },
           ],
           structuredContent:
@@ -2532,7 +2534,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
             {
               uri,
               mimeType: 'application/json',
-              text: JSON.stringify({ books: svc.library.list() }, null, 2),
+              text: JSON.stringify({ books: svc.library.list() }),
             },
           ],
         })
@@ -2543,14 +2545,10 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
             {
               uri,
               mimeType: 'application/json',
-              text: JSON.stringify(
-                {
-                  agentSummary: svc.agentRegistry.getSummary(),
-                  external: svc.externalHub.getStatusSnapshot(),
-                },
-                null,
-                2,
-              ),
+              text: JSON.stringify({
+                agentSummary: svc.agentRegistry.getSummary(),
+                external: svc.externalHub.getStatusSnapshot(),
+              }),
             },
           ],
         })
@@ -2630,6 +2628,45 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     return err(-32601, `不支持的 MCP 方法：${method}`)
   }
 
+  const checkSession = (
+    sid: string,
+    keyInfo: { id: string; oauthClientId?: string },
+    reply: FastifyReply,
+    allowResetOnInit = false,
+  ): { ok: true; sessionId: string } | { ok: false } => {
+    if (!isValidMcpSessionId(sid)) {
+      reply.code(400).send({
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Invalid Mcp-Session-Id format' },
+        id: null,
+      })
+      return { ok: false }
+    }
+    const ownership = svc.externalHub.checkMcpSessionOwnership(
+      sid,
+      keyInfo.id,
+      keyInfo.oauthClientId,
+    )
+    if (allowResetOnInit && ownership !== 'ok') return { ok: true, sessionId: '' }
+    if (ownership === 'stale_same_client') {
+      reply.code(404).send({
+        jsonrpc: '2.0',
+        error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
+        id: null,
+      })
+      return { ok: false }
+    }
+    if (ownership === 'forbidden') {
+      reply.code(403).send({
+        jsonrpc: '2.0',
+        error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
+        id: null,
+      })
+      return { ok: false }
+    }
+    return { ok: true, sessionId: sid }
+  }
+
   app.options('/mcp', async (req, reply) => {
     const originCheck = validateOrigin(req, reply)
     if (!originCheck.ok) return
@@ -2673,26 +2710,10 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     const rawSession = req.headers['mcp-session-id']
     let sessionId = typeof rawSession === 'string' && rawSession.trim() ? rawSession.trim() : ''
     if (sessionId) {
-      const ownership = svc.externalHub.checkMcpSessionOwnership(
-        sessionId,
-        keyInfo.id,
-        keyInfo.oauthClientId,
-      )
-      if (isSingleInit && ownership !== 'ok') {
-        sessionId = ''
-      } else if (ownership === 'stale_same_client') {
-        return reply.code(404).send({
-          jsonrpc: '2.0',
-          error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
-          id: null,
-        })
-      } else if (ownership === 'forbidden') {
-        return reply.code(403).send({
-          jsonrpc: '2.0',
-          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
-          id: null,
-        })
-      } else {
+      const checked = checkSession(sessionId, keyInfo, reply, isSingleInit)
+      if (!checked.ok) return
+      sessionId = checked.sessionId
+      if (sessionId) {
         svc.externalHub.registerMcpSession({
           sessionId,
           keyId: keyInfo.id,
@@ -2750,26 +2771,8 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     const rawSession = req.headers['mcp-session-id']
     const sessionId =
       (typeof rawSession === 'string' && rawSession.trim()) || q.sessionId?.trim() || id()
-
-    const ownership = svc.externalHub.checkMcpSessionOwnership(
-      sessionId,
-      keyInfo.id,
-      keyInfo.oauthClientId,
-    )
-    if (ownership === 'stale_same_client') {
-      return reply.code(404).send({
-        jsonrpc: '2.0',
-        error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
-        id: null,
-      })
-    }
-    if (ownership === 'forbidden') {
-      return reply.code(403).send({
-        jsonrpc: '2.0',
-        error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
-        id: null,
-      })
-    }
+    const checked = checkSession(sessionId, keyInfo, reply)
+    if (!checked.ok) return
 
     svc.externalHub.registerMcpSession({
       sessionId,
@@ -2858,27 +2861,9 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     if (!keyInfo) return
     const rawSession = req.headers['mcp-session-id']
     if (typeof rawSession === 'string' && rawSession.trim()) {
-      const sid = rawSession.trim()
-      const ownership = svc.externalHub.checkMcpSessionOwnership(
-        sid,
-        keyInfo.id,
-        keyInfo.oauthClientId,
-      )
-      if (ownership === 'stale_same_client') {
-        return reply.code(404).send({
-          jsonrpc: '2.0',
-          error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
-          id: null,
-        })
-      }
-      if (ownership === 'forbidden') {
-        return reply.code(403).send({
-          jsonrpc: '2.0',
-          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
-          id: null,
-        })
-      }
-      svc.externalHub.removeMcpSession(sid, keyInfo.id)
+      const checked = checkSession(rawSession.trim(), keyInfo, reply)
+      if (!checked.ok) return
+      svc.externalHub.removeMcpSession(checked.sessionId, keyInfo.id)
     }
     return reply.code(204).send()
   })

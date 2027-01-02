@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { AgentTool } from './runtime-pi.js'
 import type { Book } from './storage.js'
 import { stripEmpty } from './context.js'
@@ -152,16 +153,17 @@ export function buildResearchTools(
       const facts = book
         .facts(cid)
         .filter((f) => f.status === 'accepted' && (canonical.get(f.subject) ?? f.subject) === norm)
-        .map((f) => ({
-          id: f.id,
-          chapter: f.chapterTitle,
-          kind: f.kind,
-          key: f.key,
-          value: f.value,
-          action: f.action,
-          day: f.day,
-          evidence: f.evidence,
-        }))
+        .map((f) =>
+          stripEmpty({
+            chapter: f.chapterTitle,
+            kind: f.kind,
+            key: f.key,
+            value: f.value,
+            action: f.action !== 'set' ? f.action : undefined,
+            day: f.day,
+            evidence: f.evidence.length > 100 ? f.evidence.slice(0, 100) + '…' : f.evidence,
+          }),
+        )
       if (!card && !facts.length) return textResult({ found: false, message: `未找到人物「${target}」` })
       return textResult({
         found: true,
@@ -253,18 +255,19 @@ export function buildResearchTools(
           return true
         })
         .slice(-25)
-        .map((f) => ({
-          id: f.id,
-          chapter: f.chapterTitle,
-          kind: f.kind,
-          subject: f.subject,
-          key: f.key,
-          value: f.value,
-          action: f.action,
-          audience: f.audience,
-          day: f.day,
-          evidence: f.evidence,
-        }))
+        .map((f) =>
+          stripEmpty({
+            chapter: f.chapterTitle,
+            kind: f.kind,
+            subject: f.subject,
+            key: f.key,
+            value: f.value,
+            action: f.action !== 'set' ? f.action : undefined,
+            audience: f.audience === 'private' ? 'private' : undefined,
+            day: f.day,
+            evidence: f.evidence.length > 100 ? f.evidence.slice(0, 100) + '…' : f.evidence,
+          }),
+        )
       return textResult({ count: rows.length, facts: rows })
     },
   }
@@ -437,7 +440,13 @@ export function buildChiefTools(
       required: ['scope', 'category', 'content'],
     },
     execute: async (_id, params: Record<string, unknown>) => {
-      const scope = (params.scope as 'book' | 'volume' | 'chapter') || 'book'
+      const scopeParsed = z.enum(decisionScopes).safeParse(params.scope)
+      const catParsed = z.enum(decisionCategories).safeParse(params.category)
+      const content = String(params.content ?? '').trim()
+      if (!scopeParsed.success) return textResult({ error: '无效的 scope 参数' })
+      if (!catParsed.success) return textResult({ error: '无效的 category 参数' })
+      if (!content) return textResult({ error: '决议内容不能为空' })
+      const scope = scopeParsed.data
       let scopeId = String(params.scopeId ?? '').trim()
       if (scope === 'chapter' && !scopeId && currentCid) scopeId = currentCid
       if (scope === 'volume' && !scopeId && currentCid) scopeId = book.chapter(currentCid).volume
@@ -451,8 +460,8 @@ export function buildChiefTools(
       const saved = book.upsertDecision({
         scope,
         scopeId,
-        category: (params.category as any) || 'constraint',
-        content: String(params.content ?? '').trim(),
+        category: catParsed.data,
+        content: content.slice(0, 2000),
       })
       callbacks.onAction({
         type: 'decision',
@@ -546,7 +555,7 @@ export function buildChiefTools(
         chapterTitle: ch.title,
         beatCount: saved.storyboards.length,
       })
-      return textResult({ ok: true, chapter: ch.title, storyboard: saved })
+      return textResult({ ok: true, chapter: ch.title, beatCount: saved.storyboards.length })
     },
   }
 

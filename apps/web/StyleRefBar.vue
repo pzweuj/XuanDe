@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import type { StyleReference, StyleReferencesMode } from './client'
-import StyleRefPickerModal from './StyleRefPickerModal.vue'
 import UiIcon from './UiIcon.vue'
+
+const StyleRefPickerModal = defineAsyncComponent(() => import('./StyleRefPickerModal.vue'))
 
 const props = withDefaults(
   defineProps<{
@@ -170,18 +171,6 @@ const pickerSubtitle = computed(() => {
       </div>
     </div>
     <p v-else class="srb-empty-hint">未设置（可留空，不影响任何正常写作流程）。</p>
-
-    <StyleRefPickerModal
-      :open="pickerOpen"
-      :current-book-id="bookId"
-      :model-value="pickerSeedRefs"
-      :initial-tab="pickerInitialTab"
-      :title="pickerTitle"
-      :subtitle="pickerSubtitle"
-      :paper-theme="paperTheme"
-      @close="pickerOpen = false"
-      @confirm="onPickerConfirm"
-    />
   </section>
 
   <!-- Chapter / Revision Compact Zero-Nag Inline Bar -->
@@ -275,19 +264,21 @@ const pickerSubtitle = computed(() => {
       </div>
     </div>
 
-    <StyleRefPickerModal
-      :open="pickerOpen"
-      :current-book-id="bookId"
-      :current-chapter-id="chapterId"
-      :model-value="pickerSeedRefs"
-      :initial-tab="pickerInitialTab"
-      :title="pickerTitle"
-      :subtitle="pickerSubtitle"
-      :paper-theme="paperTheme"
-      @close="pickerOpen = false"
-      @confirm="onPickerConfirm"
-    />
   </div>
+
+  <StyleRefPickerModal
+    v-if="pickerOpen"
+    :open="pickerOpen"
+    :current-book-id="bookId"
+    :current-chapter-id="placement === 'book' ? undefined : chapterId"
+    :model-value="pickerSeedRefs"
+    :initial-tab="pickerInitialTab"
+    :title="pickerTitle"
+    :subtitle="pickerSubtitle"
+    :paper-theme="paperTheme"
+    @close="pickerOpen = false"
+    @confirm="onPickerConfirm"
+  />
 </template>
 
 <style scoped>

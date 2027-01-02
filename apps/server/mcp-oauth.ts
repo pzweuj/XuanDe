@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { ExternalModelHub } from './external-models.js'
 import type { Settings } from './settings.js'
-import { fail, hash, id, transaction, uid } from './util.js'
+import { fail, hash, id, IpRateLimiter, transaction, uid } from './util.js'
 
 const DEFAULT_SCOPE = 'mcp'
 const SUPPORTED_SCOPES = new Set(['mcp', 'offline_access'])
@@ -330,160 +330,10 @@ function setHtmlSecurityHeaders(reply: FastifyReply) {
   )
 }
 
+const OAUTH_PAGE_CSS = ':root{color-scheme:light;--bg:#f4f1ea;--card:#fdfcf9;--line:#ddd6c9;--ink:#1f1d1a;--muted:#6c655a;--accent:#2c4a3e;--accent-hover:#223a30;--danger:#9f2d24;--danger-bg:#fbeceb;--ok:#255a41;--ok-bg:#e7f3ec}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.55}main{width:min(100%,440px);background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px 26px;box-shadow:0 12px 30px rgba(31,29,26,.06)}.brand{display:inline-block;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}h1{margin:0 0 10px;font-size:20px;line-height:1.3}p{margin:0 0 14px;font-size:14px;color:var(--muted)}.meta{border:1px solid var(--line);border-radius:10px;background:#f8f5ef;padding:12px 14px;margin:14px 0 18px;display:grid;gap:6px;font-size:13px}.meta div{display:flex;justify-content:space-between;gap:12px}.meta span{color:var(--muted);flex-shrink:0}.meta strong,.meta code{color:var(--ink);text-align:right;word-break:break-all;font-weight:600}.meta code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;font-weight:500}.badge{display:inline-block;padding:3px 10px;border-radius:999px;background:var(--ok-bg);color:var(--ok);font-size:12px;font-weight:600;margin-bottom:14px}.alert{border:1px solid #ecc6c2;background:var(--danger-bg);color:var(--danger);border-radius:8px;padding:9px 12px;font-size:13px;margin-bottom:14px}label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}input[type=password]{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;color:var(--ink);margin-bottom:16px}input[type=password]:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}.actions{display:flex;gap:10px;flex-wrap:wrap}button{flex:1 1 120px;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--ink);font-size:14px;font-weight:600;cursor:pointer}button:hover{background:#f3efe7}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.primary:hover{background:var(--accent-hover)}.note{margin-top:14px;margin-bottom:0;font-size:12px;color:var(--muted)}'
+
 function renderPage(title: string, body: string): string {
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(title)} · XuanDe</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --bg: #f4f1ea;
-      --card: #fdfcf9;
-      --line: #ddd6c9;
-      --ink: #1f1d1a;
-      --muted: #6c655a;
-      --accent: #2c4a3e;
-      --accent-hover: #223a30;
-      --danger: #9f2d24;
-      --danger-bg: #fbeceb;
-      --ok: #255a41;
-      --ok-bg: #e7f3ec;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      line-height: 1.55;
-    }
-    main {
-      width: min(100%, 440px);
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      padding: 28px 26px;
-      box-shadow: 0 12px 30px rgba(31, 29, 26, 0.06);
-    }
-    .brand {
-      display: inline-block;
-      font-size: 12px;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--muted);
-      margin-bottom: 8px;
-    }
-    h1 {
-      margin: 0 0 10px;
-      font-size: 20px;
-      line-height: 1.3;
-    }
-    p {
-      margin: 0 0 14px;
-      font-size: 14px;
-      color: var(--muted);
-    }
-    .meta {
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      background: #f8f5ef;
-      padding: 12px 14px;
-      margin: 14px 0 18px;
-      display: grid;
-      gap: 6px;
-      font-size: 13px;
-    }
-    .meta div { display: flex; justify-content: space-between; gap: 12px; }
-    .meta span { color: var(--muted); flex-shrink: 0; }
-    .meta strong, .meta code {
-      color: var(--ink);
-      text-align: right;
-      word-break: break-all;
-      font-weight: 600;
-    }
-    .meta code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 500; }
-    .badge {
-      display: inline-block;
-      padding: 3px 10px;
-      border-radius: 999px;
-      background: var(--ok-bg);
-      color: var(--ok);
-      font-size: 12px;
-      font-weight: 600;
-      margin-bottom: 14px;
-    }
-    .alert {
-      border: 1px solid #ecc6c2;
-      background: var(--danger-bg);
-      color: var(--danger);
-      border-radius: 8px;
-      padding: 9px 12px;
-      font-size: 13px;
-      margin-bottom: 14px;
-    }
-    label {
-      display: block;
-      font-size: 13px;
-      font-weight: 600;
-      margin-bottom: 6px;
-    }
-    input[type="password"] {
-      width: 100%;
-      padding: 10px 12px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      font-size: 14px;
-      background: #fff;
-      color: var(--ink);
-      margin-bottom: 16px;
-    }
-    input[type="password"]:focus {
-      outline: 2px solid var(--accent);
-      outline-offset: 1px;
-      border-color: var(--accent);
-    }
-    .actions {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    button {
-      flex: 1 1 120px;
-      padding: 10px 14px;
-      border-radius: 8px;
-      border: 1px solid var(--line);
-      background: #fff;
-      color: var(--ink);
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover { background: #f3efe7; }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-    button.primary:hover { background: var(--accent-hover); }
-    .note {
-      margin-top: 14px;
-      margin-bottom: 0;
-      font-size: 12px;
-      color: var(--muted);
-    }
-  </style>
-</head>
-<body>
-  <main>${body}</main>
-</body>
-</html>`
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(title)} · XuanDe</title><style>${OAUTH_PAGE_CSS}</style></head><body><main>${body}</main></body></html>`
 }
 
 function renderConsentPage(opts: {
@@ -546,18 +396,24 @@ export function installMcpOauth(
   settings: Settings,
   externalHub: ExternalModelHub,
   getSessionCookie: (req: Pick<FastifyRequest, 'headers'>) => string,
+  sharedLoginLimiter?: IpRateLimiter,
 ): McpOauthService {
   const pendingAuth = new Map<string, PendingAuth>()
   const grantLastUsedWrite = new Map<string, number>()
-  const loginAttempts = new Map<string, { since: number; count: number }>()
-  const registerAttempts = new Map<string, { since: number; count: number }>()
-  const tokenAttempts = new Map<string, { since: number; count: number }>()
-  const revokeAttempts = new Map<string, { since: number; count: number }>()
+  const graceReuseCounts = new Map<string, { count: number; expiresAt: number }>()
+  const loginLimiter = sharedLoginLimiter ?? new IpRateLimiter({ windowMs: 600_000, max: 12, maxEntries: 500 })
+  const authorizeLimiter = new IpRateLimiter({ windowMs: 60_000, max: 60, maxEntries: 500 })
+  const registerLimiter = new IpRateLimiter({ windowMs: 10 * 60_000, max: 30, maxEntries: 500 })
+  const tokenLimiter = new IpRateLimiter({ windowMs: 10 * 60_000, max: 30, maxEntries: 500 })
+  const revokeLimiter = new IpRateLimiter({ windowMs: 10 * 60_000, max: 60, maxEntries: 500 })
 
   const cleanupExpired = () => {
     const now = Date.now()
     for (const [k, v] of pendingAuth) {
       if (v.expires <= now) pendingAuth.delete(k)
+    }
+    for (const [k, v] of graceReuseCounts) {
+      if (v.expiresAt <= now) graceReuseCounts.delete(k)
     }
     try {
       settings.db.prepare('DELETE FROM oauth_codes WHERE expires<=?').run(now)
@@ -568,18 +424,6 @@ export function installMcpOauth(
   }
 
   cleanupExpired()
-
-  const pruneRateMap = (map: Map<string, { since: number; count: number }>, windowMs: number) => {
-    const now = Date.now()
-    for (const [ip, value] of map) {
-      if (now - value.since > windowMs) map.delete(ip)
-    }
-    while (map.size >= 500) {
-      const oldest = map.keys().next().value
-      if (!oldest) break
-      map.delete(oldest)
-    }
-  }
 
   const getClient = (clientId: string): ClientRow | undefined =>
     settings.db
@@ -682,6 +526,17 @@ export function installMcpOauth(
            )`,
       )
       .run(grantId, grantId, MAX_ROTATED_REFRESH_TOKENS_PER_GRANT)
+    settings.db
+      .prepare(
+        `DELETE FROM oauth_tokens
+         WHERE grantId=? AND kind='refresh' AND rotatedAt IS NULL
+           AND digest NOT IN (
+             SELECT digest FROM oauth_tokens
+             WHERE grantId=? AND kind='refresh' AND rotatedAt IS NULL
+             ORDER BY created DESC LIMIT 5
+           )`,
+      )
+      .run(grantId, grantId)
   }
 
   const issueAccessToken = (grantId: string, clientId: string, now = Date.now()) => {
@@ -807,17 +662,12 @@ export function installMcpOauth(
       })
     }
     cleanupExpired()
-    pruneRateMap(registerAttempts, 10 * 60_000)
-    const now = Date.now()
-    const attempt = registerAttempts.get(req.ip) ?? { since: now, count: 0 }
-    if (attempt.count >= 30) {
+    if (!registerLimiter.checkAndRecord(req.ip).ok) {
       return reply.code(429).send({
         error: 'too_many_requests',
         error_description: 'Too many client registration requests, try again later',
       })
     }
-    attempt.count++
-    registerAttempts.set(req.ip, attempt)
 
     const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
       ? req.body
@@ -918,6 +768,7 @@ export function installMcpOauth(
       rawAuthMethod === 'none' ? undefined : 'xd_csec_' + randomBytes(32).toString('base64url')
     const secretDigest = plainSecret ? hash(plainSecret) : null
 
+    const now = Date.now()
     settings.db
       .prepare(
         "INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created,source) VALUES(?,?,?,?,?,?,?,?,?,'dcr')",
@@ -968,6 +819,12 @@ export function installMcpOauth(
     scope.get('/oauth/authorize', async (req, reply) => {
       setHtmlSecurityHeaders(reply)
       cleanupExpired()
+      if (!authorizeLimiter.checkAndRecord(req.ip).ok) {
+        return reply
+          .code(429)
+          .type('text/html; charset=utf-8')
+          .send(renderErrorPage('请求过于频繁', '授权请求次数过多，请稍后再试。'))
+      }
       const q = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>
       const clientId = typeof q.client_id === 'string' ? q.client_id.trim() : ''
       const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri.trim() : ''
@@ -1042,8 +899,10 @@ export function installMcpOauth(
       }
 
       if (pendingAuth.size >= MAX_PENDING_AUTH) {
-        const oldest = pendingAuth.keys().next().value
-        if (oldest) pendingAuth.delete(oldest)
+        return reply
+          .code(429)
+          .type('text/html; charset=utf-8')
+          .send(renderErrorPage('授权队列已满', '当前待确认授权请求较多，请稍后再试。'))
       }
       const csrf = randomBytes(24).toString('base64url')
       const csrfCookie = randomBytes(24).toString('base64url')
@@ -1151,10 +1010,8 @@ export function installMcpOauth(
 
       const authenticated = settings.authenticated(getSessionCookie(req))
       if (!authenticated) {
-        pruneRateMap(loginAttempts, 600_000)
-        const now = Date.now()
-        const attempt = loginAttempts.get(req.ip) ?? { since: now, count: 0 }
-        if (attempt.count >= 12) {
+        const limit = loginLimiter.checkAndRecord(req.ip)
+        if (!limit.ok) {
           return reply
             .code(429)
             .type('text/html; charset=utf-8')
@@ -1169,9 +1026,7 @@ export function installMcpOauth(
               }),
             )
         }
-        attempt.count++
-        loginAttempts.set(req.ip, attempt)
-        const password = body.password ?? ''
+        const password = (body.password ?? '').slice(0, 2048)
         if (!settings.verifyPassword(password)) {
           return reply
             .code(401)
@@ -1187,7 +1042,7 @@ export function installMcpOauth(
               }),
             )
         }
-        loginAttempts.delete(req.ip)
+        loginLimiter.reset(req.ip)
       }
 
       pendingAuth.delete(csrf)
@@ -1226,23 +1081,15 @@ export function installMcpOauth(
     scope.post('/oauth/token', async (req, reply) => {
       setOauthCorsHeaders(reply, 'POST, OPTIONS')
       cleanupExpired()
-      pruneRateMap(tokenAttempts, 10 * 60_000)
-      const now = Date.now()
-      const tokAttempt = tokenAttempts.get(req.ip)
-      if (tokAttempt && tokAttempt.count >= 30) {
-        reply.header(
-          'Retry-After',
-          String(Math.max(1, Math.ceil((tokAttempt.since + 10 * 60_000 - now) / 1000))),
-        )
+      if (tokenLimiter.isBlocked(req.ip)) {
+        reply.header('Retry-After', String(tokenLimiter.retryAfterSec(req.ip)))
         return reply.code(429).send({
           error: 'too_many_requests',
           error_description: 'Too many failed token requests, try again later',
         })
       }
       const recordTokenFailure = () => {
-        const cur = tokenAttempts.get(req.ip) ?? { since: now, count: 0 }
-        cur.count++
-        tokenAttempts.set(req.ip, cur)
+        tokenLimiter.record(req.ip)
       }
 
       const body = parseFormBody(req.body)
@@ -1377,7 +1224,7 @@ export function installMcpOauth(
             error_description: result.error,
           })
         }
-        tokenAttempts.delete(req.ip)
+        tokenLimiter.reset(req.ip)
         return reply.code(200).type('application/json; charset=utf-8').send(result.tokens)
       }
 
@@ -1476,7 +1323,12 @@ export function installMcpOauth(
 
           const graceMs = resolveRefreshGraceMs()
           if (txNow - Number(row.rotatedAt) <= graceMs) {
-            return { tokens: issueTokenPair(row.grantId, client.id, requestedScope) }
+            const curGrace = graceReuseCounts.get(tokenDigest)
+            const nextGrace = (curGrace && curGrace.expiresAt > txNow ? curGrace.count : 0) + 1
+            if (nextGrace <= 2) {
+              graceReuseCounts.set(tokenDigest, { count: nextGrace, expiresAt: txNow + graceMs })
+              return { tokens: issueTokenPair(row.grantId, client.id, requestedScope) }
+            }
           }
 
           // RFC 9700 refresh token replay detection: revoke the entire grant family.
@@ -1500,7 +1352,7 @@ export function installMcpOauth(
             error_description: result.description,
           })
         }
-        tokenAttempts.delete(req.ip)
+        tokenLimiter.reset(req.ip)
         return reply.code(200).type('application/json; charset=utf-8').send(result.tokens)
       }
 
@@ -1519,21 +1371,14 @@ export function installMcpOauth(
 
     scope.post('/oauth/revoke', async (req, reply) => {
       setOauthCorsHeaders(reply, 'POST, OPTIONS')
-      pruneRateMap(revokeAttempts, 10 * 60_000)
-      const now = Date.now()
-      const revAttempt = revokeAttempts.get(req.ip) ?? { since: now, count: 0 }
-      if (revAttempt.count >= 60) {
-        reply.header(
-          'Retry-After',
-          String(Math.max(1, Math.ceil((revAttempt.since + 10 * 60_000 - now) / 1000))),
-        )
+      const limit = revokeLimiter.checkAndRecord(req.ip)
+      if (!limit.ok) {
+        reply.header('Retry-After', String(limit.retryAfterSec))
         return reply.code(429).send({
           error: 'too_many_requests',
           error_description: 'Too many revocation requests, try again later',
         })
       }
-      revAttempt.count++
-      revokeAttempts.set(req.ip, revAttempt)
 
       const body = parseFormBody(req.body)
       const token = body.token?.trim() ?? ''
@@ -1557,6 +1402,13 @@ export function installMcpOauth(
         .prepare('SELECT grantId,clientId FROM oauth_tokens WHERE digest=?')
         .get(tokenDigest) as { grantId: string; clientId: string } | undefined
       if (row) {
+        const tokenClient = getClient(row.clientId)
+        if (tokenClient && tokenClient.authMethod !== 'none' && authResult.client?.id !== row.clientId) {
+          return reply.code(401).send({
+            error: 'invalid_client',
+            error_description: 'Confidential client authentication required to revoke token',
+          })
+        }
         if (authResult.client && authResult.client.id !== row.clientId) {
           return reply.code(200).send({})
         }

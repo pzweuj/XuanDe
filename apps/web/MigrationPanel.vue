@@ -2,14 +2,12 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   api,
-  exportMigrationZip,
-  importMigrationZip,
-  inspectMigrationZip,
   type BookSummary,
   type ImportMigrationResult,
   type MigrationConflictMode,
   type MigrationInspectResult,
 } from './client'
+import { exportMigrationZip, importMigrationZip, inspectMigrationZip } from './migrationApi'
 import UiIcon from './UiIcon.vue'
 import { confirmAction } from './confirmDialog'
 

@@ -456,7 +456,7 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style>
+<style scoped>
 .reading-view {
   position: relative;
   flex: 1;
@@ -838,17 +838,17 @@ onBeforeUnmount(() => {
 }
 
 /* Night Paper Theme Overrides for Reading Mode */
-.editor[data-paper-theme='night'] .reading-appearance-bar {
+:global(.editor[data-paper-theme='night']) .reading-appearance-bar {
   background: #212429;
   border-color: #2d3137;
   color: #b7bec7;
 }
-.editor[data-paper-theme='night'] .reading-appearance-bar button.active {
+:global(.editor[data-paper-theme='night']) .reading-appearance-bar button.active {
   background: rgba(96, 165, 250, 0.22);
   border-color: rgba(125, 185, 245, 0.6);
   color: #e6f2ff;
 }
-.editor[data-paper-theme='night'] .reading-toc-drawer {
+:global(.editor[data-paper-theme='night']) .reading-toc-drawer {
   background: #1e2126;
 }
 

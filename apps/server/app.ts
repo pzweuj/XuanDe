@@ -44,7 +44,7 @@ import {
   importMigrationZip,
   inspectMigrationZip,
 } from './migration.js'
-import { generate, systemText } from './runtime-pi.js'
+import { destroyHttpAgents, generate, systemText } from './runtime-pi.js'
 import { instructions, resolveWriterRolePrompt, storyboardCheckSystemPrompt } from './role-prompts.js'
 import { chatPrompt, defaultSystemPrompt, filePrompt, withGlobalPrompt } from './system-prompt.js'
 import { findPythonBinary } from './organizer-sandbox.js'
@@ -63,7 +63,85 @@ import {
   scenesSchema,
   styleReferenceListSchema,
 } from './story.js'
-import { atomic, closeDb, fail, hash, id, label, prose, transaction, uid } from './util.js'
+import {
+  atomic,
+  closeDb,
+  fail,
+  hash,
+  id,
+  IpRateLimiter,
+  label,
+  parseTrustProxy,
+  prose,
+  transaction,
+  uid,
+} from './util.js'
+
+const SPA_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+function isSecureCookie(req: FastifyRequest): boolean {
+  if (process.env.COOKIE_SECURE === 'true') return true
+  if (req.protocol === 'https') return true
+  const pub = (process.env.XUANDE_PUBLIC_URL ?? '').trim().toLowerCase()
+  return pub.startsWith('https://')
+}
+
+function openSseStream(
+  reply: any,
+  closers: Set<() => void>,
+  onCleanup?: () => void,
+) {
+  reply.hijack()
+  reply.raw.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    'X-Accel-Buffering': 'no',
+  })
+  let closed = false
+  const cleanup = () => {
+    if (closed) return
+    closed = true
+    closers.delete(close)
+    clearInterval(heartbeat)
+    onCleanup?.()
+  }
+  const close = () => {
+    cleanup()
+    try {
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end()
+    } catch {
+      // ignore closed socket errors
+    }
+  }
+  const writeRaw = (chunk: string) => {
+    if (closed || reply.raw.destroyed || reply.raw.writableEnded) {
+      cleanup()
+      return false
+    }
+    try {
+      reply.raw.write(chunk)
+      return true
+    } catch {
+      close()
+      return false
+    }
+  }
+  const heartbeat = setInterval(() => {
+    writeRaw(': ping\n\n')
+  }, 15_000)
+  heartbeat.unref?.()
+  closers.add(close)
+  reply.raw.on('close', cleanup)
+  reply.raw.on('error', close)
+  return {
+    isClosed: () => closed || reply.raw.destroyed || reply.raw.writableEnded,
+    writeData: (data: unknown) => writeRaw('data: ' + JSON.stringify(data) + '\n\n'),
+    writeEvent: (event: string, data: unknown) =>
+      writeRaw(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+    close,
+  }
+}
 
 const params = (r: FastifyRequest) => r.params as Record<string, string>
 const cookie = (r: Pick<FastifyRequest, 'headers'>) =>
@@ -78,7 +156,11 @@ const retrySchema = z.object({ modelId: modelIdOrHidden.optional() })
 type RetryTarget = { role: Role; modelId?: string }
 
 export async function buildApp(root: string, password?: string, web = resolve('dist/web')) {
-  const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1'
+  const trustProxyHops = parseTrustProxy()
+  const trustProxy =
+    typeof trustProxyHops === 'number'
+      ? (_addr: string, hop: number) => hop < trustProxyHops
+      : trustProxyHops
   const app = Fastify({ bodyLimit: 12 * 1024 * 1024, trustProxy })
   const MIGRATION_UPLOAD_LIMIT = 200 * 1024 * 1024
   app.addContentTypeParser(
@@ -198,9 +280,21 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       const origin = r.headers.origin
       if (origin) {
         const parsedOrigin = URL.parse(origin)
-        if (!parsedOrigin || parsedOrigin.host !== r.headers.host) fail(403, '请求来源不匹配')
+        const pubOrigin = process.env.XUANDE_PUBLIC_URL?.trim()
+          ? URL.parse(process.env.XUANDE_PUBLIC_URL.trim())
+          : null
+        const hostMatch =
+          parsedOrigin &&
+          (parsedOrigin.host === r.headers.host || (pubOrigin && parsedOrigin.host === pubOrigin.host))
+        const protoOk = parsedOrigin && ['http:', 'https:'].includes(parsedOrigin.protocol)
+        if (!parsedOrigin || !protoOk || !hostMatch) {
+          fail(403, '请求来源不匹配')
+        }
       }
-      if (r.headers['sec-fetch-site'] === 'cross-site') fail(403, '请求来源不匹配')
+      const sfs = r.headers['sec-fetch-site']
+      if (typeof sfs === 'string' && sfs && sfs !== 'same-origin' && sfs !== 'none') {
+        fail(403, '请求来源不匹配')
+      }
     }
     if (path !== '/api/login' && !settings.authenticated(cookie(r))) fail(401, '请登录')
     if (
@@ -216,10 +310,16 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
   })
   app.addHook('onSend', async (r, p, payload) => {
+    if (!p.getHeader('x-content-type-options')) p.header('X-Content-Type-Options', 'nosniff')
+    if (!p.getHeader('x-frame-options')) p.header('X-Frame-Options', 'DENY')
+    if (!p.getHeader('referrer-policy')) p.header('Referrer-Policy', 'no-referrer')
+    const ct = String(p.getHeader('content-type') ?? '')
     const path = r.routeOptions.url ?? ''
+    if (!path.startsWith('/oauth/') && ct.includes('text/html') && !p.getHeader('content-security-policy')) {
+      p.header('Content-Security-Policy', SPA_CSP)
+    }
     if (!path.startsWith('/api/')) return payload
     if (p.getHeader('content-encoding')) return payload
-    const ct = String(p.getHeader('content-type') ?? '')
     if (ct.includes('text/event-stream')) return payload
     if (!ct.includes('json') && !ct.startsWith('text/')) return payload
     const buf =
@@ -256,7 +356,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       socket.destroy()
     }
   })
-  const mcpOauth = installMcpOauth(app, settings, externalHub, cookie)
+  const sharedLoginLimiter = new IpRateLimiter({ windowMs: 600_000, max: 12, maxEntries: 500 })
+  const mcpOauth = installMcpOauth(app, settings, externalHub, cookie, sharedLoginLimiter)
   installMcpServer(app, {
     library,
     settings,
@@ -269,27 +370,18 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     oauth: mcpOauth,
   })
   app.get('/health', async () => ({ ok: true }))
-  const attempts = new Map<string, { since: number; count: number }>()
   app.post('/api/login', async (r, p) => {
-    const now = Date.now()
-    for (const [ip, value] of attempts) if (now - value.since > 600000) attempts.delete(ip)
-    if (attempts.size >= 500 && !attempts.has(r.ip)) {
-      const oldest = attempts.keys().next().value
-      if (oldest) attempts.delete(oldest)
-    }
-    const attempt = attempts.get(r.ip) ?? { since: now, count: 0 }
-    if (attempt.count >= 12) fail(429, '尝试次数过多，请稍后重试')
+    const limit = sharedLoginLimiter.checkAndRecord(r.ip)
+    if (!limit.ok) fail(429, '尝试次数过多，请稍后重试')
     const { password } = z.object({ password: z.string().min(1).max(2048) }).parse(r.body)
-    attempt.count++
-    attempts.set(r.ip, attempt)
     const token = settings.login(password)
-    attempts.delete(r.ip)
+    sharedLoginLimiter.reset(r.ip)
     p.header(
       'Set-Cookie',
       'xuande=' +
         token +
         '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' +
-        (process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''),
+        (isSecureCookie(r) ? '; Secure' : ''),
     )
     return { ok: true }
   })
@@ -299,7 +391,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     p.header(
       'Set-Cookie',
       'xuande=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' +
-        (process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''),
+        (isSecureCookie(r) ? '; Secure' : ''),
     )
     return { ok: true }
   })
@@ -907,40 +999,18 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const b = book(r)
     const oid = uid.parse(params(r).oid)
     organizer.get(b.bookId, oid)
-    p.hijack()
-    p.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    })
-    let closed = false
-    const cleanup = () => {
-      if (closed) return
-      closed = true
-      clearInterval(heartbeat)
-      organizer.events.off(oid, send)
-    }
+    const sse = openSseStream(p, activeSseClosers, () => organizer.events.off(oid, send))
     const send = () => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      const state = organizer.get(b.bookId, oid)
-      p.raw.write('data: ' + JSON.stringify(state) + '\n\n')
-      if (state.status !== 'running') {
-        cleanup()
-        p.raw.end()
+      if (sse.isClosed()) return
+      try {
+        const state = organizer.get(b.bookId, oid)
+        sse.writeData(state)
+        if (state.status !== 'running') sse.close()
+      } catch {
+        sse.close()
       }
     }
-    const heartbeat = setInterval(() => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write(': ping\n\n')
-    }, 15000)
     organizer.events.on(oid, send)
-    p.raw.on('close', cleanup)
     send()
   })
   app.delete(bp + '/organize-assets/:oid', async (r) => {
@@ -1235,74 +1305,47 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       bid = b.bookId,
       rid = uid.parse(params(r).rid)
     jobs.get(b, rid)
-    p.hijack()
-    p.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    })
     const unpin = library.pinBook(bid)
     let offset = 0
-    let closed = false
-    const cleanup = () => {
-      if (closed) return
-      closed = true
-      activeSseClosers.delete(closeStream)
-      clearInterval(heartbeat)
+    const sse = openSseStream(p, activeSseClosers, () => {
       jobs.events.off(rid, send)
       unpin()
-    }
-    const closeStream = () => {
-      cleanup()
-      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
-    }
+    })
     const send = () => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
+      if (sse.isClosed()) return
+      try {
+        const live = jobs.liveState(rid)
+        if (live) {
+          const delta = live.output.slice(offset)
+          offset = live.output.length
+          sse.writeData({
+            status: live.status,
+            stage: live.stage,
+            error: live.error,
+            delta,
+            length: offset,
+            activity: live.activity,
+          })
+          if (!['queued', 'running'].includes(live.status)) sse.close()
+          return
+        }
+        const row = b.db
+          .prepare(
+            'SELECT status,stage,error,substr(output,?+1) delta,length(output) length FROM runs WHERE id=?',
+          )
+          .get(offset, rid) as Record<string, unknown> | undefined
+        if (!row) {
+          sse.close()
+          return
+        }
+        offset = Number(row.length ?? offset)
+        sse.writeData(row)
+        if (!['queued', 'running'].includes(String(row.status))) sse.close()
+      } catch {
+        sse.close()
       }
-      const live = jobs.liveState(rid)
-      if (live) {
-        const delta = live.output.slice(offset)
-        offset = live.output.length
-        p.raw.write(
-          'data: ' +
-            JSON.stringify({
-              status: live.status,
-              stage: live.stage,
-              error: live.error,
-              delta,
-              length: offset,
-              activity: live.activity,
-            }) +
-            '\n\n',
-        )
-        if (!['queued', 'running'].includes(live.status)) closeStream()
-        return
-      }
-      const row = b.db
-        .prepare(
-          'SELECT status,stage,error,substr(output,?+1) delta,length(output) length FROM runs WHERE id=?',
-        )
-        .get(offset, rid) as Record<string, unknown> | undefined
-      if (!row) {
-        closeStream()
-        return
-      }
-      offset = Number(row.length ?? offset)
-      p.raw.write('data: ' + JSON.stringify(row) + '\n\n')
-      if (!['queued', 'running'].includes(String(row.status))) closeStream()
     }
-    const heartbeat = setInterval(() => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write(': ping\n\n')
-    }, 15000)
-    activeSseClosers.add(closeStream)
     jobs.events.on(rid, send)
-    p.raw.on('close', cleanup)
     send()
   })
   // ==================== XuanDe V2.0 API Routes ====================
@@ -1471,7 +1514,12 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     return { ok: true, updated }
   })
   app.delete(cp + '/annotations/:aid', async (r) => {
-    book(r).deleteAnnotation(params(r).aid)
+    const b = book(r)
+    const chId = cid(r)
+    const aid = params(r).aid
+    const existing = b.getAnnotation(aid)
+    if (existing.chapter !== chId) fail(404, '批注不属于当前章节')
+    b.deleteAnnotation(aid)
     return { ok: true }
   })
   app.post(cp + '/annotations/review', async (r) => {
@@ -1597,41 +1645,13 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       return orchestrator.chatWithChief(b, body, AbortSignal.timeout(180_000))
     }
 
-    p.hijack()
-    p.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    })
     const unpin = library.pinBook(b.bookId)
     const controller = new AbortController()
-    let closed = false
-    const cleanup = () => {
-      if (closed) return
-      closed = true
-      activeSseClosers.delete(closeStream)
-      clearInterval(heartbeat)
+    const sse = openSseStream(p, activeSseClosers, () => {
       controller.abort()
       unpin()
-    }
-    const closeStream = () => {
-      cleanup()
-      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
-    }
-    const heartbeat = setInterval(() => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write(': ping\n\n')
-    }, 15000)
-    activeSseClosers.add(closeStream)
-    p.raw.on('close', cleanup)
-    const writeEvent = (evt: Record<string, unknown>) => {
-      if (!closed && !p.raw.destroyed && !p.raw.writableEnded) {
-        p.raw.write('data: ' + JSON.stringify(evt) + '\n\n')
-      }
-    }
+    })
+    const writeEvent = (evt: Record<string, unknown>) => sse.writeData(evt)
     try {
       const result = await orchestrator.chatWithChief(b, body, controller.signal, {
         onDelta: (delta) => writeEvent({ type: 'delta', delta }),
@@ -1642,7 +1662,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     } catch (err) {
       writeEvent({ type: 'error', error: err instanceof Error ? err.message : '主编回复失败' })
     } finally {
-      closeStream()
+      sse.close()
     }
   })
 
@@ -1847,55 +1867,29 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     const b = book(r)
     const graphId = uid.parse(params(r).graphId)
     scheduler.getGraph(b, graphId)
-    p.hijack()
-    p.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    })
     const eventKey = 'graph:' + graphId
     const unpin = library.pinBook(b.bookId)
-    let closed = false
-    const cleanup = () => {
-      if (closed) return
-      closed = true
-      activeSseClosers.delete(closeStream)
-      clearInterval(heartbeat)
+    const sse = openSseStream(p, activeSseClosers, () => {
       scheduler.events.off(eventKey, send)
       unpin()
-    }
-    const closeStream = () => {
-      cleanup()
-      if (!p.raw.destroyed && !p.raw.writableEnded) p.raw.end()
-    }
+    })
     const send = () => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      const compactGraph = scheduler.getGraph(b, graphId, true)
-      const isTerminal = !['queued', 'running'].includes(compactGraph.status)
-      const payloadGraph = isTerminal ? scheduler.getGraph(b, graphId, false) : compactGraph
-      p.raw.write('data: ' + JSON.stringify(payloadGraph) + '\n\n')
-      if (isTerminal) {
-        closeStream()
+      if (sse.isClosed()) return
+      try {
+        const compactGraph = scheduler.getGraph(b, graphId, true)
+        const isTerminal = !['queued', 'running'].includes(compactGraph.status)
+        const payloadGraph = isTerminal ? scheduler.getGraph(b, graphId, false) : compactGraph
+        sse.writeData(payloadGraph)
+        if (isTerminal) sse.close()
+      } catch {
+        sse.close()
       }
     }
-    const heartbeat = setInterval(() => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write(': ping\n\n')
-    }, 15000)
-    activeSseClosers.add(closeStream)
     scheduler.events.on(eventKey, send)
-    p.raw.on('close', cleanup)
     send()
   })
 
   // 10. Global Agent Runtime Monitor & Control
-  const activeRuntimeStreams = new Set<() => void>()
   app.get('/api/runtime/agents', async (r) => {
     const mode = (r.query as Record<string, string>)?.mode
     if (mode === 'summary') return agentRegistry.getSummary()
@@ -1909,58 +1903,33 @@ export async function buildApp(root: string, password?: string, web = resolve('d
       rawAfterSeq !== undefined && rawAfterSeq !== '' && Number.isFinite(Number(rawAfterSeq))
         ? Number(rawAfterSeq)
         : null
-    p.hijack()
-    p.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    })
-    let closed = false
     let throttleTimer: ReturnType<typeof setTimeout> | undefined
     let lastSummaryKey = ''
-
-    const cleanup = () => {
-      if (closed) return
-      closed = true
-      activeRuntimeStreams.delete(closeStream)
-      clearInterval(heartbeat)
+    const sse = openSseStream(p, activeSseClosers, () => {
       if (throttleTimer) {
         clearTimeout(throttleTimer)
         throttleTimer = undefined
       }
       agentRegistry.events.off('change', onChange)
       agentRegistry.events.off('completion', onCompletion)
-    }
-    const closeStream = () => {
-      cleanup()
-      if (!p.raw.destroyed && !p.raw.writableEnded) {
-        p.raw.end()
-      }
-    }
+    })
     const onCompletion = (notif: AgentTaskNotification) => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write('event: completion\ndata: ' + JSON.stringify(notif) + '\n\n')
+      sse.writeEvent('completion', notif)
     }
     const flush = () => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
+      if (sse.isClosed()) return
       if (summaryOnly) {
         const s = agentRegistry.getSummary()
         const key = `${s.runningCount}:${s.queuedCount}:${s.activeBookCount}:${s.recentFailedCount}:${s.latestFailureAt}:${s.completionSeq}`
         if (key === lastSummaryKey) return
         lastSummaryKey = key
-        p.raw.write('data: ' + JSON.stringify(s) + '\n\n')
+        sse.writeData(s)
       } else {
-        p.raw.write('data: ' + JSON.stringify(agentRegistry.getSnapshot()) + '\n\n')
+        sse.writeData(agentRegistry.getSnapshot())
       }
     }
     const onChange = (evt?: { urgent?: boolean }) => {
-      if (closed) return
+      if (sse.isClosed()) return
       if (evt?.urgent) {
         if (throttleTimer) {
           clearTimeout(throttleTimer)
@@ -1974,17 +1943,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
         }, 500)
       }
     }
-    const heartbeat = setInterval(() => {
-      if (closed || p.raw.destroyed || p.raw.writableEnded) {
-        cleanup()
-        return
-      }
-      p.raw.write(': ping\n\n')
-    }, 15000)
-    activeRuntimeStreams.add(closeStream)
     agentRegistry.events.on('change', onChange)
     agentRegistry.events.on('completion', onCompletion)
-    p.raw.on('close', cleanup)
     flush()
     if (afterSeq !== null) {
       for (const missed of agentRegistry.getCompletionsSince(afterSeq)) {
@@ -2055,6 +2015,7 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
     for (const [name, mime] of Object.entries({
       'manifest.webmanifest': 'application/manifest+json',
+      'theme-init.js': 'text/javascript; charset=utf-8',
       'favicon.ico': 'image/x-icon',
       'xuande-icon.png': 'image/png',
       'xuande-192.png': 'image/png',
@@ -2087,8 +2048,8 @@ export async function buildApp(root: string, password?: string, web = resolve('d
     }
   }
   app.addHook('onClose', async () => {
-    for (const closeStream of [...activeRuntimeStreams]) closeStream()
     for (const closeStream of [...activeSseClosers]) closeStream()
+    destroyHttpAgents()
     externalHub.close()
     organizer.close()
     for (const controller of jobs.controller.values()) controller.abort()

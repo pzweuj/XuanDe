@@ -30,16 +30,65 @@ const ALLOWED_CHARACTER_KEYS = new Set([
 ])
 
 /**
- * Patterns that indicate negative-spoiler or meta-foreshadowing leaks in instructions/goals
- * (e.g. "不要透露他其实是皇子", "【剧透：后面会背叛】", "(保密：真实身份是卧底)").
+ * Linear-time spoiler/meta-foreshadowing filters (avoids catastrophic regex backtracking
+ * when clauses omit terminators).
  */
-const SPOILER_CLAUSE_PATTERNS: RegExp[] = [
-  /[（(【\[](?:剧透|保密|幕后|秘密|绝密|后续反转|未来反转|隐藏真相|secret|spoiler)[^）)】\]]*[）)】\]]/gi,
-  /(?:注意|切记|记住)?[：:]?\s*(?:不要|切勿|严禁|不可|千万别|暂不|先不要|别)(?:提前)?(?:透露|泄露|揭晓|点破|写出|暴露|明说)[^。！？；\n]*(?:真实身份|隐秘身份|卧底身份|幕后|卧底|真凶|结局|后续反转|以后|未来|其实|实为|伏笔|反转|读者)[^。！？；\n]*[。！？；]?/g,
-  /(?:其实|实则|实际上)(?:他|她|此人|对方)?(?:是|乃|背后)[^。！？；\n]*(?:卧底|凶手|幕后|真凶|叛徒|皇子|遗孤)[^。！？；\n]*(?:但|不过|暂时)[^。！？；\n]*(?:不要|不能|不可|暂不)[^。！？；\n]*[。！？；]?/g,
-  /表面(?:上)?[^，。！？；\n]{2,40}(?:实则|其实是|暗中实为)[^。！？；\n]{4,80}[。！？；]?/g,
-  /(?:为|以便)(?:后文|后续|将来|未来|第[一二三四五六七八九十百\d]+[卷章])[^。！？；\n]*(?:反转|揭晓|背叛|真相|伏笔)[^。！？；\n]*(?:做铺垫|埋线|埋下伏笔)[。！？；]?/g,
-]
+const BRACKET_SPOILER_RE =
+  /[（(【\[](?:剧透|保密|幕后|秘密|绝密|后续反转|未来反转|隐藏真相|secret|spoiler)[^）)】\]\n]{0,300}[）)】\]]/gi
+const NEGATIVE_PREFIX_RE = /(?:不要|切勿|严禁|不可|千万别|暂不|先不要|别)(?:提前)?(?:透露|泄露|揭晓|点破|写出|暴露|明说)/
+const NEGATIVE_TARGET_RE = /(?:真实身份|隐秘身份|卧底身份|幕后|卧底|真凶|结局|后续反转|以后|未来|其实|实为|伏笔|反转|读者)/
+const ACTUALLY_PREFIX_RE = /(?:其实|实则|实际上)(?:他|她|此人|对方)?(?:是|乃|背后)/
+const ACTUALLY_ROLE_RE = /(?:卧底|凶手|幕后|真凶|叛徒|皇子|遗孤)/
+const ACTUALLY_BUT_RE = /(?:但|不过|暂时)/
+const ACTUALLY_FORBID_RE = /(?:不要|不能|不可|暂不)/
+const SURFACE_RE = /表面(?:上)?/
+const SURFACE_TURN_RE = /(?:实则|其实是|暗中实为)/
+const FORESHADOW_PREFIX_RE = /(?:为|以便)(?:后文|后续|将来|未来|第[一二三四五六七八九十百\d]+[卷章])/
+const FORESHADOW_ACTION_RE = /(?:反转|揭晓|背叛|真相|伏笔)/
+const FORESHADOW_END_RE = /(?:做铺垫|埋线|埋下伏笔)/
+
+function isSpoilerClause(clause: string): boolean {
+  const s = clause.trim()
+  if (!s) return false
+  if (NEGATIVE_PREFIX_RE.test(s) && NEGATIVE_TARGET_RE.test(s)) return true
+  if (
+    ACTUALLY_PREFIX_RE.test(s) &&
+    ACTUALLY_ROLE_RE.test(s) &&
+    ACTUALLY_BUT_RE.test(s) &&
+    ACTUALLY_FORBID_RE.test(s)
+  ) {
+    return true
+  }
+  const surfIdx = s.search(SURFACE_RE)
+  if (surfIdx >= 0 && s.slice(surfIdx + 2).search(SURFACE_TURN_RE) >= 2) return true
+  return (
+    FORESHADOW_PREFIX_RE.test(s) &&
+    FORESHADOW_ACTION_RE.test(s) &&
+    FORESHADOW_END_RE.test(s)
+  )
+}
+
+function stripSpoilerClauses(raw: string): { text: string; count: number } {
+  let count = 0
+  let text = raw.replace(BRACKET_SPOILER_RE, () => {
+    count++
+    return ''
+  })
+  const parts = text.split(/([。！？；\n]+)/)
+  const kept: string[] = []
+  for (let i = 0; i < parts.length; i += 2) {
+    const clause = parts[i] ?? ''
+    const sep = parts[i + 1] ?? ''
+    if (isSpoilerClause(clause)) {
+      count++
+      if (sep.includes('\n')) kept.push('\n')
+      continue
+    }
+    kept.push(clause + sep)
+  }
+  text = kept.join('')
+  return { text, count }
+}
 
 function addSecretFragments(secrets: Set<string>, raw: string | undefined, minLen = 8) {
   const trimmed = raw?.trim()
@@ -104,16 +153,11 @@ export function sanitizeTextForWriter(
   let strippedCount = 0
   const warnings: string[] = []
 
-  for (const pattern of SPOILER_CLAUSE_PATTERNS) {
-    pattern.lastIndex = 0
-    const next = text.replace(pattern, () => {
-      strippedCount++
-      return ''
-    })
-    if (next !== text) {
-      warnings.push('已自动剥离包含剧透或否定式保密提醒的语句')
-      text = next
-    }
+  const clauseResult = stripSpoilerClauses(text)
+  if (clauseResult.count > 0) {
+    strippedCount += clauseResult.count
+    text = clauseResult.text
+    warnings.push('已自动剥离包含剧透或否定式保密提醒的语句')
   }
 
   for (const secret of secretSnippets) {

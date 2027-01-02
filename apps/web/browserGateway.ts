@@ -61,6 +61,10 @@ async function forward(ws: WebSocket, task: GatewayRequest, signal: AbortSignal)
     }
     const path = task.protocol === 'chat' ? '/chat/completions' : '/responses'
     const url = new URL(baseUrl(task.url) + path)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      send({ type: 'error', message: '客户端网关仅支持 http:// 或 https:// 地址' })
+      return
+    }
     endpoint = url.host
     loopback = /^(?:127(?:\.\d+){3}|localhost|\[::1\])$/.test(url.hostname)
     const options: RequestInit & { targetAddressSpace?: 'loopback' } = {
@@ -154,9 +158,22 @@ function openChannel(ws: WebSocket): Promise<string> {
   })
 }
 
+export function closeBrowserGateway() {
+  if (connection) {
+    try { connection.close() } catch {}
+    connection = undefined
+  }
+}
+
 export async function browserHeaders(): Promise<Record<string, string>> {
   // Don't require WebSocket support for server-only installations.
-  if (!Object.keys(localStorage).some(name => name.startsWith(prefix))) return {}
+  let hasLocalGateway = false
+  try {
+    hasLocalGateway = Object.keys(localStorage).some(name => name.startsWith(prefix))
+  } catch {
+    return {}
+  }
+  if (!hasLocalGateway) return {}
   if (!connection || connection.readyState >= WebSocket.CLOSING) {
     const url = new URL('/api/browser-gateway', location.href)
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'

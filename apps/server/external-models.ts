@@ -4,7 +4,7 @@ import type { IncomingMessage } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import type { ModelConfig, Settings, ThinkingLevel } from './settings.js'
-import { id, uid } from './util.js'
+import { id, IpRateLimiter, resolveClientIpFromHeaders, uid } from './util.js'
 
 export interface ExternalToolDef {
   name: string
@@ -252,7 +252,16 @@ function extractBearer(headers: IncomingMessage['headers']): string {
 }
 
 const MAX_PENDING_BRIDGE_SOCKETS = 20
+const MAX_PENDING_BRIDGE_PER_IP = 4
 const MAX_BRIDGE_WORKERS = 32
+const MAX_MCP_SESSIONS = 200
+const MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024
+const MAX_ACCUMULATED_TEXT_CHARS = 4 * 1024 * 1024
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/
+
+export function isValidMcpSessionId(sessionId: string): boolean {
+  return SAFE_SESSION_ID_RE.test(sessionId)
+}
 
 export class ExternalModelHub {
   readonly events = new EventEmitter()
@@ -260,12 +269,20 @@ export class ExternalModelHub {
   private mcpTasks = new Map<string, InternalMcpTask>()
   private waiters: Array<{
     target: string
+    keyId: string | null
     sessionId: string | null
     wake: (task: InternalMcpTask) => void
+    abort: () => void
   }> = []
   private workers = new Map<string, InternalBridgeWorker>()
   private pendingBridgeSockets = 0
-  private bridgeAuthFailures = new Map<string, { windowStart: number; count: number; bannedUntil: number }>()
+  private pendingBridgeByIp = new Map<string, number>()
+  private bridgeAuthLimiter = new IpRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    banMs: 60_000,
+    maxEntries: 500,
+  })
   private wss: WebSocketServer | null = null
   private sweepTimer: ReturnType<typeof setInterval> | null = null
 
@@ -327,7 +344,7 @@ export class ExternalModelHub {
       if (opts.supportsSampling !== undefined) existing.supportsSampling = opts.supportsSampling
       return true
     }
-    this.sessions.set(opts.sessionId, {
+      this.sessions.set(opts.sessionId, {
       sessionId: opts.sessionId,
       keyId: opts.keyId,
       ...(opts.oauthClientId ? { oauthClientId: opts.oauthClientId } : {}),
@@ -339,6 +356,15 @@ export class ExternalModelHub {
       lastSeenAt: now,
       pendingRequests: new Map(),
     })
+    if (this.sessions.size > MAX_MCP_SESSIONS) {
+      const idleOldest = [...this.sessions.values()]
+        .filter((s) => s.sessionId !== opts.sessionId && !s.sendSse && s.pendingRequests.size === 0)
+        .sort((a, b) => a.lastSeenAt - b.lastSeenAt)
+      for (const old of idleOldest) {
+        if (this.sessions.size <= MAX_MCP_SESSIONS) break
+        this.removeMcpSession(old.sessionId)
+      }
+    }
     this.events.emit('change')
     return true
   }
@@ -390,6 +416,17 @@ export class ExternalModelHub {
     this.events.emit('change')
   }
 
+  private abortWaiters(predicate: (w: (typeof this.waiters)[number]) => boolean) {
+    const keep: typeof this.waiters = []
+    const drop: typeof this.waiters = []
+    for (const w of this.waiters) {
+      if (predicate(w)) drop.push(w)
+      else keep.push(w)
+    }
+    this.waiters = keep
+    for (const w of drop) w.abort()
+  }
+
   removeMcpSession(sessionId: string, keyId?: string): boolean {
     const s = this.sessions.get(sessionId)
     if (!s) return false
@@ -400,6 +437,7 @@ export class ExternalModelHub {
     }
     s.pendingRequests.clear()
     this.sessions.delete(sessionId)
+    this.abortWaiters((w) => w.sessionId === sessionId)
     this.requeueTasksFor((t) => t.claimedSessionId === sessionId)
     this.events.emit('change')
     return true
@@ -425,6 +463,8 @@ export class ExternalModelHub {
   }
 
   disconnectKey(keyId: string) {
+    // Abort waiters for the revoked key BEFORE requeuing tasks so revoked clients never receive tasks.
+    this.abortWaiters((w) => w.keyId === keyId)
     for (const s of [...this.sessions.values()]) {
       if (s.keyId === keyId) this.removeMcpSession(s.sessionId)
     }
@@ -570,6 +610,9 @@ export class ExternalModelHub {
 
   private toClaimPayload(task: InternalMcpTask): ExternalTaskClaimPayload {
     const isolated = Boolean(task.request.isolatedSubagent)
+    const msgs = task.request.messages
+    const dupSingleMessage =
+      Array.isArray(msgs) && msgs.length === 1 && msgs[0].content === task.request.prompt
     return {
       taskId: task.taskId,
       target: task.target,
@@ -581,12 +624,12 @@ export class ExternalModelHub {
       ...(isolated
         ? {
             subagentHint:
-              '该任务属于防剧透隔离子任务（如执笔 writer）：强烈建议由宿主 Agent 拉起干净的无历史子 Agent，仅传入本任务中的 systemPrompt 与 prompt 执行，切勿把主会话中的隐藏设定或剧透上下文带入。',
+              '防剧透隔离子任务：请用干净无历史子 Agent，仅传本任务 systemPrompt 与 prompt。',
           }
         : {}),
       systemPrompt: task.request.system,
       prompt: task.request.prompt,
-      messages: task.request.messages,
+      messages: dupSingleMessage ? [] : msgs,
       tools: task.request.tools,
       maxTokens: task.request.maxTokens,
       thinkingLevel: task.request.thinkingLevel,
@@ -624,12 +667,15 @@ export class ExternalModelHub {
   ): ExternalTaskClaimPayload | null {
     const task = this.mcpTasks.get(taskId)
     if (!task) return null
-    if (task.status === 'claimed' && task.claimedBy !== claimedBy) return null
+    const sameOwner =
+      task.claimedKeyId === (owner?.keyId ?? null) &&
+      task.claimedSessionId === (owner?.sessionId ?? '')
+    if (task.status === 'claimed' && !sameOwner) return null
     task.status = 'claimed'
     task.claimedAt = Date.now()
     task.claimedBy = claimedBy
     task.claimedKeyId = owner?.keyId ?? null
-    task.claimedSessionId = owner?.sessionId ?? null
+    task.claimedSessionId = owner?.sessionId ?? ''
     task.request.onStatus?.(`外部 MCP Agent（${claimedBy}）已认领推理任务`)
     this.events.emit('change')
     return this.toClaimPayload(task)
@@ -645,6 +691,7 @@ export class ExternalModelHub {
   }): Promise<ExternalTaskClaimPayload | null> {
     const target = (opts.target || 'default').trim().toLowerCase()
     const waitMs = Math.max(0, Math.min(55_000, Math.round(opts.waitMs ?? 20_000)))
+    const normSessionId = opts.sessionId ?? ''
 
     // Immediately claim an already-queued matching task if available.
     for (const task of this.mcpTasks.values()) {
@@ -653,7 +700,7 @@ export class ExternalModelHub {
         task.claimedAt = Date.now()
         task.claimedBy = opts.claimedBy
         task.claimedKeyId = opts.keyId ?? null
-        task.claimedSessionId = opts.sessionId ?? null
+        task.claimedSessionId = normSessionId
         task.request.onStatus?.(`外部 MCP Agent（${opts.claimedBy}）已认领推理任务`)
         this.events.emit('change')
         return this.toClaimPayload(task)
@@ -664,9 +711,23 @@ export class ExternalModelHub {
 
     return new Promise<ExternalTaskClaimPayload | null>((resolve) => {
       let settled = false
+      const cleanup = () => {
+        const idx = this.waiters.indexOf(waiter)
+        if (idx >= 0) this.waiters.splice(idx, 1)
+      }
+      const abortWaiter = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        opts.signal?.removeEventListener('abort', onAbort)
+        cleanup()
+        resolve(null)
+      }
       const waiter = {
         target,
-        sessionId: opts.sessionId ?? null,
+        keyId: opts.keyId ?? null,
+        sessionId: normSessionId || null,
+        abort: abortWaiter,
         wake: (task: InternalMcpTask) => {
           if (settled) return
           settled = true
@@ -676,40 +737,24 @@ export class ExternalModelHub {
           task.claimedAt = Date.now()
           task.claimedBy = opts.claimedBy
           task.claimedKeyId = opts.keyId ?? null
-          task.claimedSessionId = opts.sessionId ?? null
+          task.claimedSessionId = normSessionId
           task.request.onStatus?.(`外部 MCP Agent（${opts.claimedBy}）已认领推理任务`)
           this.events.emit('change')
           resolve(this.toClaimPayload(task))
         },
       }
-      const cleanup = () => {
-        const idx = this.waiters.indexOf(waiter)
-        if (idx >= 0) this.waiters.splice(idx, 1)
-      }
-      const onAbort = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        cleanup()
-        resolve(null)
-      }
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        opts.signal?.removeEventListener('abort', onAbort)
-        cleanup()
-        resolve(null)
-      }, waitMs)
+      const onAbort = abortWaiter
+      const timer = setTimeout(abortWaiter, waitMs)
       opts.signal?.addEventListener('abort', onAbort, { once: true })
       this.waiters.push(waiter)
     })
   }
 
   private isTaskOwner(task: InternalMcpTask, owner?: { keyId?: string; sessionId?: string }): boolean {
+    if (task.status !== 'claimed') return false
     if (!owner) return true
-    if (task.claimedKeyId && owner.keyId && task.claimedKeyId !== owner.keyId) return false
-    if (task.claimedSessionId && owner.sessionId && task.claimedSessionId !== owner.sessionId) return false
-    return true
+    if (!task.claimedKeyId || !owner.keyId || task.claimedKeyId !== owner.keyId) return false
+    return (task.claimedSessionId ?? '') === (owner.sessionId ?? '')
   }
 
   reportMcpTaskProgress(
@@ -721,6 +766,9 @@ export class ExternalModelHub {
     if (!task) return false
     if (!this.isTaskOwner(task, owner)) return false
     if (opts.delta) {
+      if (task.accumulatedText.length + opts.delta.length > MAX_ACCUMULATED_TEXT_CHARS) {
+        return false
+      }
       task.accumulatedText += opts.delta
       task.request.onDelta?.(opts.delta)
     }
@@ -839,49 +887,10 @@ export class ExternalModelHub {
   // ==================== Local CLI / OpenAI Bridge WebSocket ====================
 
   private resolveBridgeClientIp(req: IncomingMessage): string {
-    const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1'
-    if (trustProxy) {
-      const forwarded = String(req.headers['x-forwarded-for'] ?? '')
-        .split(',')[0]
-        .trim()
-      if (forwarded) return forwarded
-    }
-    return req.socket?.remoteAddress || 'unknown'
-  }
-
-  private pruneBridgeAuthFailures() {
-    const now = Date.now()
-    for (const [ip, value] of this.bridgeAuthFailures) {
-      if (value.bannedUntil > 0 ? value.bannedUntil <= now : now - value.windowStart > 60_000) {
-        this.bridgeAuthFailures.delete(ip)
-      }
-    }
-    while (this.bridgeAuthFailures.size >= 500) {
-      const oldest = this.bridgeAuthFailures.keys().next().value
-      if (!oldest) break
-      this.bridgeAuthFailures.delete(oldest)
-    }
-  }
-
-  private isBridgeAuthAllowed(ip: string): boolean {
-    const failed = this.bridgeAuthFailures.get(ip)
-    return !(failed && failed.bannedUntil > Date.now())
-  }
-
-  private recordBridgeAuthFailure(ip: string) {
-    const now = Date.now()
-    const failed = this.bridgeAuthFailures.get(ip)
-    if (!failed || failed.bannedUntil > 0 || now - failed.windowStart > 60_000) {
-      this.pruneBridgeAuthFailures()
-      this.bridgeAuthFailures.set(ip, { windowStart: now, count: 1, bannedUntil: 0 })
-      return
-    }
-    const nextCount = failed.count + 1
-    this.bridgeAuthFailures.set(ip, {
-      windowStart: failed.windowStart,
-      count: nextCount,
-      bannedUntil: nextCount >= 20 ? now + 60_000 : 0,
-    })
+    return resolveClientIpFromHeaders(
+      req.socket?.remoteAddress || 'unknown',
+      req.headers['x-forwarded-for'],
+    )
   }
 
   installBridgeWebSocket(app: FastifyInstance, settings: Settings) {
@@ -889,8 +898,8 @@ export class ExternalModelHub {
     this.wss = wss
 
     app.server.on('upgrade', (req, socket, head) => {
-      const parsed = new URL(req.url || '/', 'http://localhost')
-      if (parsed.pathname !== '/api/mcp/bridge') return
+      const parsed = URL.parse(req.url || '/', 'http://localhost')
+      if (!parsed || parsed.pathname !== '/api/mcp/bridge') return
       if (typeof req.headers.origin === 'string' && req.headers.origin.trim()) {
         const origin = URL.parse(req.headers.origin.trim())
         if (
@@ -904,7 +913,7 @@ export class ExternalModelHub {
         }
       }
       const clientIp = this.resolveBridgeClientIp(req)
-      if (!this.isBridgeAuthAllowed(clientIp)) {
+      if (this.bridgeAuthLimiter.isBlocked(clientIp)) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
         socket.destroy()
         return
@@ -913,12 +922,12 @@ export class ExternalModelHub {
       if (token) {
         const keyInfo = settings.authenticateMcpKey(token)
         if (!keyInfo) {
-          this.recordBridgeAuthFailure(clientIp)
+          this.bridgeAuthLimiter.record(clientIp)
           socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
           socket.destroy()
           return
         }
-        this.bridgeAuthFailures.delete(clientIp)
+        this.bridgeAuthLimiter.reset(clientIp)
         if (this.workers.size >= MAX_BRIDGE_WORKERS) {
           socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
           socket.destroy()
@@ -929,7 +938,8 @@ export class ExternalModelHub {
         })
         return
       }
-      if (this.pendingBridgeSockets >= MAX_PENDING_BRIDGE_SOCKETS) {
+      const ipPending = this.pendingBridgeByIp.get(clientIp) ?? 0
+      if (this.pendingBridgeSockets >= MAX_PENDING_BRIDGE_SOCKETS || ipPending >= MAX_PENDING_BRIDGE_PER_IP) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
         socket.destroy()
         return
@@ -956,12 +966,18 @@ export class ExternalModelHub {
     let authenticatedKey = initialKeyInfo
     let worker: InternalBridgeWorker | null = null
     let isPendingAuth = !initialKeyInfo
-    if (isPendingAuth) this.pendingBridgeSockets++
+    if (isPendingAuth) {
+      this.pendingBridgeSockets++
+      this.pendingBridgeByIp.set(clientIp, (this.pendingBridgeByIp.get(clientIp) ?? 0) + 1)
+    }
 
     const releasePendingAuth = () => {
       if (!isPendingAuth) return
       isPendingAuth = false
       this.pendingBridgeSockets = Math.max(0, this.pendingBridgeSockets - 1)
+      const cur = (this.pendingBridgeByIp.get(clientIp) ?? 1) - 1
+      if (cur <= 0) this.pendingBridgeByIp.delete(clientIp)
+      else this.pendingBridgeByIp.set(clientIp, cur)
     }
 
     const registerWorker = (keyInfo: { id: string; name: string; prefix: string }) => {
@@ -997,7 +1013,7 @@ export class ExternalModelHub {
       if (!registerWorker(authenticatedKey)) return
     }
 
-    // Require hello-frame authentication within 10s when no header key was supplied.
+    // Require hello-frame authentication within 5s when no header key was supplied.
     const authTimer = authenticatedKey
       ? null
       : setTimeout(() => {
@@ -1008,7 +1024,7 @@ export class ExternalModelHub {
               socket.terminate()
             }
           }
-        }, 10_000)
+        }, 5_000)
 
     let alive = true
     const heartbeat = setInterval(() => {
@@ -1052,17 +1068,17 @@ export class ExternalModelHub {
       }
       if (frame.type === 'hello') {
         if (!authenticatedKey) {
-          if (!this.isBridgeAuthAllowed(clientIp)) {
+          if (this.bridgeAuthLimiter.isBlocked(clientIp)) {
             socket.close(4001, 'Too many failed authentication attempts')
             return
           }
           const verified = frame.key ? settings.authenticateMcpKey(frame.key) : null
           if (!verified) {
-            this.recordBridgeAuthFailure(clientIp)
+            this.bridgeAuthLimiter.record(clientIp)
             socket.close(4001, 'Unauthorized')
             return
           }
-          this.bridgeAuthFailures.delete(clientIp)
+          this.bridgeAuthLimiter.reset(clientIp)
           authenticatedKey = verified
           releasePendingAuth()
           if (authTimer) clearTimeout(authTimer)
@@ -1115,18 +1131,21 @@ export class ExternalModelHub {
             pending.reject(err)
             return
           }
-          const data = new ReadableStream<Uint8Array>({
-            start(controller) {
-              pending.stream = controller
+          const data = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                pending.stream = controller
+              },
+              cancel() {
+                activeWorker.pending.delete(frame.id)
+                pending.cleanup()
+                if (socket.readyState === WebSocket.OPEN) {
+                  socket.send(JSON.stringify({ type: 'cancel', id: frame.id }))
+                }
+              },
             },
-            cancel() {
-              activeWorker.pending.delete(frame.id)
-              pending.cleanup()
-              if (socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({ type: 'cancel', id: frame.id }))
-              }
-            },
-          })
+            new ByteLengthQueuingStrategy({ highWaterMark: MAX_STREAM_BUFFER_BYTES }),
+          )
           pending.resolve(
             new Response(data, {
               status: frame.status,
@@ -1136,17 +1155,36 @@ export class ExternalModelHub {
             }),
           )
         } else if (frame.type === 'chunk' && pending.stream) {
-          pending.stream.enqueue(Buffer.from(frame.text))
+          const chunkBuf = Buffer.from(frame.text)
+          if (pending.stream.desiredSize !== null && pending.stream.desiredSize - chunkBuf.byteLength < -MAX_STREAM_BUFFER_BYTES) {
+            activeWorker.pending.delete(frame.id)
+            pending.cleanup()
+            const err = new Error('本地桥接响应流积压超限，已中止')
+            pending.onFailure(err)
+            try { pending.stream.error(err) } catch {}
+            return
+          }
+          try { pending.stream.enqueue(chunkBuf) } catch {
+            activeWorker.pending.delete(frame.id)
+            pending.cleanup()
+          }
         } else if (frame.type === 'end' && pending.stream) {
           worker.pending.delete(frame.id)
           pending.cleanup()
-          pending.stream.close()
+          try { pending.stream.close() } catch {}
         }
         return
       }
 
       // Agent CLI task frames
       if (frame.type === 'delta') {
+        if (pending.accumulatedText.length + frame.text.length > MAX_ACCUMULATED_TEXT_CHARS) {
+          worker.pending.delete(frame.id)
+          pending.cleanup()
+          pending.reject(new Error('本地桥接输出超出大小上限'))
+          this.events.emit('change')
+          return
+        }
         pending.accumulatedText += frame.text
         pending.request.onDelta?.(frame.text)
       } else if (frame.type === 'thinking') {
@@ -1188,8 +1226,9 @@ export class ExternalModelHub {
     const live = [...this.workers.values()].filter((w) => w.socket.readyState === WebSocket.OPEN)
     if (!live.length) return undefined
     const target = parseExternalTarget(config.url, 'default')
-    const pool = wantOpenAi ? live.filter((w) => w.mode === 'openai') : live
-    const candidates = pool.length ? pool : live
+    // Never dispatch http_request frames to CLI workers.
+    const candidates = wantOpenAi ? live.filter((w) => w.mode === 'openai') : live
+    if (!candidates.length) return undefined
     const matched =
       target === 'default'
         ? candidates

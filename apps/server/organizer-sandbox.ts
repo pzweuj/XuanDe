@@ -21,7 +21,12 @@ const MAX_PLAN_BYTES = 12 * 1024 * 1024
 
 let cachedPython: string | null | undefined
 
+export function isSandboxPythonEnabled(): boolean {
+  return process.env.XUANDE_SANDBOX_PYTHON !== 'false'
+}
+
 export function findPythonBinary(): string | null {
+  if (!isSandboxPythonEnabled()) return null
   if (cachedPython !== undefined) return cachedPython
   const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']
   for (const cmd of candidates) {
@@ -131,8 +136,7 @@ export function createOrganizerSandbox(
   signal: AbortSignal,
   validatePlanRaw: (raw: string) => PlanValidationSummary,
 ): OrganizerSandbox {
-  const pythonDisabled = process.env.XUANDE_SANDBOX_PYTHON === 'false'
-  const pythonBin = pythonDisabled ? null : findPythonBinary()
+  const pythonBin = findPythonBinary()
   const workDir = mkdtempSync(join(tmpdir(), SANDBOX_PREFIX))
   const realWorkDir = realpathSync(workDir)
   const inboxDir = join(workDir, 'inbox')
@@ -154,8 +158,8 @@ export function createOrganizerSandbox(
       wordCount: wordCount(f.content),
     })
   }
-  writeFileSync(join(workDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
-  writeFileSync(join(workDir, 'existing_book.json'), JSON.stringify(existingBook, null, 2), 'utf8')
+  writeFileSync(join(workDir, 'manifest.json'), JSON.stringify(manifest), 'utf8')
+  writeFileSync(join(workDir, 'existing_book.json'), JSON.stringify(existingBook), 'utf8')
 
   const children = new Set<ChildProcess>()
   let stepCounter = 0
@@ -182,12 +186,17 @@ export function createOrganizerSandbox(
   const readPlanRaw = (): string | null => {
     const planPath = join(workDir, 'plan.json')
     if (!existsSync(planPath)) return null
-    const st = statSync(planPath)
-    if (st.size === 0) return null
+    const realPlan = realpathSync(planPath)
+    const realRel = relative(realWorkDir, realPlan)
+    if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) {
+      throw new Error('禁止通过符号链接读取沙箱目录之外的 plan.json')
+    }
+    const st = statSync(realPlan)
+    if (!st.isFile() || st.size === 0) return null
     if (st.size > MAX_PLAN_BYTES) {
       throw new Error(`plan.json 体积超过上限（${Math.round(st.size / 1024 / 1024)} MB）`)
     }
-    return readFileSync(planPath, 'utf8')
+    return readFileSync(realPlan, 'utf8')
   }
 
   const killProcessTree = (child: ChildProcess) => {
@@ -310,19 +319,84 @@ export function createOrganizerSandbox(
       if (!code.trim()) return textResult({ error: 'Python 代码不能为空' })
       const timeoutMs = Math.max(3, Math.min(60, Math.round(Number(params.timeoutSec || 30)))) * 1000
       const scriptName = `_step_${++stepCounter}.py`
-      const prelude =
-        process.platform === 'linux'
-          ? [
-              'try:',
-              '    import resource as _r',
-              '    _r.setrlimit(_r.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))',
-              '    _r.setrlimit(_r.RLIMIT_NOFILE, (64, 64))',
-              '    _r.setrlimit(_r.RLIMIT_CPU, (60, 60))',
-              'except Exception:',
-              '    pass',
-              '',
-            ].join('\n')
-          : ''
+      const preludeLines = [
+        'def _xd_init():',
+        '    import os as _xd_os, sys as _xd_sys',
+        '    _xd_nc = _xd_os.path.normcase',
+        '    _xd_work = _xd_nc(_xd_os.path.realpath(_xd_os.getcwd()))',
+        '    _xd_read_roots = {_xd_work}',
+        '    for _p in [_xd_sys.prefix, _xd_sys.base_prefix, _xd_sys.exec_prefix, _xd_sys.base_exec_prefix, _xd_os.path.dirname(_xd_sys.executable), _xd_os.path.dirname(_xd_os.__file__), *_xd_sys.path]:',
+        '        if isinstance(_p, str) and _p:',
+        '            try:',
+        '                _rp = _xd_nc(_xd_os.path.realpath(_p))',
+        '                if _rp and _rp not in ("/", "\\\\") and not (_xd_os.name == "nt" and len(_rp) <= 3):',
+        '                    _xd_read_roots.add(_rp)',
+        '            except Exception:',
+        '                pass',
+        '    def _xd_under(p, root):',
+        '        try:',
+        '            return p == root or p.startswith(root + _xd_os.sep)',
+        '        except Exception:',
+        '            return False',
+        '    def _xd_norm(raw):',
+        '        if isinstance(raw, bytes):',
+        '            raw = raw.decode("utf-8", "surrogateescape")',
+        '        if not isinstance(raw, str) or not raw:',
+        '            return ""',
+        '        return _xd_nc(_xd_os.path.realpath(_xd_os.path.abspath(raw)))',
+        '    def _xd_check_read(raw):',
+        '        if isinstance(raw, int):',
+        '            return',
+        '        p = _xd_norm(raw)',
+        '        if p in (_xd_nc("/dev/null"), _xd_nc("nul")):',
+        '            return',
+        '        if not any(_xd_under(p, r) for r in _xd_read_roots):',
+        '            raise PermissionError("Sandbox policy denied read: " + str(raw))',
+        '    def _xd_check_work(raw):',
+        '        if isinstance(raw, int):',
+        '            raise PermissionError("Sandbox policy denied fd op")',
+        '        p = _xd_norm(raw)',
+        '        if not _xd_under(p, _xd_work):',
+        '            raise PermissionError("Sandbox policy denied write: " + str(raw))',
+        '    _xd_blocked = ("ctypes.", "subprocess.", "os.system", "os.spawn", "os.exec", "os.fork", "os.posix_spawn", "os.setsid", "os.symlink", "os.link", "socket.__new__", "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto", "socket.sendmsg", "urllib.Request", "http.client.", "ftplib.", "smtplib.", "webbrowser.open")',
+        '    _xd_work_events = ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.truncate", "os.chdir", "shutil.rmtree")',
+        '    _xd_pair_events = ("os.rename", "os.replace", "shutil.move", "shutil.copyfile")',
+        '    _xd_wflags = _xd_os.O_WRONLY | _xd_os.O_RDWR | _xd_os.O_APPEND | _xd_os.O_CREAT | _xd_os.O_TRUNC',
+        '    def _xd_hook(event, args):',
+        '        for _b in _xd_blocked:',
+        '            if event == _b or (_b.endswith(".") and event.startswith(_b)):',
+        '                raise PermissionError("Sandbox policy denied: " + event)',
+        '        if event == "open" and len(args) >= 3:',
+        '            path, mode, flags = args[0], args[1], args[2]',
+        '            if isinstance(path, int):',
+        '                return',
+        '            is_write = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (isinstance(flags, int) and bool(flags & _xd_wflags))',
+        '            if is_write:',
+        '                _xd_check_work(path)',
+        '            else:',
+        '                _xd_check_read(path)',
+        '        elif event in ("os.listdir", "os.scandir") and args:',
+        '            _xd_check_read(args[0] if args[0] is not None else ".")',
+        '        elif event in _xd_work_events and args:',
+        '            _xd_check_work(args[0])',
+        '        elif event in _xd_pair_events and len(args) >= 2:',
+        '            _xd_check_work(args[0])',
+        '            _xd_check_work(args[1])',
+      ]
+      if (process.platform === 'linux') {
+        preludeLines.push(
+          '    try:',
+          '        import resource as _r',
+          '        _r.setrlimit(_r.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))',
+          '        _r.setrlimit(_r.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))',
+          '        _r.setrlimit(_r.RLIMIT_NOFILE, (64, 64))',
+          '        _r.setrlimit(_r.RLIMIT_CPU, (60, 60))',
+          '    except Exception:',
+          '        pass',
+        )
+      }
+      preludeLines.push('    _xd_sys.addaudithook(_xd_hook)', '_xd_init()', 'del _xd_init', '')
+      const prelude = preludeLines.join('\n')
       writeFileSync(join(workDir, scriptName), prelude + code, 'utf8')
 
       const env: Record<string, string> = {

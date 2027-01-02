@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { atomic, closeDb, fail, hash, id, migrate, openDb, read, transaction, uid } from './util.js'
+import { dirname, join, resolve, sep } from 'node:path'
+import { atomic, closeDb, fail, hash, id, migrate, openDb, parseChineseNumber, read, transaction, uid } from './util.js'
 import {
   chapterStoryboardSchema,
   characterSchema,
@@ -79,47 +79,7 @@ interface Chapter {
   targetWords: number | null
 }
 function parseOrderNum(raw: string): number | null {
-  if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10)
-  const digits: Record<string, number> = {
-    零: 0,
-    〇: 0,
-    一: 1,
-    壹: 1,
-    二: 2,
-    两: 2,
-    贰: 2,
-    三: 3,
-    叁: 3,
-    四: 4,
-    肆: 4,
-    五: 5,
-    伍: 5,
-    六: 6,
-    陆: 6,
-    七: 7,
-    柒: 7,
-    八: 8,
-    捌: 8,
-    九: 9,
-    玖: 9,
-  }
-  const units: Record<string, number> = { 十: 10, 拾: 10, 百: 100, 佰: 100, 千: 1000, 仟: 1000 }
-  let total = 0
-  let cur = 0
-  let seen = false
-  for (const ch of raw) {
-    if (ch in digits) {
-      cur = digits[ch]
-      seen = true
-    } else if (ch in units) {
-      total += (cur || 1) * units[ch]
-      cur = 0
-      seen = true
-    } else {
-      return null
-    }
-  }
-  return seen ? total + cur : null
+  return parseChineseNumber(raw)
 }
 
 function volumeSortKey(name: string, fallback: number): [number, number, number] {
@@ -734,22 +694,7 @@ export class Book {
     ]
   }
   deleteChapter(cid: string) {
-    const ch = this.chapter(cid)
-    this.assertChapterIdle(ch)
-    let filesToRemove: string[] = []
-    transaction(this.db, () => {
-      filesToRemove = this.deleteChapterCore(ch)
-      const rest = this.chapters()
-      rest.forEach((c, i) => this.db.prepare('UPDATE chapters SET position=? WHERE id=?').run(i + 1, c.id))
-      if (ch.revision) this.invalidate(ch.position)
-    })
-    for (const p of filesToRemove) {
-      if (existsSync(p)) unlinkSync(p)
-    }
-    this.checked.delete(ch.id)
-    this.draftWordCountCache.delete(ch.id)
-    this.outlinePresenceCache.delete(ch.id)
-    this.manifest()
+    this.deleteChapters([cid])
   }
   deleteChapters(cids: string[]) {
     const unique = [...new Set(cids.map((c) => uid.parse(c)))]
@@ -904,7 +849,14 @@ export class Book {
     )
   }
   path(ch: Chapter) {
-    return join(this.root, 'manuscript', ch.volume, ch.id + '.md')
+    validateVolume(ch.volume)
+    const safeId = uid.parse(ch.id)
+    const base = resolve(this.root, 'manuscript')
+    const full = resolve(base, ch.volume, safeId + '.md')
+    if (!full.startsWith(base + sep) && full !== base) {
+      fail(400, '章节文件路径越权')
+    }
+    return full
   }
   revision(rid: string) {
     const path = join(this.meta, 'revisions', uid.parse(rid) + '.md')
@@ -1754,7 +1706,8 @@ export class Book {
     }
 
     // Support multi-term queries (space-separated AND) with FTS5 external-content BM25 ranking
-    const terms = needle.split(/\s+/).filter(Boolean)
+    const needleCapped = needle.slice(0, 500)
+    const terms = needleCapped.split(/\s+/).filter(Boolean).slice(0, 16)
     const allFtsReady = terms.length > 0 && terms.every((t) => Array.from(t).length >= 3)
     let matchedRows: Record<string, unknown>[]
     if (allFtsReady) {
@@ -2326,8 +2279,11 @@ export class Book {
     const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''
     const rows = this.db
       .prepare(`SELECT * FROM editorial_decisions ${where} ORDER BY created DESC, rowid DESC`)
-      .all(...params)
-    return rows.map((r) => ({
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapDecisionRow(r))
+  }
+  private mapDecisionRow(r: Record<string, unknown>): EditorialDecision {
+    return {
       id: String(r.id),
       scope: String(r.scope) as EditorialDecision['scope'],
       scopeId: String(r.scope_id),
@@ -2337,7 +2293,7 @@ export class Book {
       sourceRun: String(r.source_run),
       created: Number(r.created),
       updated: Number(r.updated),
-    }))
+    }
   }
   activeDecisionsForChapter(cid: string): EditorialDecision[] {
     const ch = this.chapter(cid)
@@ -2352,18 +2308,7 @@ export class Book {
     const r = this.db
       .prepare('SELECT * FROM editorial_decisions WHERE id=?')
       .get(uid.parse(did)) as Record<string, unknown> | undefined
-    if (!r) return null
-    return {
-      id: String(r.id),
-      scope: String(r.scope) as EditorialDecision['scope'],
-      scopeId: String(r.scope_id),
-      category: String(r.category) as EditorialDecision['category'],
-      content: String(r.content),
-      status: String(r.status) as EditorialDecision['status'],
-      sourceRun: String(r.source_run),
-      created: Number(r.created),
-      updated: Number(r.updated),
-    }
+    return r ? this.mapDecisionRow(r) : null
   }
   upsertDecision(input: {
     id?: string
@@ -2420,34 +2365,7 @@ export class Book {
     const res = this.db.prepare('DELETE FROM editorial_decisions WHERE id=?').run(uid.parse(did))
     if (!res.changes) fail(404, '决议条目不存在')
   }
-  annotations(cid: string): AnnotationRecord[] {
-    this.chapter(cid)
-    const rows = this.db
-      .prepare('SELECT * FROM annotations WHERE chapter=? ORDER BY start_offset ASC, created ASC')
-      .all(cid)
-    return rows.map((r) => ({
-      id: String(r.id),
-      chapter: String(r.chapter),
-      draftHash: String(r.draft_hash),
-      source: String(r.source) as AnnotationSource,
-      quote: String(r.quote),
-      startOffset: Number(r.start_offset),
-      endOffset: Number(r.end_offset),
-      severity: (String(r.severity) || 'minor') as AnnotationRecord['severity'],
-      type: String(r.type),
-      issue: String(r.issue),
-      evidence: String(r.evidence),
-      suggestion: String(r.suggestion),
-      authorNote: String(r.author_note),
-      status: String(r.status) as AnnotationStatus,
-      runId: String(r.run_id),
-      created: Number(r.created),
-      updated: Number(r.updated),
-    }))
-  }
-  getAnnotation(aid: string): AnnotationRecord {
-    const r = this.db.prepare('SELECT * FROM annotations WHERE id=?').get(uid.parse(aid))
-    if (!r) fail(404, '批注不存在')
+  private mapAnnotationRow(r: Record<string, unknown>): AnnotationRecord {
     return {
       id: String(r.id),
       chapter: String(r.chapter),
@@ -2467,6 +2385,20 @@ export class Book {
       created: Number(r.created),
       updated: Number(r.updated),
     }
+  }
+  annotations(cid: string): AnnotationRecord[] {
+    this.chapter(cid)
+    const rows = this.db
+      .prepare('SELECT * FROM annotations WHERE chapter=? ORDER BY start_offset ASC, created ASC')
+      .all(cid) as Record<string, unknown>[]
+    return rows.map((r) => this.mapAnnotationRow(r))
+  }
+  getAnnotation(aid: string): AnnotationRecord {
+    const r = this.db.prepare('SELECT * FROM annotations WHERE id=?').get(uid.parse(aid)) as
+      | Record<string, unknown>
+      | undefined
+    if (!r) fail(404, '批注不存在')
+    return this.mapAnnotationRow(r)
   }
   addAnnotation(input: {
     chapter: string
@@ -2577,26 +2509,8 @@ export class Book {
       .prepare(
         `SELECT * FROM annotations WHERE chapter=? AND id IN (${placeholders}) ORDER BY start_offset ASC, created ASC`,
       )
-      .all(cid, ...uniqueIds)
-    return rows.map((r) => ({
-      id: String(r.id),
-      chapter: String(r.chapter),
-      draftHash: String(r.draft_hash),
-      source: String(r.source) as AnnotationSource,
-      quote: String(r.quote),
-      startOffset: Number(r.start_offset),
-      endOffset: Number(r.end_offset),
-      severity: (String(r.severity) || 'minor') as AnnotationRecord['severity'],
-      type: String(r.type),
-      issue: String(r.issue),
-      evidence: String(r.evidence),
-      suggestion: String(r.suggestion),
-      authorNote: String(r.author_note),
-      status: String(r.status) as AnnotationStatus,
-      runId: String(r.run_id),
-      created: Number(r.created),
-      updated: Number(r.updated),
-    }))
+      .all(cid, ...uniqueIds) as Record<string, unknown>[]
+    return rows.map((r) => this.mapAnnotationRow(r))
   }
   clearAiAnnotations(cid: string, sources: AnnotationSource[] = ['continuity', 'editor', 'storyboard']) {
     if (!sources.length) return
@@ -2906,6 +2820,9 @@ export class Library {
     uid.parse(bid)
     const dir = join(this.path, bid)
     if (!existsSync(dir)) fail(404, '作品不存在')
+    if (this.isBusy(bid) || this.isPinned(bid)) {
+      fail(409, '作品有进行中的任务或活动连接，暂不可删除')
+    }
     this.evictBook(bid)
     rmSync(dir, { recursive: true, force: true })
   }

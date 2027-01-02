@@ -15,6 +15,11 @@ services:
     volumes:
       - xuande-data:/data
     mem_limit: 512m
+    pids_limit: 256
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 volumes:
   xuande-data:

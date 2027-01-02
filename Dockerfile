@@ -30,6 +30,33 @@ RUN addgroup -g 1000 node \
         /usr/lib/python3*/turtledemo \
         /usr/lib/python3*/unittest \
         /usr/lib/python3*/test \
+        /usr/lib/python3*/venv \
+        /usr/lib/python3*/xmlrpc \
+        /usr/lib/python3*/wsgiref \
+        /usr/lib/python3*/curses \
+        /usr/lib/python3*/email \
+        /usr/lib/python3*/http \
+        /usr/lib/python3*/urllib \
+        /usr/lib/python3*/asyncio \
+        /usr/lib/python3*/multiprocessing \
+        /usr/lib/python3*/sqlite3 \
+        /usr/lib/python3*/dbm \
+        /usr/lib/python3*/ctypes \
+        /usr/lib/python3*/zoneinfo \
+        /usr/lib/python3*/config-* \
+        /usr/lib/python3*/pydoc.py \
+        /usr/lib/python3*/doctest.py \
+        /usr/lib/python3*/pdb.py \
+        /usr/lib/python3*/turtle.py \
+        /usr/lib/python3*/profile.py \
+        /usr/lib/python3*/cProfile.py \
+        /usr/lib/python3*/ftplib.py \
+        /usr/lib/python3*/imaplib.py \
+        /usr/lib/python3*/poplib.py \
+        /usr/lib/python3*/smtplib.py \
+        /usr/lib/python3*/nntplib.py \
+        /usr/lib/python3*/socketserver.py \
+    && find /usr/lib/python3* -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete \
     && mkdir -p /data \
     && chown node:node /data
 WORKDIR /app

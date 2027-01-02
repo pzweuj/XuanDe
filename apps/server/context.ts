@@ -758,23 +758,30 @@ export function material(
   }
   if (wordBudget) {
     scenePack.targetWords = wordBudget.target
-    scenePack.wordBudget = {
-      target: wordBudget.target,
-      min: wordBudget.min,
-      max: wordBudget.max,
-      tolerancePct: wordBudget.tolerancePct,
-      guide: `本场基准约 ${wordBudget.target} 字，允许范围 ${wordBudget.min}–${wordBudget.max} 字（±${wordBudget.tolerancePct}%），请紧扣该篇幅控制节奏。`,
-    }
+    scenePack.wordBudget = preloaded
+      ? {
+          target: wordBudget.target,
+          min: wordBudget.min,
+          max: wordBudget.max,
+          tolerancePct: wordBudget.tolerancePct,
+        }
+      : {
+          target: wordBudget.target,
+          min: wordBudget.min,
+          max: wordBudget.max,
+          tolerancePct: wordBudget.tolerancePct,
+          guide: `本场基准约 ${wordBudget.target} 字，允许范围 ${wordBudget.min}–${wordBudget.max} 字（±${wordBudget.tolerancePct}%），请紧扣该篇幅控制节奏。`,
+        }
   }
   if (scene.tone?.trim()) scenePack.tone = scene.tone.trim()
 
-  const pack: Record<string, unknown> = {
-    scene: scenePack,
-    facts: filterFacts([...records, ...extra], scene, day, canonical),
-  }
+  // Static styleReferences FIRST so multi-scene calls get prefix-cache hits on identical reference excerpts.
+  const pack: Record<string, unknown> = {}
+  if (preloaded?.styleReferences?.length) pack.styleReferences = preloaded.styleReferences
+  pack.scene = scenePack
+  pack.facts = filterFacts([...records, ...extra], scene, day, canonical)
   if (characters.length) pack.characters = characters
   if (lore.length) pack.lore = lore
-  if (preloaded?.styleReferences?.length) pack.styleReferences = preloaded.styleReferences
   if (previousExcerpt.trim()) pack.previousExcerpt = previousExcerpt.trim()
   return pack as {
     scene: { pov: string; time: string; goal: string; characters: string[]; visible: string[] }
@@ -885,11 +892,11 @@ export function buildChapterDraftPayload(
     book, cid, scenes, book.sceneDays(cid, scenes), '',
   )
   const payload = stripEmpty({
-    scenes: sceneMaterials,
+    styleReferences,
     characters: [...charMap.values()],
     lore: [...loreMap.values()],
-    styleReferences,
     chapterWordBudget: resolveChapterWordBudget(book, cid),
+    scenes: sceneMaterials,
     task: '按 scenes 顺序一次写完本章全部场景。每场只使用该场视角可知的信息，承接前场动作与状态，自然过渡。以 chapterWordBudget 为全章篇幅目标，分场字数仅供分配节奏。只输出完整章节正文，不附标题、场次编号、提纲或说明。',
   })
   return { payload, usedSources: [...usedSources] }
@@ -967,7 +974,6 @@ export function buildRevisionPayload(
           : actualWords > chapterWordBudget.max
             ? 'over'
             : 'ok',
-      guide: wordDirective,
     }
   }
   if (reviewIssues.length) payload.reviewIssues = reviewIssues
@@ -1025,10 +1031,7 @@ export function buildLengthAdjustPayload(
     tolerancePct: budget.tolerancePct,
     suggestedDelta: mode === 'expand' ? deltaWords : -deltaWords,
   }
-  payload.chapterWordBudget = {
-    ...budget,
-    guide: `最终成品字数请务必落在 ${budget.min}–${budget.max} 字之间，并尽量贴近基准 ${budget.target} 字。`,
-  }
+  payload.chapterWordBudget = budget
   if (instruction.trim()) payload.authorInstruction = instruction.trim()
   payload.task = task
 
@@ -1568,14 +1571,11 @@ export function buildArchiveExistingAssets(
 
 export function buildSinglePassArchivePrompt(factFormatText: string): string {
   return (
-    '一次性完成按实际正文分场与正史/资产抽取，快速扫读并直接输出紧凑 JSON 对象（无需冗长推演）：' +
-    '{"segments":[{"id":"s1","start":"该场开头逐字引文（直接复制该场前10~25字，不加省略号）","time":"正文支持的日期或相对时间，不明填未知","pov":"视角人物"}],' +
-    '"facts":[...],"uses":[{"source":"前文状态ID","quote":"本章实际依赖该状态的逐字原句"}],' +
-    '"proposals":[可选，用于新建重要人物/关键设定，或根据本章实际剧情覆盖更新 existingAssets 中已有的人物/物品/地点/势力/规则设定；每章最多6条，无变化则省略或[]]}。' +
-    'segments 第一项从正文首句开始，仅在明确时间跳转、地点切换或视角切换处分场，每项 id 依次为 s1、s2…。' +
-    'facts 中每项的 scene 填写对应的 segment id（如 "s1"），字段规则：' +
+    '一次性按实际正文分场并抽取正史与资产提案，直接输出紧凑 JSON（格式见 write_task_file）：' +
+    'segments 首项从正文首句起，仅在时间跳转/地点切换/视角切换时分场，id 依次 s1/s2…，start 逐字复制开头 10~25 字。' +
+    'facts[].scene 填 segment id；默认值省略（certainty=explicit、audience=visible、action=set、windowDays=null、topics=[] 均不写）。' +
     factFormatText +
-    ' proposals 每项 {kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{人物含name及变更字段如identity/faction/status/appearance/personality/motivation/relationships/background/customFields等，其中customFields为[{label:"已有或新增自定义条目名",value:"最新内容",visibility:"public"|"secret"}]；词条含title及变更字段如category/summary/content/visibility等}}。更新已有设定时 data 只填确实发生变化的最新字段值（可直接覆盖过时旧值，含 existingAssets 中人物已建的空或已有 customFields；更新已有 customFields 时保持原 label 且勿将 secret 误改为 public），未变化字段省略。前文索引仅用于关联，不充当新事实的证据。'
+    ' proposals 仅填新增重要人物/设定或覆盖更新 existingAssets 实质变化（每章0~6条，无变化省略；更新 customFields 保持原 label 勿降级 secret）。前文索引仅用于关联 uses。'
   )
 }
 

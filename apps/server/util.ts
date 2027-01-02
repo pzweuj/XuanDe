@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 
@@ -28,6 +28,8 @@ export const uid = z.string().uuid()
 export const label = z.string().trim().min(1).max(240)
 export const prose = z.string().max(2_000_000)
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex')
+export const makeSessionId = (bookId: string, role: string, cfgId: string, suffix = '') =>
+  `xd:${hash(`${bookId}:${role}:${cfgId}:${suffix}`).slice(0, 32)}`
 export class Problem extends Error {
   statusCode: number
   constructor(code: number, message: string) {
@@ -57,6 +59,13 @@ export const read = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : ''
 export function openDb(path: string) {
   mkdirSync(dirname(path), { recursive: true })
   const db = new DatabaseSync(path)
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(path, 0o600)
+    } catch {
+      // ignore chmod errors on special filesystems
+    }
+  }
   db.exec(
     'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0; PRAGMA journal_size_limit=8388608;',
   )
@@ -239,15 +248,17 @@ export function jsonResult(text: string): unknown {
     lastErr = res.err
   }
 
-  // Scan all balanced top-level {...} or [...] blocks and return the largest valid JSON structure.
+  // Scan balanced top-level {...} or [...] blocks and return the largest valid JSON structure.
   let best: { value: unknown; length: number } | null = null
   let hasUnclosed = false
   const firstOpenIdx = cleaned.search(/[{\[]/)
   const firstOpenChar = firstOpenIdx >= 0 ? cleaned[firstOpenIdx] : ''
   let firstOpenUnclosed = false
+  let unclosedScans = 0
   for (let start = 0; start < cleaned.length; start++) {
     const open = cleaned[start]
     if (open !== '{' && open !== '[') continue
+    if (unclosedScans >= 8) break
     const close = open === '{' ? '}' : ']'
     let depth = 0
     let inStr = false
@@ -273,6 +284,7 @@ export function jsonResult(text: string): unknown {
     }
     if (matchedEnd < 0) {
       hasUnclosed = true
+      unclosedScans++
       if (start === firstOpenIdx) firstOpenUnclosed = true
       continue
     }
@@ -353,4 +365,159 @@ export async function runParallelFailFast<T>(
       parentSignal.removeEventListener('abort', onParentAbort)
     }
   }
+}
+
+export function parseTrustProxy(): boolean | number {
+  const raw = (process.env.TRUST_PROXY ?? '').trim().toLowerCase()
+  if (!raw || raw === 'false' || raw === '0') return false
+  if (raw === 'true') return 1
+  const hops = Number.parseInt(raw, 10)
+  return Number.isFinite(hops) && hops > 0 && /^\d+$/.test(raw) ? hops : false
+}
+
+export function resolveClientIpFromHeaders(
+  socketIp: string,
+  xffHeader: string | string[] | undefined,
+): string {
+  const hops = parseTrustProxy()
+  if (!hops || typeof hops !== 'number') return socketIp || 'unknown'
+  const raw = Array.isArray(xffHeader) ? xffHeader.join(',') : (xffHeader ?? '')
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!parts.length) return socketIp || 'unknown'
+  return parts[Math.max(0, parts.length - hops)] || socketIp || 'unknown'
+}
+
+export class IpRateLimiter {
+  private readonly map = new Map<string, { since: number; count: number; until?: number }>()
+  constructor(
+    private readonly opts: {
+      windowMs: number
+      max: number
+      banMs?: number
+      maxEntries?: number
+    },
+  ) {}
+
+  prune(now = Date.now()) {
+    const { windowMs, banMs = 0 } = this.opts
+    for (const [k, v] of this.map) {
+      const expired = v.until ? now >= v.until : now - v.since > windowMs
+      if (expired && now - v.since > Math.max(windowMs, banMs)) {
+        this.map.delete(k)
+      }
+    }
+  }
+
+  private ensureRoom(key: string, now: number) {
+    const maxEntries = this.opts.maxEntries ?? 500
+    if (this.map.has(key) || this.map.size < maxEntries) return
+    this.prune(now)
+    if (this.map.size < maxEntries) return
+    const oldest = this.map.keys().next().value
+    if (oldest !== undefined) this.map.delete(oldest)
+  }
+
+  isBlocked(key: string, now = Date.now()): boolean {
+    const entry = this.map.get(key)
+    if (!entry) return false
+    if (entry.until && now < entry.until) return true
+    if (entry.until && now >= entry.until) {
+      this.map.delete(key)
+      return false
+    }
+    if (now - entry.since > this.opts.windowMs) {
+      this.map.delete(key)
+      return false
+    }
+    return entry.count >= this.opts.max
+  }
+
+  retryAfterSec(key: string, now = Date.now()): number {
+    const entry = this.map.get(key)
+    if (!entry) return 1
+    const target = entry.until ?? entry.since + this.opts.windowMs
+    return Math.max(1, Math.ceil((target - now) / 1000))
+  }
+
+  record(key: string, now = Date.now()): boolean {
+    this.ensureRoom(key, now)
+    let entry = this.map.get(key)
+    if (!entry || (entry.until ? now >= entry.until : now - entry.since > this.opts.windowMs)) {
+      entry = { since: now, count: 0 }
+    }
+    entry.count++
+    if (this.opts.banMs && entry.count >= this.opts.max) {
+      entry.until = now + this.opts.banMs
+    }
+    this.map.set(key, entry)
+    return entry.until ? now < entry.until : entry.count > this.opts.max
+  }
+
+  checkAndRecord(key: string, now = Date.now()): { ok: true } | { ok: false; retryAfterSec: number } {
+    if (this.isBlocked(key, now)) {
+      return { ok: false, retryAfterSec: this.retryAfterSec(key, now) }
+    }
+    this.record(key, now)
+    return { ok: true }
+  }
+
+  reset(key: string) {
+    this.map.delete(key)
+  }
+}
+
+const CN_DIGITS: Record<string, number> = {
+  零: 0, 〇: 0, 一: 1, 壹: 1, 二: 2, 两: 2, 贰: 2, 三: 3, 叁: 3, 四: 4, 肆: 4,
+  五: 5, 伍: 5, 六: 6, 陆: 6, 七: 7, 柒: 7, 八: 8, 捌: 8, 九: 9, 玖: 9,
+}
+const CN_UNITS: Record<string, number> = {
+  十: 10, 拾: 10, 百: 100, 佰: 100, 千: 1000, 仟: 1000, 万: 10000,
+}
+
+export function parseChineseNumber(raw: string): number | null {
+  const s = raw.trim()
+  if (!s) return null
+  if (/^\d+$/.test(s)) return Number.parseInt(s, 10)
+  let total = 0
+  let section = 0
+  let cur = 0
+  let seen = false
+  for (const ch of s) {
+    if (ch in CN_DIGITS) {
+      cur = CN_DIGITS[ch]
+      seen = true
+    } else if (ch in CN_UNITS) {
+      const unit = CN_UNITS[ch]
+      if (unit === 10000) {
+        total += (section + cur || 1) * unit
+        section = 0
+      } else {
+        section += (cur || 1) * unit
+      }
+      cur = 0
+      seen = true
+    } else {
+      return null
+    }
+  }
+  return seen ? total + section + cur : null
+}
+
+export function stripEmpty<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripEmpty(item)) as T
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || v === null || v === '') continue
+      if (Array.isArray(v) && v.length === 0) continue
+      out[k] = stripEmpty(v)
+    }
+    return out as T
+  }
+  return value
 }

@@ -52,8 +52,6 @@ import {
   type WriterMode,
 } from './role-prompts.js'
 import {
-  emptyUsage,
-  mergeUsage,
   roleMaxTokens,
   roleTemperatures,
   runAgent,
@@ -94,10 +92,9 @@ import {
   type ProposalItem,
   type RecordFact,
   type Scene,
-  type StoryboardBeat,
   type StyleReference,
 } from './story.js'
-import { fail, hash, id, label, runParallelFailFast, transaction, uid } from './util.js'
+import { fail, hash, id, label, makeSessionId, runParallelFailFast, transaction, uid } from './util.js'
 
 export const MAX_AUTO_REPAIR_ROUNDS = 1
 
@@ -156,17 +153,14 @@ const storyboardCheckSchema = z
   .max(60)
 
 const ARCHIVIST_MAX_THINKING_CHARS = 5500
+const REVIEW_MAX_THINKING_CHARS = 6000
+const PLANNER_MAX_THINKING_CHARS = 8000
 
 function isArchiveOverloadErr(err: unknown): boolean {
   if (err instanceof ThinkingOverflowError) return true
   const msg = err instanceof Error ? err.message : String(err)
   return /timeout|超时|思考字数|耗尽输出上限|length/i.test(msg)
 }
-
-const repairPlanSchema = z.object({
-  directives: z.array(z.string().min(1).max(600)).min(1).max(30),
-  preserveBeats: z.array(z.string().max(240)).max(30).optional().default([]),
-})
 
 export const archiveReverseSyncTargetSchema = z.enum(['outline', 'storyboard', 'both'])
 export type ArchiveReverseSyncTarget = z.infer<typeof archiveReverseSyncTargetSchema>
@@ -284,13 +278,19 @@ export class Orchestrator {
     const cfg = this.settings.profile(role)
     const isEphemeralWriter = role === 'writer'
     const style = role === 'writer' || role === 'editor' ? book.style() : ''
+    const hasStyleRefs = Boolean(
+      payload &&
+        typeof payload === 'object' &&
+        Array.isArray((payload as Record<string, unknown>).styleReferences) &&
+        ((payload as Record<string, unknown>).styleReferences as unknown[]).length > 0,
+    )
     const baseRolePrompt =
       isEphemeralWriter && opts.writerMode
-        ? resolveWriterRolePrompt(this.settings.rolePrompt(role), opts.writerMode)
+        ? resolveWriterRolePrompt(this.settings.rolePrompt(role), opts.writerMode, { hasStyleRefs })
         : this.settings.rolePrompt(role)
     const global = this.settings.systemPrompt()
     const base = opts.systemOverride
-      ? withGlobalPrompt(opts.systemOverride, global)
+      ? withGlobalPrompt(opts.systemOverride, global, role)
       : systemText(role, cfg, style, baseRolePrompt, global)
     const sys = opts.authorChat ? chatPrompt(base) : base
 
@@ -307,13 +307,34 @@ export class Orchestrator {
         sanitizeMeta = { strippedCount: san.strippedCount, warnings: san.warnings }
       }
     }
+    // Strip opaque server-side fact tracking hashes (source/chapter/revision) before sending to writer.
+    if (isEphemeralWriter && effectivePayload && typeof effectivePayload === 'object') {
+      const p = { ...(effectivePayload as Record<string, unknown>) }
+      const stripFactIds = (arr: unknown) =>
+        Array.isArray(arr)
+          ? arr.map((f) => {
+              if (!f || typeof f !== 'object') return f
+              const { source: _s, chapter: _c, revision: _r, ...rest } = f as Record<string, unknown>
+              return rest
+            })
+          : arr
+      if (Array.isArray(p.facts)) p.facts = stripFactIds(p.facts)
+      if (Array.isArray(p.scenes)) {
+        p.scenes = p.scenes.map((sc) =>
+          sc && typeof sc === 'object' && Array.isArray((sc as Record<string, unknown>).facts)
+            ? { ...(sc as Record<string, unknown>), facts: stripFactIds((sc as Record<string, unknown>).facts) }
+            : sc,
+        )
+      }
+      effectivePayload = p
+    }
     const msg = JSON.stringify(effectivePayload)
 
     const rawThinking = this.settings.roleThinking(role)
     const thinkingLevel = opts.maxThinkingLevel
       ? capThinkingLevel(rawThinking, opts.maxThinkingLevel)
       : rawThinking
-    const sessionId = isEphemeralWriter ? undefined : `xuande:${book.bookId}:${role}:${cfg.id}`
+    const sessionId = isEphemeralWriter ? undefined : makeSessionId(book.bookId, role, cfg.id)
     const maxTokens = cfg.maxTokens ?? opts.maxTokens ?? roleMaxTokens[role]
     const timeoutSec = cfg.timeoutSec ?? DEFAULT_TIMEOUT_SEC
 
@@ -417,8 +438,14 @@ export class Orchestrator {
         maxTokens,
         timeoutSec,
         thinkingLevel,
-        maxThinkingChars: opts.maxThinkingChars,
-        cacheRetention: isEphemeralWriter ? 'none' : 'short',
+        maxThinkingChars:
+          opts.maxThinkingChars ??
+          (role === 'continuity' || role === 'editor'
+            ? REVIEW_MAX_THINKING_CHARS
+            : role === 'planner'
+              ? PLANNER_MAX_THINKING_CHARS
+              : undefined),
+        cacheRetention: 'short',
         sessionId,
         disableContinuation: isEphemeralWriter,
         rejectTruncatedDraft: opts.writerMode === 'draft',
@@ -583,7 +610,28 @@ export class Orchestrator {
       category: d.category,
       content: d.content,
     }))
-    const priorDependencies = book.deps(cid)
+    const seenDep = new Set<string>()
+    const priorDependencies: Array<{ source: string; excerpt?: string }> = []
+    if (role !== 'editor') {
+      const seenExcerpts = new Set<string>()
+      for (const d of book.deps(cid)) {
+        const src = String(d.source ?? '')
+        const ex = d.excerpt ? String(d.excerpt) : ''
+        const key = `${src}\0${ex}`
+        if (seenDep.has(key)) continue
+        seenDep.add(key)
+        if (ex && seenExcerpts.has(ex)) {
+          priorDependencies.push({ source: src })
+        } else {
+          if (ex) seenExcerpts.add(ex)
+          priorDependencies.push({ source: src, ...(ex ? { excerpt: ex } : {}) })
+        }
+      }
+    }
+    const reviewFacts =
+      role === 'editor'
+        ? facts.map(({ id: _id, evidence: _ev, ...rest }) => rest)
+        : facts
     const chapterWordBudget = resolveChapterWordBudget(book, cid)
     const actualWords = wordCount(text)
     const notes = book.notes()
@@ -598,8 +646,8 @@ export class Orchestrator {
         allowedEdits: editActions,
         ...(role === 'continuity' && notes.world.trim() ? { world: notes.world.slice(0, 6000) } : {}),
         scenes,
-        facts,
-        priorDependencies,
+        facts: reviewFacts,
+        ...(priorDependencies.length ? { priorDependencies } : {}),
         ...(activeDecisions.length ? { decisions: activeDecisions } : {}),
       }
       if (assetsForChunk) Object.assign(payload, assetsForChunk(chunk))
@@ -1905,9 +1953,9 @@ export class Orchestrator {
             .filter((c) => Object.keys(c).length > 1)
 
           const payload: Record<string, unknown> = {
+            ...(resolvedRefs.writerItems.length ? { styleReferences: resolvedRefs.writerItems } : {}),
             ...(localChars.length ? { characters: localChars } : {}),
             ...(scenes.length ? { povHint: scenes[0].pov } : {}),
-            ...(resolvedRefs.writerItems.length ? { styleReferences: resolvedRefs.writerItems } : {}),
             selection: blk.originalText,
             contextBefore: blk.contextBefore,
             contextAfter: blk.contextAfter,
@@ -2966,6 +3014,7 @@ export class Orchestrator {
         nodeKey: 'planner_reverse_storyboard',
         role: 'planner',
         label: '策划 · 根据归档结果自动拆分导演分镜',
+        ...(target === 'both' ? { dependsOn: ['planner_reverse_outline'] } : {}),
         inputSummary: `${ch.title} · ${wordCount(archivedText)} 字 · ${archivedScenes.length} 场 · ${archivedFacts.length} 条正史`,
         run: async (ctx) => {
           if (isObsolete()) {
@@ -3127,26 +3176,28 @@ export class Orchestrator {
       }),
       chapterIndex: compactChapterIndex(chapterIndex),
     }
-    const historyMessages: Array<{ role: 'user' | 'assistant'; content: string }> = []
-    if (recentMessages.length > 0) {
-      historyMessages.push({
+    // Always keep bookOverviewBlock in historyMessages[0] for identical Turn 1 -> Turn 2+ prefix caching,
+    // and truncate history in batches (epoch style) rather than shifting message[0] every single turn.
+    const epochHistory =
+      recentMessages.length > 32
+        ? recentMessages.slice(-(recentMessages.length - Math.ceil((recentMessages.length - 24) / 8) * 8))
+        : recentMessages
+    const historyMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+      {
         role: 'user',
         content: JSON.stringify({
           ...bookOverviewBlock,
-          note: '以上为全书静态档案与目录索引，以下为此前对话记录。',
+          note: '以上为全书静态档案与目录索引，以下为对话。',
         }),
-      })
-      historyMessages.push({ role: 'assistant', content: '已载入全书档案，请继续。' })
-      for (const m of recentMessages) {
-        historyMessages.push({
-          role: m.role === 'author' ? 'user' : 'assistant',
-          content: m.content.slice(0, 1800),
-        })
-      }
-    }
+      },
+      { role: 'assistant', content: '已载入全书档案，请继续。' },
+      ...epochHistory.map((m) => ({
+        role: (m.role === 'author' ? 'user' : 'assistant') as 'user' | 'assistant',
+        content: m.content.slice(0, 1800),
+      })),
+    ]
 
     const payload: Record<string, unknown> = {
-      ...(recentMessages.length === 0 ? bookOverviewBlock : {}),
       activeDecisions: activeDecisions.map((d) => ({
         id: d.id,
         scope: d.scope,

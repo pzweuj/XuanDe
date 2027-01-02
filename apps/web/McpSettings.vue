@@ -41,7 +41,7 @@ const activeKeyPlaceholder = computed(() => revealedKey.value?.key || '<你的_X
 
 const claudeCliSnippet = computed(
   () =>
-    `claude mcp add --transport http xuande ${mcpUrl.value} --header "Authorization: Bearer ${activeKeyPlaceholder.value}"`,
+    `claude mcp add --transport http xuande "${mcpUrl.value}" --header "Authorization: Bearer ${activeKeyPlaceholder.value}"`,
 )
 const codexCliSnippet = computed(
   () =>

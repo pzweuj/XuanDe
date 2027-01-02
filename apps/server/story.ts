@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { id, label, uid } from './util.js'
+import { id, label, parseChineseNumber, uid } from './util.js'
 
 export const characterRoles = ['protagonist', 'major', 'supporting', 'antagonist', 'other'] as const
 export const characterStatuses = ['active', 'inactive', 'deceased', 'unknown'] as const
@@ -208,60 +208,38 @@ function normalizeText(val: unknown, maxLen: number): string {
   return String(val).trim().slice(0, maxLen)
 }
 
+function matchEnum<T extends string>(
+  val: unknown,
+  allowed: readonly T[],
+  fallback: T,
+  table: ReadonlyArray<readonly [T, RegExp]>,
+): T {
+  const s = String(val ?? '').trim().toLowerCase()
+  if (!s) return fallback
+  if ((allowed as readonly string[]).includes(s)) return s as T
+  for (const [target, re] of table) {
+    if (re.test(s)) return target
+  }
+  return fallback
+}
+
+const LORE_CAT_TABLE: ReadonlyArray<readonly [(typeof loreCategories)[number], RegExp]> = [
+  ['location', /^(place|area|region|city|world|geography|scene|setting|venue|building|site|realm|map)$|地点|地理|场景|区域|城池|建筑|场所|地名|地域|世界/],
+  ['faction', /^(org|organization|group|clan|sect|guild|family|house|force|empire|kingdom|gang|agency|department|office|team)$|势力|组织|门派|阵营|家族|帮派|机构|朝廷|部门|官署|团体|派系/],
+  ['item', /^(object|artifact|weapon|tool|relic|prop|equipment|treasure|document|letter|token|key|medicine|drug|gear)$|道具|物品|器物|法宝|武器|兵器|信物|物件|证物|文书|宝物|装备/],
+  ['rule', /^(law|system|magic|power|ability|technique|skill|ritual|custom|policy|protocol|mechanism|worldrule)$|规则|法则|制度|体系|功法|招式|能力|律法|习俗|规矩|机制|禁制|术法/],
+  ['term', /^(concept|terminology|title|rank|jargon|lore|history|culture|name|glossary|definition)$|术语|概念|称谓|官职|名词|典故|背景|常识|历史|设定|词条/],
+  ['plot', /^(event|foreshadowing|clue|secret|mystery|arc|timeline|incident|conspiracy|mission|quest|story)$|伏笔|事件|线索|剧情|阴谋|秘密|悬念|案件|往事|谜团/],
+]
+
 export function normalizeLoreCategory(val: unknown): (typeof loreCategories)[number] {
-  const s = String(val ?? '')
-    .trim()
-    .toLowerCase()
-  if (!s) return 'other'
-  if ((loreCategories as readonly string[]).includes(s)) return s as (typeof loreCategories)[number]
-  if (
-    /^(place|area|region|city|world|geography|scene|setting|venue|building|site|realm|map)$/.test(s) ||
-    /地点|地理|场景|区域|城池|建筑|场所|地名|地域|世界/.test(s)
-  )
-    return 'location'
-  if (
-    /^(org|organization|group|clan|sect|guild|family|house|force|empire|kingdom|gang|agency|department|office|team|guild)$/.test(
-      s,
-    ) ||
-    /势力|组织|门派|阵营|家族|帮派|机构|朝廷|部门|官署|团体|派系/.test(s)
-  )
-    return 'faction'
-  if (
-    /^(object|artifact|weapon|tool|relic|prop|equipment|treasure|document|letter|token|key|medicine|drug|gear)$/.test(
-      s,
-    ) ||
-    /道具|物品|器物|法宝|武器|兵器|信物|物件|证物|文书|宝物|装备/.test(s)
-  )
-    return 'item'
-  if (
-    /^(law|system|magic|power|ability|technique|skill|ritual|custom|policy|protocol|mechanism|worldrule)$/.test(
-      s,
-    ) ||
-    /规则|法则|制度|体系|功法|招式|能力|律法|习俗|规矩|机制|禁制|术法/.test(s)
-  )
-    return 'rule'
-  if (
-    /^(concept|terminology|title|rank|jargon|lore|history|culture|name|glossary|definition)$/.test(s) ||
-    /术语|概念|称谓|官职|名词|典故|背景|常识|历史|设定|词条/.test(s)
-  )
-    return 'term'
-  if (
-    /^(event|foreshadowing|clue|secret|mystery|arc|timeline|incident|conspiracy|mission|quest|story)$/.test(
-      s,
-    ) ||
-    /伏笔|事件|线索|剧情|阴谋|秘密|悬念|案件|往事|谜团/.test(s)
-  )
-    return 'plot'
-  return 'other'
+  return matchEnum(val, loreCategories, 'other', LORE_CAT_TABLE)
 }
 
 export function normalizeLoreVisibility(val: unknown): 'public' | 'secret' {
-  const s = String(val ?? '')
-    .trim()
-    .toLowerCase()
-  if (s === 'secret' || s === 'private' || s === 'hidden' || /隐藏|私密|机密|绝密|秘密/.test(s))
-    return 'secret'
-  return 'public'
+  return matchEnum(val, ['public', 'secret'] as const, 'public', [
+    ['secret', /^(secret|private|hidden)$|隐藏|私密|机密|绝密|秘密/],
+  ])
 }
 
 export function normalizeCharacterRole(val: unknown): (typeof characterRoles)[number] {
@@ -790,41 +768,9 @@ export function buildAliasMap(characters: Pick<CharacterProfile, 'name' | 'alias
 }
 export const factFormat =
   'JSON 数组，每项 {scene:场景UUID,kind:temporary|condition|possession|knowledge|disclosure|event|open_action,subject:人物或读者,key:同一状态稳定的简短名称(不超过20字),value:当前状态(简洁概括),evidence:本次所给场景中的简短逐字引文(10~80字，不超过200字),topics:[相关动作、目标关键词],certainty:explicit|inferred|uncertain,audience:visible|private,action:set|end,windowDays:天数或null}。仅提炼影响后续连续性的显著变化，忽略纯氛围描写与琐碎日常动作。普通小伤标 temporary 并给出短期叙事相关窗口，例如 3 天；窗口仅用于选择材料。人物认知标 private，读者已知标 disclosure。只有正文明确支持的事实用 explicit。不要从计划提取事实。'
-const digits: Record<string, number> = {
-  零: 0,
-  〇: 0,
-  一: 1,
-  二: 2,
-  两: 2,
-  三: 3,
-  四: 4,
-  五: 5,
-  六: 6,
-  七: 7,
-  八: 8,
-  九: 9,
-}
 export function numberOf(s: string): number {
-  if (/^\d+$/.test(s)) return Number(s)
-  let total = 0
-  let cur = 0
-  for (const ch of s) {
-    if (ch in digits) {
-      cur = digits[ch]
-    } else if (ch === '千') {
-      total += (cur || 1) * 1000
-      cur = 0
-    } else if (ch === '百') {
-      total += (cur || 1) * 100
-      cur = 0
-    } else if (ch === '十') {
-      total += (cur || 1) * 10
-      cur = 0
-    } else {
-      return NaN
-    }
-  }
-  return total + cur
+  const n = parseChineseNumber(s)
+  return n === null ? NaN : n
 }
 // Dates use UTC day ordinals. An unanchored book starts on relative day zero.
 export function storyDay(time: string, base: number | null): number | null {

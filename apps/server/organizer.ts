@@ -28,7 +28,7 @@ import {
   mergeCharacterCustomFields, normalizeProposalData,
 } from './story.js'
 import { normalizeAssetName } from './asset-merger.js'
-import { atomic, fail, hash, id, label, uid } from './util.js'
+import { atomic, fail, hash, id, label, parseChineseNumber, uid } from './util.js'
 
 const reservedVolume = /^(con|aux|nul|prn|com[1-9]|lpt[1-9])$/i
 
@@ -55,72 +55,60 @@ export const organizeInputSchema = z.object({
   instruction: z.string().max(4000).default(''),
 })
 
-const safeCharacters = z
-  .array(z.unknown())
-  .max(500)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      if (!raw || typeof raw !== 'object') return []
-      const parsed = characterSchema.safeParse(
-        normalizeProposalData('character', raw as Record<string, unknown>),
-      )
-      return parsed.success ? [parsed.data] : []
-    }),
-  )
+function tolerantArray<R>(max: number, parse: (raw: unknown) => R | null) {
+  return z
+    .array(z.unknown())
+    .max(max)
+    .transform((items) =>
+      items.flatMap((raw) => {
+        const out = parse(raw)
+        return out === null ? [] : [out]
+      }),
+    )
+}
 
-const safeLore = z
-  .array(z.unknown())
-  .max(500)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      if (!raw || typeof raw !== 'object') return []
-      const parsed = loreSchema.safeParse(
-        normalizeProposalData('lore', raw as Record<string, unknown>),
-      )
-      return parsed.success ? [parsed.data] : []
-    }),
+const safeCharacters = tolerantArray(500, (raw) => {
+  if (!raw || typeof raw !== 'object') return null
+  const parsed = characterSchema.safeParse(
+    normalizeProposalData('character', raw as Record<string, unknown>),
   )
+  return parsed.success ? parsed.data : null
+})
+
+const safeLore = tolerantArray(500, (raw) => {
+  if (!raw || typeof raw !== 'object') return null
+  const parsed = loreSchema.safeParse(
+    normalizeProposalData('lore', raw as Record<string, unknown>),
+  )
+  return parsed.success ? parsed.data : null
+})
 
 const planVolumeItem = z.object({
   name: label,
   summary: z.string().max(20_000).default(''),
 })
-
-const safeVolumes = z
-  .array(z.unknown())
-  .max(200)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      const parsed = planVolumeItem.safeParse(raw)
-      return parsed.success
-        ? [{ name: sanitizeVolumeName(parsed.data.name), summary: parsed.data.summary.trim() }]
-        : []
-    }),
-  )
+const safeVolumes = tolerantArray(200, (raw) => {
+  const parsed = planVolumeItem.safeParse(raw)
+  return parsed.success
+    ? { name: sanitizeVolumeName(parsed.data.name), summary: parsed.data.summary.trim() }
+    : null
+})
 
 const planChapterItem = z.object({
   volume: label.default('第一卷'),
   title: label,
   outline: z.string().max(50_000).default(''),
 })
-
-const safeChapters = z
-  .array(z.unknown())
-  .max(2000)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      const parsed = planChapterItem.safeParse(raw)
-      return parsed.success
-        ? [
-            {
-              volume: sanitizeVolumeName(parsed.data.volume),
-              title: parsed.data.title.trim(),
-              outline: parsed.data.outline.trim(),
-            },
-          ]
-        : []
-    }),
-  )
+const safeChapters = tolerantArray(2000, (raw) => {
+  const parsed = planChapterItem.safeParse(raw)
+  return parsed.success
+    ? {
+        volume: sanitizeVolumeName(parsed.data.volume),
+        title: parsed.data.title.trim(),
+        outline: parsed.data.outline.trim(),
+      }
+    : null
+})
 
 const planManuscriptItem = z.object({
   sourceFile: z.string().trim().max(240).default(''),
@@ -132,44 +120,30 @@ const planManuscriptItem = z.object({
   endMarker: z.string().max(200).optional(),
   text: z.string().max(2_000_000).optional(),
 })
-
-const safeManuscripts = z
-  .array(z.unknown())
-  .max(2000)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      const parsed = planManuscriptItem.safeParse(raw)
-      return parsed.success
-        ? [
-            {
-              sourceFile: parsed.data.sourceFile,
-              volume: sanitizeVolumeName(parsed.data.volume),
-              title: parsed.data.title.trim(),
-              mode: parsed.data.mode,
-              reason: parsed.data.reason,
-              ...(parsed.data.startMarker ? { startMarker: parsed.data.startMarker } : {}),
-              ...(parsed.data.endMarker ? { endMarker: parsed.data.endMarker } : {}),
-              ...(parsed.data.text ? { text: parsed.data.text } : {}),
-            },
-          ]
-        : []
-    }),
-  )
+const safeManuscripts = tolerantArray(2000, (raw) => {
+  const parsed = planManuscriptItem.safeParse(raw)
+  if (!parsed.success) return null
+  const d = parsed.data
+  return {
+    sourceFile: d.sourceFile,
+    volume: sanitizeVolumeName(d.volume),
+    title: d.title.trim(),
+    mode: d.mode,
+    reason: d.reason,
+    ...(d.startMarker ? { startMarker: d.startMarker } : {}),
+    ...(d.endMarker ? { endMarker: d.endMarker } : {}),
+    ...(d.text ? { text: d.text } : {}),
+  }
+})
 
 const planIgnoredItem = z.object({
   name: z.string().trim().min(1).max(240),
   reason: z.string().trim().max(400).default(''),
 })
-
-const safeIgnored = z
-  .array(z.unknown())
-  .max(200)
-  .transform((items) =>
-    items.flatMap((raw) => {
-      const parsed = planIgnoredItem.safeParse(raw)
-      return parsed.success ? [parsed.data] : []
-    }),
-  )
+const safeIgnored = tolerantArray(200, (raw) => {
+  const parsed = planIgnoredItem.safeParse(raw)
+  return parsed.success ? parsed.data : null
+})
 
 const safeStringList = z
   .unknown()
@@ -318,38 +292,7 @@ function stripChapterPrefix(s: string): string {
 }
 
 function parseChineseNum(raw: string): number | null {
-  if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10)
-  const digits: Record<string, number> = {
-    零: 0,
-    〇: 0,
-    一: 1,
-    二: 2,
-    两: 2,
-    三: 3,
-    四: 4,
-    五: 5,
-    六: 6,
-    七: 7,
-    八: 8,
-    九: 9,
-  }
-  const units: Record<string, number> = { 十: 10, 百: 100, 千: 1000 }
-  let total = 0
-  let cur = 0
-  let seen = false
-  for (const ch of raw) {
-    if (ch in digits) {
-      cur = digits[ch]
-      seen = true
-    } else if (ch in units) {
-      total += (cur || 1) * units[ch]
-      cur = 0
-      seen = true
-    } else {
-      return null
-    }
-  }
-  return seen ? total + cur : null
+  return parseChineseNumber(raw)
 }
 
 function extractChapterNumber(s: string): number | null {
@@ -886,16 +829,16 @@ function buildSandboxPreview(
   const structuralLines = (headSample.match(/^(?:#{1,4}\s|[-*]\s|\|\s|\*\*\s*第.+?章)/gm) ?? []).length
   const likelyDraft = wc >= 1500 && !settingNameRe.test(f.name) && structuralLines < 8
 
-  const cap = totalFiles > 15 ? 600 : likelyDraft ? 1050 : 6000
+  const cap = totalFiles > 15 ? 400 : likelyDraft ? 500 : 600
   let excerpt = f.content
   let truncated = false
   if (f.content.length > cap) {
     truncated = true
     const head = Math.floor(cap * 0.72)
-    const tail = Math.max(150, cap - head)
+    const tail = Math.max(120, cap - head)
     excerpt =
       f.content.slice(0, head) +
-      `\n\n...（预览省略中间 ${f.content.length - head - tail} 字；完整原文共 ${f.content.length} 字 / ${lines} 行已无损存放在沙箱 ${sandboxPath}。严禁截断或改写概括大纲/小纲！请使用 read_inbox_file + run_python 编写 Python 脚本逐字无损解析完整原文并写入 plan.json）...\n\n` +
+      `\n…（已省略 ${f.content.length - head - tail} 字，完整文件在 ${sandboxPath}，请用 read_inbox_file / run_python 读取解析并写入 plan.json）…\n` +
       f.content.slice(-tail)
   }
   return {
@@ -1114,7 +1057,14 @@ export class AssetOrganizer {
           )
           const hasTruncated = previews.some((p) => p.truncated)
           const userInput = JSON.stringify({
-            existingBook: existing,
+            existingBook: {
+              title: existing.title,
+              volumeCount: existing.existingVolumes.length,
+              chapterCount: existing.existingChapters.length,
+              characterCount: existing.existingCharacters.length,
+              loreCount: existing.existingLore.length,
+              file: 'existing_book.json',
+            },
             sandbox: {
               pythonAvailable: true,
               filesInInbox: sandbox.manifest.length,
@@ -1122,12 +1072,12 @@ export class AssetOrganizer {
               existingBookFile: 'existing_book.json',
               outputPlanFile: 'plan.json',
               note: hasTruncated
-                ? '存在大文件预览截断！严禁靠猜测或节选/改写来输出大纲与分章小纲。请调用 read_inbox_file 查看排版格式，并用 run_python 编写 Python 脚本从 inbox/ 逐字无损解析完整内容直接写入 plan.json。'
-                : '所有完整文件均已放入 inbox/ 目录；若结构复杂或章节较多，可调用 run_python 编写脚本写入 plan.json，也可用 write_task_file 写入完整 JSON。',
+                ? '存在预览截断！请调用 read_inbox_file 查看格式，并用 run_python 逐字无损解析完整原文写入 plan.json。'
+                : '完整文件已写入 inbox/；可直接用 run_python 写入 plan.json 或 write_task_file 写入完整 JSON。',
             },
             authorInstruction:
               input.instruction ||
-              '请识别每份上传文件的性质（大纲、世界观、文风、笔记、人物、词条或已写好的章节草稿），完整无损地分门别类放进当前作品。严禁节选、删减或改写概括原有章节小纲。',
+              '识别每份上传文件的性质，完整无损归类，严禁节选或改写概括原有章节小纲。',
             uploadedFiles: previews,
           })
 

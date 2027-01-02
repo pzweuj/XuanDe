@@ -1,9 +1,9 @@
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -21,7 +21,7 @@ import {
   type Settings,
   type ThinkingLevel,
 } from './settings.js'
-import { APP_VERSION, closeDb, fail, id, transaction, uid } from './util.js'
+import { APP_VERSION, closeDb, fail, id, openDb, transaction, uid } from './util.js'
 import {
   extractZipFileEntries,
   listZipNames,
@@ -232,6 +232,13 @@ function vacuumSqliteSnapshot(db: Book['db'], outPath: string) {
   if (existsSync(outPath)) rmSync(outPath, { force: true })
   const escaped = outPath.replaceAll('\\', '/').replaceAll("'", "''")
   db.exec(`VACUUM INTO '${escaped}'`)
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(outPath, 0o600)
+    } catch {
+      // ignore chmod errors
+    }
+  }
 }
 
 export function exportMigrationToFile(
@@ -400,21 +407,68 @@ export function exportMigrationToFile(
   }
 }
 
-export function exportMigrationZip(
-  root: string,
-  library: Library,
-  settings: Settings,
-  input: ExportMigrationInput,
-): { buffer: Buffer; filename: string; manifest: MigrationManifest } {
-  const res = exportMigrationToFile(root, library, settings, input)
+const ALLOWED_STORY_TRIGGERS = new Set([
+  'trg_search_docs_ai',
+  'trg_search_docs_ad',
+  'trg_search_docs_au',
+])
+const ALLOWED_STORY_TABLES_PREFIX = /^(?:search_fts|sqlite_)/
+const ALLOWED_STORY_TABLES = new Set([
+  'info', 'chapters', 'revisions', 'pending', 'facts', 'runs', 'calls', 'dependencies',
+  'scene_spans', 'imports', 'time_overrides', 'volumes', 'book_meta', 'asset_proposals',
+  'editorial_decisions', 'annotations', 'chief_messages', 'workflow_graphs',
+  'workflow_nodes', 'asset_audit_log', 'search_docs', 'search_fts',
+])
+const VOLUME_CHECK_RE = /^[\p{L}\p{N}][\p{L}\p{N} -]{0,80}$/u
+const RESERVED_VOL_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+function verifyStagedStoryDb(dbPath: string, title: string) {
+  const db = openDb(dbPath)
   try {
-    return {
-      buffer: readFileSync(res.zipPath),
-      filename: res.filename,
-      manifest: res.manifest,
+    const check = db.prepare('PRAGMA quick_check').get() as Record<string, unknown> | undefined
+    const checkVal = check ? String(Object.values(check)[0] ?? '') : ''
+    if (checkVal.toLowerCase() !== 'ok') {
+      fail(400, `作品《${title}》数据库完整性校验未通过：${checkVal}`)
+    }
+    const objects = db
+      .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+      .all() as Array<{ type: string; name: string }>
+    for (const obj of objects) {
+      if (obj.type === 'view') {
+        fail(400, `作品《${title}》数据库包含非法视图：${obj.name}`)
+      }
+      if (obj.type === 'trigger' && !ALLOWED_STORY_TRIGGERS.has(obj.name)) {
+        db.exec(`DROP TRIGGER IF EXISTS "${obj.name.replaceAll('"', '""')}"`)
+      }
+      if (obj.type === 'table' && !ALLOWED_STORY_TABLES.has(obj.name) && !ALLOWED_STORY_TABLES_PREFIX.test(obj.name)) {
+        fail(400, `作品《${title}》数据库包含非标准数据表：${obj.name}`)
+      }
+    }
+    const tableNames = new Set(objects.filter((o) => o.type === 'table').map((o) => o.name))
+    if (tableNames.has('chapters')) {
+      const rows = db.prepare('SELECT id, volume FROM chapters').all() as Array<{ id: string; volume: string }>
+      for (const row of rows) {
+        if (!uid.safeParse(row.id).success) {
+          fail(400, `作品《${title}》包含非法章节 ID`)
+        }
+        if (!VOLUME_CHECK_RE.test(row.volume) || RESERVED_VOL_RE.test(row.volume)) {
+          fail(400, `作品《${title}》包含非法卷名：${row.volume}`)
+        }
+      }
+    }
+    if (tableNames.has('revisions')) {
+      const rows = db.prepare('SELECT id FROM revisions').all() as Array<{ id: string }>
+      for (const row of rows) {
+        if (!uid.safeParse(row.id).success) {
+          fail(400, `作品《${title}》包含非法修订 ID`)
+        }
+      }
+    }
+    if (tableNames.has('pending')) {
+      db.exec('DELETE FROM pending')
     }
   } finally {
-    res.cleanup()
+    closeDb(db)
   }
 }
 
@@ -426,7 +480,11 @@ function parseManifestFromZip(zipBuffer: Buffer): {
   if (!allNames.has(MANIFEST_FILE)) {
     fail(400, '迁移包缺少清单文件（migration-manifest.json），请确认上传的是 XuanDe 导出的迁移包')
   }
-  const manifestEntries = readZip(zipBuffer, { filter: (name) => name === MANIFEST_FILE })
+  const manifestEntries = readZip(zipBuffer, {
+    maxEntryBytes: 2 * 1024 * 1024,
+    maxTotalBytes: 2 * 1024 * 1024,
+    filter: (name) => name === MANIFEST_FILE,
+  })
   if (!manifestEntries.length) {
     fail(400, '无法读取迁移包清单文件')
   }
@@ -505,6 +563,24 @@ export function importMigrationZip(
     fail(400, '未选择任何需要导入的作品或配置')
   }
 
+  // Validate Phase 3 gateway/model payloads BEFORE committing Phase 2 books to disk.
+  if (wantsGateways && manifest.gatewayConfig) {
+    const gwIds = new Set(manifest.gatewayConfig.gateways.map((g) => g.id))
+    for (const gw of manifest.gatewayConfig.gateways) {
+      gatewaySchema.extend({ id: uid }).parse({
+        ...gw,
+        requestFrom: gw.requestFrom ?? 'server',
+      })
+    }
+    for (const m of manifest.gatewayConfig.models) {
+      modelSchema.extend({ id: uid }).parse(m)
+      if (!gwIds.has(m.gateway)) {
+        const exists = settings.db.prepare('SELECT id FROM gateways WHERE id=?').get(m.gateway)
+        if (!exists) fail(400, `迁移包模型《${m.name}》引用了不存在的网关`)
+      }
+    }
+  }
+
   // Pre-flight check: determine actions and refuse overwriting busy books before touching disk.
   const plan: Array<{
     meta: MigrationManifest['books'][number]
@@ -524,6 +600,15 @@ export function importMigrationZip(
       if (options.conflict === 'overwrite') {
         if (library.isBusy(meta.id)) {
           fail(409, `目标作品《${meta.title}》正在执行后台任务，无法覆盖导入`)
+        }
+        try {
+          if (library.get(meta.id).bookMeta().locked) {
+            fail(409, `目标作品《${meta.title}》已锁定，请先解锁后再覆盖导入`)
+          }
+        } catch (err) {
+          if (err && typeof err === 'object' && (err as { statusCode?: number }).statusCode === 409) {
+            throw err
+          }
         }
         plan.push({ meta, targetId: meta.id, action: 'overwritten' })
         continue
@@ -610,17 +695,13 @@ export function importMigrationZip(
 
       const stagedDir = join(batchTmp, 'stage', item.targetId)
 
-      // Verify SQLite integrity & rewrite book_id when importing as a new copy
+      // Validate untrusted SQLite schema/rows BEFORE opening via Book (prevents triggers/path traversal)
+      verifyStagedStoryDb(join(stagedDir, '.xuande', 'story.sqlite'), item.meta.title)
+
+      // Verify migration & rewrite book_id when importing as a new copy
       let verifyBook: Book | null = null
       try {
         verifyBook = new Book(stagedDir, item.targetId, undefined, { lightOpen: true })
-        const check = verifyBook.db.prepare('PRAGMA quick_check').get() as
-          | Record<string, unknown>
-          | undefined
-        const checkVal = check ? String(Object.values(check)[0] ?? '') : ''
-        if (checkVal.toLowerCase() !== 'ok') {
-          fail(400, `作品《${item.meta.title}》数据库完整性校验未通过：${checkVal}`)
-        }
         if (item.action === 'copied') {
           verifyBook.db
             .prepare('UPDATE workflow_graphs SET book_id=?')

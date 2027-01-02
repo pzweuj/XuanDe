@@ -499,3 +499,310 @@ function canRetry(g: WorkflowGraph) {
     @close="retryGraph = null"
   />
 </template>
+
+<style>
+/* Chief Topbar Debug Button & Debug Diagnostics Drawer */
+.v2-chief-topbar-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.v2-debug-toggle-btn {
+  padding: 3px 9px;
+  font-size: 12px;
+  gap: 4px;
+  white-space: nowrap;
+  border-radius: 7px;
+}
+.v2-debug-toggle-btn .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+.v2-debug-toggle-btn.has-errors:not(.active) {
+  border-color: var(--err-border);
+  color: var(--err-ink);
+  background: var(--err-soft-bg);
+}
+.v2-debug-toggle-btn.active {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
+}
+.v2-debug-err-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger-solid);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.v2-debug-drawer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  gap: 8px;
+}
+.v2-debug-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.v2-debug-toolbar-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.v2-debug-toolbar-ops button {
+  white-space: nowrap;
+}
+.v2-debug-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.v2-debug-tabs > button {
+  padding: 3px 9px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.v2-debug-tabs > button.active {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-ink);
+}
+.v2-debug-filter-check {
+  margin: 0 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v2-debug-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+.v2-dbg-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sheet);
+  padding: 8px 10px;
+  display: grid;
+  gap: 7px;
+  font-size: 12.5px;
+}
+.v2-dbg-card.dbg-st-failed,
+.v2-dbg-card.dbg-st-interrupted {
+  border-color: var(--err-border);
+}
+.v2-dbg-card-head {
+  display: grid;
+  gap: 3px;
+  cursor: pointer;
+}
+.v2-dbg-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.v2-dbg-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.v2-dbg-err-box {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err-ink);
+  display: grid;
+  gap: 4px;
+}
+.v2-dbg-err-title {
+  font-size: 11.5px;
+}
+.v2-dbg-err-pre {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+}
+.v2-dbg-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.v2-dbg-nodes {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.v2-dbg-node {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 4px;
+}
+.v2-dbg-node.node-failed {
+  border-color: var(--err-border);
+}
+.v2-dbg-node-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+}
+.v2-dbg-node-key {
+  font-weight: 600;
+  flex: 1;
+  min-width: 120px;
+}
+.v2-dbg-node-role {
+  font-size: 11px;
+  color: var(--muted);
+}
+.v2-dbg-node-err {
+  color: var(--err-ink);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.v2-dbg-call-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.v2-dbg-call-detail {
+  display: grid;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.v2-dbg-kv {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  font-size: 12px;
+}
+.v2-dbg-kv dt {
+  color: var(--muted);
+}
+.v2-dbg-kv dd {
+  margin: 0;
+  word-break: break-all;
+}
+.v2-dbg-events {
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.v2-dbg-events ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 3px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.v2-dbg-events li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--paper);
+}
+.v2-dbg-ev-kind {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  color: var(--accent);
+}
+.v2-dbg-payload-ops {
+  display: flex;
+  gap: 6px;
+}
+.v2-dbg-raw {
+  display: grid;
+  gap: 6px;
+}
+.v2-dbg-raw details {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--paper);
+}
+.v2-dbg-bindings {
+  display: grid;
+  gap: 7px;
+}
+.v2-dbg-bind-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.v2-dbg-bind-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.v2-dbg-url {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  word-break: break-all;
+}
+.layout[data-paper-theme='night'] .v2-dbg-err-box {
+  background: rgba(186, 68, 56, 0.18);
+  border-color: rgba(186, 68, 56, 0.4);
+  color: #f3a197;
+}
+.layout[data-paper-theme='night'] .v2-dbg-node-err,
+.layout[data-paper-theme='night'] .wf-node-err-full {
+  color: #f3a197;
+}
+.layout[data-paper-theme='night'] .v2-debug-toggle-btn.has-errors:not(.active) {
+  background: rgba(186, 68, 56, 0.2);
+  border-color: rgba(240, 149, 139, 0.45);
+  color: #f3a197;
+}
+</style>

@@ -1,4 +1,5 @@
 import { withGlobalPrompt } from './system-prompt.js'
+import dns from 'node:dns'
 import http from 'node:http'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import https from 'node:https'
@@ -11,6 +12,7 @@ import {
   DEFAULT_THINKING_LEVEL,
   DEFAULT_TIMEOUT_SEC,
   EXTERNAL_HUB,
+  isBlockedServerHost,
   isValidHttpApiUrl,
   type ModelConfig,
   type Role,
@@ -33,6 +35,38 @@ const sharedHttpsAgent = new https.Agent({
   keepAliveMsecs: 30_000,
   maxSockets: 32,
 })
+
+export function destroyHttpAgents() {
+  sharedHttpAgent.destroy()
+  sharedHttpsAgent.destroy()
+}
+
+function safeDnsLookup(
+  hostname: string,
+  options: dns.LookupOptions,
+  callback: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void,
+) {
+  dns.lookup(hostname, options, (err, address, family) => {
+    if (err) {
+      callback(err, address as string, family)
+      return
+    }
+    if (Array.isArray(address)) {
+      const blocked = address.find((item) => isBlockedServerHost(item.address))
+      if (blocked) {
+        callback(new Error(`网关解析到受限地址：${blocked.address}`) as NodeJS.ErrnoException, [])
+        return
+      }
+      callback(null, address)
+      return
+    }
+    if (typeof address === 'string' && isBlockedServerHost(address)) {
+      callback(new Error(`网关解析到受限地址：${address}`) as NodeJS.ErrnoException, '')
+      return
+    }
+    callback(null, address, family)
+  })
+}
 
 function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return new Promise((r) => setTimeout(r, ms))
@@ -127,13 +161,43 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
     signal: AbortSignal | null | undefined,
     redirectsLeft: number,
   ): Promise<Response> => {
+    if (!isValidHttpApiUrl(url.toString(), true)) {
+      throw new Error('网关地址不被允许：' + url.origin)
+    }
     if (hasActiveProxyForUrl(url) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-      return globalThis.fetch(url, {
+      const proxiedRes = await globalThis.fetch(url, {
         method,
         headers,
         body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+        redirect: 'manual',
         signal: signal ?? undefined,
       })
+      const loc = proxiedRes.headers.get('location')
+      if (
+        loc &&
+        redirectsLeft > 0 &&
+        (proxiedRes.status === 301 ||
+          proxiedRes.status === 302 ||
+          proxiedRes.status === 303 ||
+          proxiedRes.status === 307 ||
+          proxiedRes.status === 308)
+      ) {
+        const nextUrl = URL.parse(loc, url)
+        if (!nextUrl || !isValidHttpApiUrl(nextUrl.toString(), true)) {
+          throw new Error('网关重定向目标不被允许')
+        }
+        const keepMethod = proxiedRes.status === 307 || proxiedRes.status === 308
+        const nextMethod = keepMethod ? method : proxiedRes.status === 303 || method === 'POST' ? 'GET' : method
+        const nextBody = nextMethod === 'GET' || nextMethod === 'HEAD' ? undefined : bodyBuf
+        const nextHeaders = { ...headers }
+        if (nextUrl.origin !== url.origin) {
+          for (const k of Object.keys(nextHeaders)) {
+            if (k.toLowerCase() === 'authorization') delete nextHeaders[k]
+          }
+        }
+        return doRequest(nextUrl, nextMethod, nextHeaders, nextBody, signal, redirectsLeft - 1)
+      }
+      return proxiedRes
     }
 
     if (signal?.aborted) {
@@ -161,6 +225,7 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
           headers: reqHeaders,
           timeout: idleTimeoutMs,
           agent: url.protocol === 'https:' ? sharedHttpsAgent : sharedHttpAgent,
+          lookup: safeDnsLookup as any,
         },
         (res) => {
           activeRes = res
@@ -174,9 +239,9 @@ export function createLongTimeoutFetch(timeoutMs: number): typeof fetch {
             res.resume()
             cleanup()
             settled = true
-            const nextUrl = new URL(location, url)
-            if (!isValidHttpApiUrl(nextUrl.toString(), true)) {
-              reject(new Error('网关重定向目标不被允许：' + nextUrl.origin))
+            const nextUrl = URL.parse(location, url)
+            if (!nextUrl || !isValidHttpApiUrl(nextUrl.toString(), true)) {
+              reject(new Error('网关重定向目标不被允许：' + (nextUrl?.origin ?? location)))
               return
             }
             const keepMethod = status === 307 || status === 308
@@ -491,7 +556,7 @@ export function systemText(
   if (projectParts.length) {
     sections.push(`# Project Context\n\n${projectParts.join('\n\n')}`)
   }
-  return withGlobalPrompt(sections.join('\n\n'), globalPrompt)
+  return withGlobalPrompt(sections.join('\n\n'), globalPrompt, role)
 }
 
 function extractToolResultText(result: any): string {
@@ -560,11 +625,12 @@ export async function runAgent<T = string>(
     )
   }
 
+  const isOpenRouter = config.url.toLowerCase().includes('openrouter.ai')
   const makeModels = (enableReasoning: boolean) => {
     const base = {
       id: config.model,
       name: config.name,
-      provider: 'xuande',
+      provider: isOpenRouter ? 'openrouter' : 'xuande',
       baseUrl: config.url,
       reasoning: enableReasoning,
       input: ['text'] as ['text'],
@@ -575,7 +641,13 @@ export async function runAgent<T = string>(
     const cm: Model<'openai-completions'> = {
       ...base,
       api: 'openai-completions',
-      compat: { supportsDeveloperRole: false, supportsStore: false },
+      compat: {
+        supportsDeveloperRole: false,
+        supportsStore: false,
+        ...(isOpenRouter && config.model.startsWith('anthropic/')
+          ? { cacheControlFormat: 'anthropic' as const }
+          : {}),
+      },
     }
     const rm: Model<'openai-responses'> = { ...base, api: 'openai-responses' }
     return { cm, rm }
@@ -658,13 +730,17 @@ export async function runAgent<T = string>(
     },
     sessionId: options.sessionId,
     streamFn: (_model, context, reqOptions) => {
-      // The first turn can only read input.json. Defer large output and research schemas.
-      if (options.needsInputRead?.()) {
+      // The first turn can only read input.json. Defer large output/research schemas and disable thinking.
+      const onlyInputRead = Boolean(options.needsInputRead?.())
+      if (onlyInputRead) {
         context = {
           ...context,
-          messages: context.messages.map(message =>
+          messages: context.messages.map((message) =>
             message.role === 'system' && message.toolsAdded
-              ? { ...message, toolsAdded: message.toolsAdded.filter(tool => tool.name === 'read_task_file') }
+              ? {
+                  ...message,
+                  toolsAdded: message.toolsAdded.filter((tool) => tool.name === 'read_task_file'),
+                }
               : message,
           ),
         }
@@ -676,10 +752,10 @@ export async function runAgent<T = string>(
         sessionId: options.sessionId,
         ...(options.disableContinuation ? { disableContinuation: true } : {}),
         maxRetries: 0,
-        maxTokens: activeMaxTokens,
+        maxTokens: onlyInputRead ? Math.min(activeMaxTokens, 256) : activeMaxTokens,
         timeoutMs,
         fetch: gatewayFetch,
-        ...(activeThinking !== 'off' ? { reasoning: activeThinking } : {}),
+        ...(!onlyInputRead && activeThinking !== 'off' ? { reasoning: activeThinking } : {}),
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
       }
       return config.protocol === 'chat'
@@ -1446,7 +1522,11 @@ async function runExternalAgent<T = string>(
             .join('\n\n'),
     )
     turnText = res.text ?? ''
-    const calls = res.toolCalls?.filter((c) => toolMap.has(c.name)) ?? []
+    const onlyInputRead = Boolean(options.needsInputRead?.())
+    const calls =
+      res.toolCalls?.filter((c) =>
+        onlyInputRead ? c.name === 'read_task_file' && toolMap.has(c.name) : toolMap.has(c.name),
+      ) ?? []
     if (!calls.length || activeTools.length === 0) {
       if (options.fileReminder && !reminded && turn + 1 < maxTurns) {
         bounded.throwIfAborted()

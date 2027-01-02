@@ -14,8 +14,21 @@ export const defaultSystemPrompt = `你是 XuanDe 编辑部成员。尊重作者
 三、有范文时，按指定重点细读最贴合本场的范例，辨认其用词、句子长短、段落节奏、对白与留白。全场保持这种语感，交稿前对照范文修正偏离处。保留本书人物和情节，不照搬原句。
 四、优先用人物手上的动作、神情变化、对白和停顿表现情绪。细节须符合其习惯和眼前处境。动作或对白已传达的意思，不再用内心独白解释。仅在关键抉择、误解或隐秘动机难以外显时，简短写出必要的心理活动。`
 
-export function withGlobalPrompt(system: string, global = defaultSystemPrompt) {
-  return '# SYSTEM.md\n\n' + global.trim() + '\n\n' + system
+export function resolveGlobalPromptForRole(global = defaultSystemPrompt, role?: string) {
+  const trimmed = global.trim()
+  if (
+    role &&
+    role !== 'writer' &&
+    role !== 'editor' &&
+    trimmed === defaultSystemPrompt.trim()
+  ) {
+    return trimmed.replace(/\r?\n\r?\n【执笔规范 · 起草与修订】[\s\S]*$/, '').trim()
+  }
+  return trimmed
+}
+
+export function withGlobalPrompt(system: string, global = defaultSystemPrompt, role?: string) {
+  return '# SYSTEM.md\n\n' + resolveGlobalPromptForRole(global, role) + '\n\n' + system
 }
 
 export function chatPrompt(system: string) {
@@ -23,11 +36,19 @@ export function chatPrompt(system: string) {
 }
 
 export function filePrompt(system: string, structured: boolean, sandbox = false) {
+  const target = structured ? 'result.json（严格 JSON，无代码围栏）。' : 'result.md（完整正文）。'
+  if (system.includes('read_task_file') && system.includes('write_task_file')) {
+    return [
+      system,
+      '\n【文件任务】先 read_task_file 读 input.json，禁止对话输出正文或结果，只调工具。write_task_file 写入 ' + target +
+        (sandbox ? ' 可用 run_python 生成 plan.json。' : ''),
+    ].join('\n')
+  }
   return [
     system,
     '\n【文件任务】先调用 read_task_file 读取 input.json，按其中的任务要求处理。',
     '所有输出要求均指文件内容。禁止在对话中输出材料、推理或结果。只调用工具。',
-    '调用 write_task_file 写入 ' + (structured ? 'result.json（严格 JSON，无代码围栏）。' : 'result.md（完整正文）。'),
+    '调用 write_task_file 写入 ' + target,
     ...(sandbox ? ['也可用 run_python 生成 plan.json，自动校验并交付。'] : []),
     '校验失败请修复后重新写入，成功即结束。',
   ].join('\n')

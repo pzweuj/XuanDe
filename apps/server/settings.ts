@@ -7,7 +7,8 @@ import {
   createCipheriv,
   createDecipheriv,
 } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { atomic, fail, hash, id, label, migrate, openDb, transaction, uid } from './util.js'
@@ -58,34 +59,51 @@ export type ExternalTakeoverConfig = {
 export const EXTERNAL_HUB = Symbol('xuande.externalHub')
 export const DEFAULT_GATEWAY_CONCURRENCY = 3
 
-function isBlockedServerHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+function expandIpv4Mapped(host: string): string | null {
+  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i)
+  if (dotted) return dotted[1]
+  const hex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i)
+  if (!hex) return null
+  const hi = Number.parseInt(hex[1], 16)
+  const lo = Number.parseInt(hex[2], 16)
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`
+}
+
+function isBlockedIpv4(ip: string, blockPrivate: boolean): boolean {
+  const parts = ip.split('.').map((n) => Number.parseInt(n, 10))
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return false
+  const [a, b] = parts
+  // Always block unspecified, link-local IMDS, and Alibaba Cloud IMDS (100.100.100.200)
+  if (a === 0 || (a === 169 && b === 254) || ip === '100.100.100.200') return true
+  if (blockPrivate) {
+    if (a === 127 || a === 10 || (a === 192 && b === 168)) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+  }
+  return false
+}
+
+export function isBlockedServerHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (!host) return true
+  const blockPrivate = process.env.XUANDE_ALLOW_PRIVATE_GATEWAYS === 'false'
+  const mapped = expandIpv4Mapped(host)
+  if (mapped) return isBlockedIpv4(mapped, blockPrivate)
+  const ipVer = isIP(host)
+  if (ipVer === 4) return isBlockedIpv4(host, blockPrivate)
   // Always block cloud instance metadata & link-local / unspecified addresses (SSRF defense)
   if (
-    host === '0.0.0.0' ||
     host === '::' ||
-    host === '169.254.169.254' ||
-    host.startsWith('169.254.') ||
-    host.startsWith('fe80:') ||
+    host === 'fd00:ec2::254' ||
+    /^fe[89ab][0-9a-f]:/.test(host) ||
     host === 'metadata.google.internal' ||
     host === 'metadata'
   ) {
     return true
   }
-  if (process.env.XUANDE_ALLOW_PRIVATE_GATEWAYS === 'false') {
-    if (
-      host === 'localhost' ||
-      host === '::1' ||
-      host.startsWith('127.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.startsWith('fc') ||
-      host.startsWith('fd')
-    ) {
-      return true
-    }
+  if (blockPrivate) {
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true
+    if (/^f[cd][0-9a-f]{2}:/.test(host)) return true
   }
   return false
 }
@@ -232,11 +250,20 @@ export class Settings {
        UPDATE oauth_clients SET source='manual' WHERE authMethod='client_secret_any';
        ALTER TABLE oauth_tokens ADD COLUMN rotatedAt INTEGER;`,
     ])
-    const file = join(root, 'secrets', 'gateway.key')
+    const secretsDir = join(root, 'secrets')
+    const file = join(secretsDir, 'gateway.key')
     if (!existsSync(file)) {
       if (this.db.prepare('SELECT id FROM gateways LIMIT 1').get())
         fail(500, '请从备份恢复网关加密密钥')
       atomic(file, randomBytes(32))
+    }
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(secretsDir, 0o700)
+        chmodSync(file, 0o600)
+      } catch {
+        // ignore chmod errors on special filesystems
+      }
     }
     this.secret = readFileSync(file)
     if (!this.db.prepare('SELECT salt FROM author').get()) {

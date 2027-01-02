@@ -17,7 +17,7 @@ import {
   type TokenUsage,
   type ToolTraceItem,
 } from './runtime-pi.js'
-import { promptVersion } from './role-prompts.js'
+import { archivistTempPrompt, promptVersion } from './role-prompts.js'
 import {
   capThinkingLevel,
   DEFAULT_TIMEOUT_SEC,
@@ -54,6 +54,7 @@ import {
   buildResearchTools,
   describeToolCall,
 } from './pi-tools.js'
+import { makeSessionId } from './util.js'
 import {
   buildAliasMap,
   factFormat,
@@ -625,22 +626,34 @@ export class Jobs {
       const callSignal = opts.signal ?? signal
       callSignal.throwIfAborted()
       const cfg = this.settings.profile(role)
+      const effectiveRolePrompt = this.settings.rolePrompt(role)
       const baseSystem = systemText(
         role,
         cfg,
         role === 'writer' || role === 'editor' ? book.style() : '',
-        this.settings.rolePrompt(role),
+        effectiveRolePrompt,
         this.settings.systemPrompt(),
       )
       const sys = input.kind === 'discuss' ? chatPrompt(baseSystem) : baseSystem
       // Enforce hard-isolation anti-spoiler sanitization on every Writer payload
-      const effectivePayload =
+      let effectivePayload =
         role === 'writer' && payload && typeof payload === 'object'
           ? sanitizeWriterPayload(
               payload as Record<string, unknown>,
               collectBookSecrets(book, cid),
             ).value
           : payload
+      if (role === 'writer' && effectivePayload && typeof effectivePayload === 'object') {
+        const p = { ...(effectivePayload as Record<string, unknown>) }
+        if (Array.isArray(p.facts)) {
+          p.facts = p.facts.map((f) => {
+            if (!f || typeof f !== 'object') return f
+            const { source: _s, chapter: _c, revision: _r, ...rest } = f as Record<string, unknown>
+            return rest
+          })
+        }
+        effectivePayload = p
+      }
       const msg = JSON.stringify(effectivePayload)
       const profileMeta = {
         id: cfg.id,
@@ -660,7 +673,7 @@ export class Jobs {
       // shared session affinity and zero server-side continuation state.
       // Chief / planner / reviewers keep stable book-level sessionIds for prompt-cache affinity.
       const isEphemeralWriter = role === 'writer'
-      const sessionId = isEphemeralWriter ? undefined : `xuande:${book.bookId}:${role}:${cfg.id}`
+      const sessionId = isEphemeralWriter ? undefined : makeSessionId(book.bookId, role, cfg.id)
       const recordActivity = (item: PiActivityLogItem) => {
         if (!streamState) return
         streamState.activity.events.push(item)
@@ -723,7 +736,7 @@ export class Jobs {
               timeoutSec,
               thinkingLevel,
               maxThinkingChars: opts.maxThinkingChars,
-              cacheRetention: isEphemeralWriter ? 'none' : 'short',
+              cacheRetention: 'short',
               sessionId,
               disableContinuation: isEphemeralWriter,
               tools: isEphemeralWriter ? [] : opts.tools,
@@ -934,18 +947,24 @@ export class Jobs {
           task: '仔细阅读本章正文，仅基于正文明确写到的内容，提炼需要新建或补充更新的重要人物卡与词条百科（地点/势力/道具/规则/术语/伏笔）。写入 JSON 对象 {proposals:[{kind:"character"|"lore",mode:"create"|"update",reason:理由,evidence:正文逐字依据,data:{...}}]}。没有值得建档的新内容返回 {"proposals":[]}。',
           chapter: ch.title,
           text: proseText,
-          existingCharacters: book.characters().map((c) => ({
-            name: c.name,
-            aliases: c.aliases,
-            identity: c.identity,
-            faction: c.faction,
-          })),
-          existingLore: book.lore().map((l) => ({
-            title: l.title,
-            category: l.category,
-            aliases: l.aliases,
-            summary: l.summary,
-          })),
+          existingCharacters: book
+            .characters()
+            .filter((c) => [c.name, ...c.aliases].some((n) => n.trim() && proseText.includes(n.trim())))
+            .map((c) => ({
+              name: c.name,
+              aliases: c.aliases,
+              identity: c.identity,
+              faction: c.faction,
+            })),
+          existingLore: book
+            .lore()
+            .filter((l) => [l.title, ...l.aliases].some((n) => n.trim() && proseText.includes(n.trim())))
+            .map((l) => ({
+              title: l.title,
+              category: l.category,
+              aliases: l.aliases,
+              summary: l.summary,
+            })),
         },
         {
           resultSchema: z.object({ proposals: z.array(proposalInputSchema).max(40) }),
@@ -1679,12 +1698,17 @@ export class Jobs {
       outputs.push(text)
       for (const fact of pack.facts) used.push({ source: fact.source, excerpt: text.slice(0, 120) })
       if (i < scenes.length - 1) {
+        const nextScene = scenes[i + 1]
+        const sameDayNext = days[i] !== null && days[i + 1] !== null && days[i] === days[i + 1]
+        const sharesChar = scene.characters.some((c) => nextScene.characters.includes(c))
+        if (!sameDayNext && !sharesChar) continue
+        if (sameDayNext && text.length <= 500) continue
         stage('提取场间衔接')
         const part = { scene: scene.id, day: days[i], text }
         const { data: proposed } = await call(
           'archivist',
           {
-            task: '以下是候选稿，仅提取临时状态。' + factFormat,
+            task: archivistTempPrompt,
             parts: [part],
           },
           {

@@ -50,6 +50,17 @@ function connect(socket: WebSocket, valid: () => boolean) {
     const rid = id()
     return new Promise<Response>((resolve, reject) => {
       let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+      let streamClosed = false
+      const closeStream = () => {
+        if (!stream || streamClosed) return
+        streamClosed = true
+        try { stream.close() } catch {}
+      }
+      const errorStream = (err: unknown) => {
+        if (!stream || streamClosed) return
+        streamClosed = true
+        try { stream.error(err) } catch {}
+      }
       const cleanup = () => {
         pending.delete(rid)
         signal.removeEventListener('abort', cancel)
@@ -58,7 +69,7 @@ function connect(socket: WebSocket, valid: () => boolean) {
         cleanup()
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'cancel', id: rid }))
         if (signal.aborted) {
-          stream?.error(signal.reason)
+          errorStream(signal.reason)
           reject(signal.reason)
         }
       }
@@ -67,7 +78,7 @@ function connect(socket: WebSocket, valid: () => boolean) {
           cleanup()
           const error = new Error(frame.message)
           onFailure(error)
-          if (stream) stream.error(error)
+          if (stream) errorStream(error)
           else reject(error)
         } else if (frame.type === 'start' && !stream) {
           const status = frame.status
@@ -75,24 +86,29 @@ function connect(socket: WebSocket, valid: () => boolean) {
             receive({ id: rid, type: 'error', message: '客户端网关未返回内容' })
             return
           }
-          const data = new ReadableStream<Uint8Array>({
-            start(controller) { stream = controller },
-            cancel,
-          })
+          const data = new ReadableStream<Uint8Array>(
+            {
+              start(controller) { stream = controller },
+              cancel,
+            },
+            new ByteLengthQueuingStrategy({ highWaterMark: MAX_STREAM_BUFFER_BYTES }),
+          )
           resolve(new Response(data, {
             status,
             headers: { 'Content-Type': status < 300 ? 'text/event-stream' : 'application/json' },
           }))
-        } else if (frame.type === 'chunk' && stream) {
+        } else if (frame.type === 'chunk' && stream && !streamClosed) {
           const chunkBuf = Buffer.from(frame.text)
-          if (stream.desiredSize !== null && stream.desiredSize < -MAX_STREAM_BUFFER_BYTES) {
+          if (stream.desiredSize !== null && stream.desiredSize - chunkBuf.byteLength < -MAX_STREAM_BUFFER_BYTES) {
             receive({ id: rid, type: 'error', message: '客户端网关响应流积压超限，已中止' })
             return
           }
-          stream.enqueue(chunkBuf)
+          try { stream.enqueue(chunkBuf) } catch {
+            receive({ id: rid, type: 'error', message: '客户端网关响应流已关闭' })
+          }
         } else if (frame.type === 'end' && stream) {
           cleanup()
-          stream.close()
+          closeStream()
         } else {
           socket.terminate()
         }
@@ -116,8 +132,8 @@ export function installBrowserGateway(
   const server = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
   const tabs = new Map<string, { token: string; transport: ReturnType<typeof connect>; socket: WebSocket }>()
   app.server.on('upgrade', (req, socket, head) => {
-    const pathname = new URL(req.url || '/', 'http://localhost').pathname
-    if (pathname !== '/api/browser-gateway') return
+    const parsedUrl = URL.parse(req.url || '/', 'http://localhost')
+    if (!parsedUrl || parsedUrl.pathname !== '/api/browser-gateway') return
     const origin = req.headers.origin && URL.parse(req.headers.origin)
     const token = cookie(req)
     if (!origin || origin.host !== req.headers.host ||
