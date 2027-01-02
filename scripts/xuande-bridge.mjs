@@ -105,10 +105,31 @@ function composeConversationPrompt(task, includeSystem) {
   return parts.join('\n\n')
 }
 
+const SAFE_MODEL_RE = /^[a-zA-Z0-9._:@/-]{1,128}$/
+
 function effectiveModel(taskModel) {
   const m = (taskModel || '').trim()
-  if (m && !['default', 'auto', 'claude', 'codex', 'local'].includes(m.toLowerCase())) return m
-  return defaultModel
+  if (m && !['default', 'auto', 'claude', 'codex', 'local'].includes(m.toLowerCase())) {
+    if (SAFE_MODEL_RE.test(m)) return m
+    console.warn(`[xuande-bridge] Ignoring unsafe model name: ${m.slice(0, 64)}`)
+  }
+  return defaultModel && SAFE_MODEL_RE.test(defaultModel) ? defaultModel : ''
+}
+
+function buildChildEnv() {
+  const env = { ...process.env }
+  delete env.XUANDE_MCP_KEY
+  delete env.XUANDE_BRIDGE_UPSTREAM_KEY
+  return env
+}
+
+function isLoopbackUrl(raw) {
+  try {
+    const h = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1'
+  } catch {
+    return false
+  }
 }
 
 function spawnShellSafe(bin, cliArgs, cwd) {
@@ -118,7 +139,7 @@ function spawnShellSafe(bin, cliArgs, cwd) {
     shell: isWin,
     detached: !isWin,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: process.env,
+    env: buildChildEnv(),
   })
 }
 
@@ -308,7 +329,7 @@ async function runCustomTask(ws, task, signal) {
     shell: true,
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: process.env,
+    env: buildChildEnv(),
   })
   const onAbort = () => killChildTree(child)
   signal.addEventListener('abort', onAbort, { once: true })
@@ -357,11 +378,12 @@ async function forwardHttp(ws, task, signal) {
       return
     }
     const path = task.protocol === 'chat' ? '/chat/completions' : '/responses'
+    const sendUpstreamKey = Boolean(upstreamKey) && (Boolean(upstreamOverride) || isLoopbackUrl(base))
     const res = await fetch(base + path, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(upstreamKey ? { Authorization: 'Bearer ' + upstreamKey } : {}),
+        ...(sendUpstreamKey ? { Authorization: 'Bearer ' + upstreamKey } : {}),
       },
       body: task.body,
       signal,

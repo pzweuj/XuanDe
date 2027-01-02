@@ -803,3 +803,61 @@ test('隐藏内置外部模型接管：自动路由、按角色绑定与防自�
   assert.equal(runtimeStatus.data.bindings.chief, null)
 })
 
+test('本地桥接 WebSocket 安全加固：拒绝跨源 Origin、禁用 URL ?key= 鉴权与 hello 鉴权限流', { timeout: 20000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'xuande-bridge-sec-'))
+  const { app, settings } = await buildApp(root, 'test-password')
+  t.after(async () => {
+    await app.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 })
+  const wsBase = baseUrl.replace('http:', 'ws:') + '/api/mcp/bridge'
+  const key = settings.createMcpKey('Bridge Security Key').key
+
+  // 1) Cross-origin WS upgrade must be rejected
+  await assert.rejects(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(wsBase, {
+          headers: { origin: 'https://evil.example', authorization: 'Bearer ' + key },
+        })
+        ws.once('open', () => {
+          ws.close()
+          resolve()
+        })
+        ws.once('error', reject)
+      }),
+  )
+
+  // 2) Query parameter ?key= authentication must be ignored
+  const wsQuery = new WebSocket(`${wsBase}?key=${encodeURIComponent(key)}`)
+  await once(wsQuery, 'open')
+  wsQuery.send(JSON.stringify({ type: 'hello', workerId: 'qtest', mode: 'claude' }))
+  const [queryCloseCode] = await once(wsQuery, 'close')
+  assert.equal(queryCloseCode, 4001)
+
+  // 3) Brute-force invalid hello keys trigger rate limiting (HTTP 429 on upgrade after 20 failures total)
+  let rateLimited = false
+  for (let i = 0; i < 21; i++) {
+    const res = await new Promise<'4001' | '429'>((resolve, reject) => {
+      const ws = new WebSocket(wsBase)
+      ws.once('open', () => {
+        ws.send(JSON.stringify({ type: 'hello', key: 'xd_mcp_invalid_' + i, workerId: 'bf', mode: 'claude' }))
+      })
+      ws.once('close', (code) => {
+        if (code === 4001) resolve('4001')
+      })
+      ws.once('error', (err) => {
+        if (/429/.test(err.message)) resolve('429')
+        else reject(err)
+      })
+    })
+    if (res === '429') {
+      rateLimited = true
+      break
+    }
+  }
+  assert.equal(rateLimited, true, 'expected HTTP 429 rate limit after repeated invalid hello keys')
+})
+

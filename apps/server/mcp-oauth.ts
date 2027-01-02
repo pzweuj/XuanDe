@@ -5,13 +5,17 @@ import type { Settings } from './settings.js'
 import { fail, hash, id, transaction, uid } from './util.js'
 
 const DEFAULT_SCOPE = 'mcp'
-const SUPPORTED_SCOPES = new Set(['mcp'])
+const SUPPORTED_SCOPES = new Set(['mcp', 'offline_access'])
 const AUTH_CODE_TTL_MS = 120_000
-const ACCESS_TOKEN_TTL_SEC = 3600
+const DEFAULT_ACCESS_TOKEN_TTL_SEC = 3600
+const DEFAULT_REFRESH_GRACE_SEC = 60
 const REFRESH_TOKEN_TTL_MS = 30 * 86_400_000
 const PENDING_AUTH_TTL_MS = 15 * 60_000
+const OAUTH_CSRF_COOKIE = 'xuande_oauth_csrf'
 const MAX_OAUTH_CLIENTS = 500
 const MAX_PENDING_AUTH = 500
+const MAX_ACCESS_TOKENS_PER_GRANT = 10
+const MAX_ROTATED_REFRESH_TOKENS_PER_GRANT = 50
 const BLOCKED_REDIRECT_SCHEMES = new Set([
   'javascript:',
   'data:',
@@ -19,11 +23,35 @@ const BLOCKED_REDIRECT_SCHEMES = new Set([
   'file:',
   'blob:',
   'about:',
+  'ms-msdt:',
+  'search-ms:',
+  'shell:',
 ])
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/
 const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:$/
 const TOKEN_AUTH_METHODS = new Set(['none', 'client_secret_post', 'client_secret_basic'])
+
+function resolveAccessTokenTtlSec(): number {
+  const raw = process.env.XUANDE_OAUTH_ACCESS_TOKEN_TTL_SEC?.trim()
+  if (!raw) return DEFAULT_ACCESS_TOKEN_TTL_SEC
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return DEFAULT_ACCESS_TOKEN_TTL_SEC
+  return Math.max(300, Math.min(86400, Math.round(num)))
+}
+
+function resolveRefreshGraceMs(): number {
+  const raw = process.env.XUANDE_OAUTH_REFRESH_GRACE_SEC?.trim()
+  if (!raw) return DEFAULT_REFRESH_GRACE_SEC * 1000
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return DEFAULT_REFRESH_GRACE_SEC * 1000
+  return Math.max(0, Math.min(600, Math.round(num))) * 1000
+}
+
+function isDcrEnabled(): boolean {
+  const raw = process.env.XUANDE_OAUTH_DCR?.trim().toLowerCase()
+  return raw !== 'false' && raw !== '0'
+}
 
 export type OauthClientAuthMethod =
   | 'client_secret_any'
@@ -52,12 +80,13 @@ export type OauthGrantRecord = {
 
 export type OauthTokenIdentity = {
   id: string
+  clientId: string
   name: string
   prefix: string
 }
 
 export interface McpOauthService {
-  wwwAuthenticateHeader: (req: FastifyRequest) => string
+  wwwAuthenticateHeader: (req: FastifyRequest, opts?: { invalidToken?: boolean }) => string
   authenticateToken: (rawToken: string) => OauthTokenIdentity | null
   listClients: () => OauthClientRecord[]
   createClient: (input: {
@@ -79,6 +108,7 @@ type PendingAuth = {
   scope: string
   state: string
   resource: string | null
+  csrfCookieHash: string
   expires: number
 }
 
@@ -122,7 +152,28 @@ function formDecode(value: string): string {
   }
 }
 
-function resolvePublicOrigin(req: FastifyRequest): string {
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+}
+
+function extractNamedCookie(req: Pick<FastifyRequest, 'headers'>, name: string): string {
+  const prefix = `${name}=`
+  const header = req.headers.cookie
+  if (typeof header !== 'string' || !header) return ''
+  for (const part of header.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length)
+  }
+  return ''
+}
+
+function formatOauthCsrfCookie(value: string, maxAgeSec: number, origin: string): string {
+  const secure = process.env.COOKIE_SECURE === 'true' || origin.startsWith('https://')
+  return `${OAUTH_CSRF_COOKIE}=${value}; Path=/oauth/authorize; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`
+}
+
+export function resolvePublicOrigin(req: FastifyRequest): string {
   const configured = process.env.XUANDE_PUBLIC_URL?.trim()
   if (configured) {
     const parsed = URL.parse(configured)
@@ -156,15 +207,45 @@ function resolvePublicOrigin(req: FastifyRequest): string {
   return `${proto}://127.0.0.1:3000`
 }
 
+export function isAllowedMcpOrigin(req: FastifyRequest, rawOrigin: string): boolean {
+  const parsed = URL.parse(rawOrigin)
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    return false
+  }
+  const allowedEnv = process.env.XUANDE_MCP_ALLOWED_ORIGINS?.trim()
+  if (allowedEnv) {
+    if (allowedEnv === '*') return true
+    const allowedList = allowedEnv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => URL.parse(s)?.origin ?? s.replace(/\/+$/, ''))
+    if (allowedList.includes(parsed.origin)) return true
+  }
+  const publicOrigin = resolvePublicOrigin(req)
+  if (parsed.origin === publicOrigin) return true
+  const reqHost = String(req.headers.host ?? '').trim().toLowerCase()
+  if (reqHost && parsed.host.toLowerCase() === reqHost) return true
+  if (isLoopbackHost(parsed.hostname)) {
+    const reqUrl = URL.parse(`http://${reqHost || '127.0.0.1:3000'}`)
+    if (reqUrl && isLoopbackHost(reqUrl.hostname)) return true
+  }
+  return false
+}
+
 function isAllowedRedirectUri(raw: string): boolean {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 2048) return false
+  if (/[\s\x00-\x1f\x7f]/.test(raw)) return false
   const parsed = URL.parse(raw)
   if (!parsed) return false
   if (parsed.hash) return false
   const scheme = parsed.protocol.toLowerCase()
   if (BLOCKED_REDIRECT_SCHEMES.has(scheme)) return false
-  if (scheme === 'http:' || scheme === 'https:') {
+  if (scheme === 'https:') {
     return Boolean(parsed.hostname)
+  }
+  if (scheme === 'http:') {
+    return Boolean(parsed.hostname) && isLoopbackHost(parsed.hostname)
   }
   return CUSTOM_SCHEME_RE.test(scheme)
 }
@@ -222,6 +303,18 @@ function setOauthCorsHeaders(reply: FastifyReply, methods: string, allowHeaders 
   reply.header('Access-Control-Allow-Origin', '*')
   reply.header('Access-Control-Allow-Methods', methods)
   reply.header('Access-Control-Allow-Headers', allowHeaders)
+}
+
+function setDcrCorsHeaders(req: FastifyRequest, reply: FastifyReply, allowedOrigin: string | null) {
+  reply.header('Cache-Control', 'no-store')
+  reply.header('Pragma', 'no-cache')
+  reply.header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+  reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  if (allowedOrigin) {
+    reply.header('Access-Control-Allow-Origin', allowedOrigin)
+    reply.header('Vary', 'Origin')
+  }
+  void req
 }
 
 function setHtmlSecurityHeaders(reply: FastifyReply) {
@@ -458,6 +551,8 @@ export function installMcpOauth(
   const grantLastUsedWrite = new Map<string, number>()
   const loginAttempts = new Map<string, { since: number; count: number }>()
   const registerAttempts = new Map<string, { since: number; count: number }>()
+  const tokenAttempts = new Map<string, { since: number; count: number }>()
+  const revokeAttempts = new Map<string, { since: number; count: number }>()
 
   const cleanupExpired = () => {
     const now = Date.now()
@@ -479,9 +574,10 @@ export function installMcpOauth(
     for (const [ip, value] of map) {
       if (now - value.since > windowMs) map.delete(ip)
     }
-    if (map.size >= 500) {
+    while (map.size >= 500) {
       const oldest = map.keys().next().value
-      if (oldest) map.delete(oldest)
+      if (!oldest) break
+      map.delete(oldest)
     }
   }
 
@@ -540,7 +636,7 @@ export function installMcpOauth(
     }
     const client = getClient(creds.clientId)
     if (!client) {
-      return { client: null, error: 'Unknown client_id', status: 401 }
+      return { client: null, error: 'Invalid client credentials', status: 401 }
     }
     if (client.authMethod === 'none') {
       if (creds.usedBasic || creds.clientSecret) {
@@ -558,26 +654,63 @@ export function installMcpOauth(
       return { client: null, error: 'Missing client_secret', status: 401 }
     }
     if (!safeEqualText(hash(creds.clientSecret), client.secretDigest)) {
-      return { client: null, error: 'Invalid client_secret', status: 401 }
+      return { client: null, error: 'Invalid client credentials', status: 401 }
     }
     return { client }
   }
 
+  const pruneExcessGrantTokens = (grantId: string) => {
+    settings.db
+      .prepare(
+        `DELETE FROM oauth_tokens
+         WHERE grantId=? AND kind='access'
+           AND digest NOT IN (
+             SELECT digest FROM oauth_tokens
+             WHERE grantId=? AND kind='access'
+             ORDER BY created DESC LIMIT ?
+           )`,
+      )
+      .run(grantId, grantId, MAX_ACCESS_TOKENS_PER_GRANT)
+    settings.db
+      .prepare(
+        `DELETE FROM oauth_tokens
+         WHERE grantId=? AND kind='refresh' AND rotatedAt IS NOT NULL
+           AND digest NOT IN (
+             SELECT digest FROM oauth_tokens
+             WHERE grantId=? AND kind='refresh' AND rotatedAt IS NOT NULL
+             ORDER BY rotatedAt DESC, created DESC LIMIT ?
+           )`,
+      )
+      .run(grantId, grantId, MAX_ROTATED_REFRESH_TOKENS_PER_GRANT)
+  }
+
+  const issueAccessToken = (grantId: string, clientId: string, now = Date.now()) => {
+    const accessTtlSec = resolveAccessTokenTtlSec()
+    const accessToken = 'xd_oat_' + randomBytes(32).toString('base64url')
+    const accessExpires = now + accessTtlSec * 1000
+    settings.db
+      .prepare(
+        'INSERT INTO oauth_tokens(digest,kind,grantId,clientId,expires,created,rotatedAt) VALUES(?,?,?,?,?,?,NULL)',
+      )
+      .run(hash(accessToken), 'access', grantId, clientId, accessExpires, now)
+    return { accessToken, accessTtlSec }
+  }
+
   const issueTokenPair = (grantId: string, clientId: string, scope: string) => {
     const now = Date.now()
-    const accessToken = 'xd_oat_' + randomBytes(32).toString('base64url')
+    const { accessToken, accessTtlSec } = issueAccessToken(grantId, clientId, now)
     const refreshToken = 'xd_ort_' + randomBytes(32).toString('base64url')
-    const accessExpires = now + ACCESS_TOKEN_TTL_SEC * 1000
     const refreshExpires = now + REFRESH_TOKEN_TTL_MS
-    const insert = settings.db.prepare(
-      'INSERT INTO oauth_tokens(digest,kind,grantId,clientId,expires,created) VALUES(?,?,?,?,?,?)',
-    )
-    insert.run(hash(accessToken), 'access', grantId, clientId, accessExpires, now)
-    insert.run(hash(refreshToken), 'refresh', grantId, clientId, refreshExpires, now)
+    settings.db
+      .prepare(
+        'INSERT INTO oauth_tokens(digest,kind,grantId,clientId,expires,created,rotatedAt) VALUES(?,?,?,?,?,?,NULL)',
+      )
+      .run(hash(refreshToken), 'refresh', grantId, clientId, refreshExpires, now)
+    pruneExcessGrantTokens(grantId)
     return {
       access_token: accessToken,
       token_type: 'Bearer',
-      expires_in: ACCESS_TOKEN_TTL_SEC,
+      expires_in: accessTtlSec,
       refresh_token: refreshToken,
       scope,
     }
@@ -599,7 +732,7 @@ export function installMcpOauth(
       issuer: origin,
       authorization_endpoint: `${origin}/oauth/authorize`,
       token_endpoint: `${origin}/oauth/token`,
-      registration_endpoint: `${origin}/oauth/register`,
+      ...(isDcrEnabled() ? { registration_endpoint: `${origin}/oauth/register` } : {}),
       revocation_endpoint: `${origin}/oauth/revoke`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
@@ -640,13 +773,39 @@ export function installMcpOauth(
   }
 
   // ==================== Dynamic Client Registration (RFC 7591) ====================
-  app.options('/oauth/register', async (_req, reply) => {
-    setOauthCorsHeaders(reply, 'POST, OPTIONS')
+  const validateDcrOrigin = (req: FastifyRequest, reply: FastifyReply): { ok: true; origin: string | null } | { ok: false } => {
+    const rawOrigin = req.headers.origin
+    if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return { ok: true, origin: null }
+    const clean = rawOrigin.trim()
+    if (!isAllowedMcpOrigin(req, clean)) {
+      reply.header('Cache-Control', 'no-store')
+      reply.header('Pragma', 'no-cache')
+      reply.code(403).send({
+        error: 'access_denied',
+        error_description: 'Origin not allowed',
+      })
+      return { ok: false }
+    }
+    return { ok: true, origin: clean }
+  }
+
+  app.options('/oauth/register', async (req, reply) => {
+    const originCheck = validateDcrOrigin(req, reply)
+    if (!originCheck.ok) return
+    setDcrCorsHeaders(req, reply, originCheck.origin)
     return reply.code(204).send()
   })
 
   app.post('/oauth/register', async (req, reply) => {
-    setOauthCorsHeaders(reply, 'POST, OPTIONS')
+    const originCheck = validateDcrOrigin(req, reply)
+    if (!originCheck.ok) return
+    setDcrCorsHeaders(req, reply, originCheck.origin)
+    if (!isDcrEnabled()) {
+      return reply.code(403).send({
+        error: 'access_denied',
+        error_description: 'Dynamic client registration is disabled',
+      })
+    }
     cleanupExpired()
     pruneRateMap(registerAttempts, 10 * 60_000)
     const now = Date.now()
@@ -734,13 +893,13 @@ export function installMcpOauth(
 
     const countRow = settings.db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').get() as { n: number }
     if (Number(countRow.n) >= MAX_OAUTH_CLIENTS) {
-      // Prune oldest clients with no active grants before rejecting.
+      // Prune oldest DCR clients with no active grants; never evict admin-created clients.
       settings.db
         .prepare(
           `DELETE FROM oauth_clients WHERE id IN (
              SELECT c.id FROM oauth_clients c
              LEFT JOIN oauth_grants g ON g.clientId = c.id AND g.revokedAt IS NULL
-             WHERE g.id IS NULL
+             WHERE c.source = 'dcr' AND g.id IS NULL
              ORDER BY c.created ASC LIMIT 50
            )`,
         )
@@ -761,7 +920,7 @@ export function installMcpOauth(
 
     settings.db
       .prepare(
-        'INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created) VALUES(?,?,?,?,?,?,?,?,?)',
+        "INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created,source) VALUES(?,?,?,?,?,?,?,?,?,'dcr')",
       )
       .run(
         clientId,
@@ -887,6 +1046,7 @@ export function installMcpOauth(
         if (oldest) pendingAuth.delete(oldest)
       }
       const csrf = randomBytes(24).toString('base64url')
+      const csrfCookie = randomBytes(24).toString('base64url')
       pendingAuth.set(csrf, {
         clientId: client.id,
         clientName: client.name,
@@ -896,9 +1056,14 @@ export function installMcpOauth(
         scope: normalizedScope,
         state,
         resource,
+        csrfCookieHash: hash(csrfCookie),
         expires: Date.now() + PENDING_AUTH_TTL_MS,
       })
 
+      reply.header(
+        'Set-Cookie',
+        formatOauthCsrfCookie(csrfCookie, Math.floor(PENDING_AUTH_TTL_MS / 1000), origin),
+      )
       const authenticated = settings.authenticated(getSessionCookie(req))
       return reply
         .code(200)
@@ -917,26 +1082,62 @@ export function installMcpOauth(
     scope.post('/oauth/authorize', async (req, reply) => {
       setHtmlSecurityHeaders(reply)
       cleanupExpired()
+      const origin = resolvePublicOrigin(req)
+      const clearCsrfCookie = () => {
+        reply.header('Set-Cookie', formatOauthCsrfCookie('', 0, origin))
+      }
+      const reqOrigin = req.headers.origin
+      if (typeof reqOrigin === 'string' && reqOrigin.trim()) {
+        const parsedOrigin = URL.parse(reqOrigin.trim())
+        const expectedHost = URL.parse(origin)?.host
+        if (
+          !parsedOrigin ||
+          (parsedOrigin.host !== req.headers.host && parsedOrigin.host !== expectedHost)
+        ) {
+          return reply
+            .code(403)
+            .type('text/html; charset=utf-8')
+            .send(renderErrorPage('请求来源不匹配', '检测到异常的请求来源，已拒绝提交授权表单。'))
+        }
+      }
+      const secFetchSite = req.headers['sec-fetch-site']
+      if (typeof secFetchSite === 'string' && secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        return reply
+          .code(403)
+          .type('text/html; charset=utf-8')
+          .send(renderErrorPage('请求来源不匹配', '检测到跨站或同站异源表单提交，已拒绝授权。'))
+      }
+
       const body = parseFormBody(req.body)
       const csrf = body.csrf ?? ''
       const action = body.action ?? ''
       const pending = csrf ? pendingAuth.get(csrf) : undefined
       if (!pending || pending.expires <= Date.now()) {
         if (csrf) pendingAuth.delete(csrf)
+        clearCsrfCookie()
         return reply
           .code(403)
           .type('text/html; charset=utf-8')
           .send(renderErrorPage('授权请求已过期', '表单令牌无效或已过期，请从客户端重新发起授权。'))
       }
 
+      const csrfCookieVal = extractNamedCookie(req, OAUTH_CSRF_COOKIE)
+      if (!csrfCookieVal || !safeEqualText(hash(csrfCookieVal), pending.csrfCookieHash)) {
+        return reply
+          .code(403)
+          .type('text/html; charset=utf-8')
+          .send(renderErrorPage('授权会话不匹配', '浏览器校验 Cookie 缺失或不匹配，请重新发起授权。'))
+      }
+
       if (action === 'deny') {
         pendingAuth.delete(csrf)
+        clearCsrfCookie()
         return reply.redirect(
           buildRedirectUrl(pending.redirectUri, {
             error: 'access_denied',
             error_description: 'The author denied the authorization request',
             state: pending.state,
-            iss: resolvePublicOrigin(req),
+            iss: origin,
           }),
         )
       }
@@ -990,6 +1191,7 @@ export function installMcpOauth(
       }
 
       pendingAuth.delete(csrf)
+      clearCsrfCookie()
       const code = 'xd_code_' + randomBytes(32).toString('base64url')
       settings.db
         .prepare(
@@ -1010,7 +1212,7 @@ export function installMcpOauth(
         buildRedirectUrl(pending.redirectUri, {
           code,
           state: pending.state,
-          iss: resolvePublicOrigin(req),
+          iss: origin,
         }),
       )
     })
@@ -1024,20 +1226,79 @@ export function installMcpOauth(
     scope.post('/oauth/token', async (req, reply) => {
       setOauthCorsHeaders(reply, 'POST, OPTIONS')
       cleanupExpired()
+      pruneRateMap(tokenAttempts, 10 * 60_000)
+      const now = Date.now()
+      const tokAttempt = tokenAttempts.get(req.ip)
+      if (tokAttempt && tokAttempt.count >= 30) {
+        reply.header(
+          'Retry-After',
+          String(Math.max(1, Math.ceil((tokAttempt.since + 10 * 60_000 - now) / 1000))),
+        )
+        return reply.code(429).send({
+          error: 'too_many_requests',
+          error_description: 'Too many failed token requests, try again later',
+        })
+      }
+      const recordTokenFailure = () => {
+        const cur = tokenAttempts.get(req.ip) ?? { since: now, count: 0 }
+        cur.count++
+        tokenAttempts.set(req.ip, cur)
+      }
+
       const body = parseFormBody(req.body)
       const grantType = body.grant_type?.trim() ?? ''
 
-      const authResult = authenticateClient(req, body, true)
-      if (!authResult.client) {
-        if (authResult.status === 401) {
-          reply.header('WWW-Authenticate', 'Basic realm="XuanDe OAuth"')
+      let client: ClientRow | null = null
+      if (grantType === 'refresh_token') {
+        const creds = extractClientCredentials(req, body)
+        if (!creds.conflict && !creds.clientId && !creds.usedBasic && !creds.clientSecret) {
+          const rt = body.refresh_token?.trim() ?? ''
+          if (!rt) {
+            recordTokenFailure()
+            return reply.code(400).send({
+              error: 'invalid_request',
+              error_description: 'Missing refresh_token',
+            })
+          }
+          const rtRow = settings.db
+            .prepare("SELECT clientId FROM oauth_tokens WHERE digest=? AND kind='refresh'")
+            .get(hash(rt)) as { clientId: string } | undefined
+          if (!rtRow) {
+            recordTokenFailure()
+            return reply.code(400).send({
+              error: 'invalid_grant',
+              error_description: 'Invalid refresh_token',
+            })
+          }
+          const lookedUp = getClient(String(rtRow.clientId))
+          if (!lookedUp || lookedUp.authMethod !== 'none') {
+            recordTokenFailure()
+            reply.header('WWW-Authenticate', 'Basic realm="XuanDe OAuth"')
+            return reply.code(401).send({
+              error: 'invalid_client',
+              error_description: 'Client authentication required',
+            })
+          }
+          client = lookedUp
         }
-        return reply.code(authResult.status ?? 401).send({
-          error: authResult.status === 400 ? 'invalid_request' : 'invalid_client',
-          error_description: authResult.error ?? 'Client authentication failed',
-        })
       }
-      const client = authResult.client
+
+      if (!client) {
+        const authResult = authenticateClient(req, body, true)
+        if (!authResult.client) {
+          recordTokenFailure()
+          if (authResult.status === 401) {
+            reply.header('WWW-Authenticate', 'Basic realm="XuanDe OAuth"')
+          }
+          return reply.code(authResult.status ?? 401).send({
+            error: authResult.status === 400 ? 'invalid_request' : 'invalid_client',
+            error_description: authResult.error ?? 'Client authentication failed',
+          })
+        }
+        client = authResult.client
+      }
+
+      const origin = resolvePublicOrigin(req)
 
       if (grantType === 'authorization_code') {
         const code = body.code?.trim() ?? ''
@@ -1045,20 +1306,22 @@ export function installMcpOauth(
         const codeVerifier = body.code_verifier?.trim() ?? ''
         const resource = body.resource?.trim() || null
         if (!code || !redirectUri || !codeVerifier) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: 'invalid_request',
             error_description: 'Missing code, redirect_uri, or code_verifier',
           })
         }
         if (!PKCE_VERIFIER_RE.test(codeVerifier)) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: 'invalid_grant',
             error_description: 'Invalid code_verifier format',
           })
         }
 
-        const origin = resolvePublicOrigin(req)
         if (!isValidResource(resource, origin)) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: 'invalid_target',
             error_description: `Resource must match ${origin}/mcp`,
@@ -1098,37 +1361,49 @@ export function installMcpOauth(
             return { error: 'resource mismatch' }
           }
           const grantId = id()
-          const now = Date.now()
+          const txNow = Date.now()
           settings.db
             .prepare(
               'INSERT INTO oauth_grants(id,clientId,clientName,scope,resource,created,lastUsed,revokedAt) VALUES(?,?,?,?,?,?,NULL,NULL)',
             )
-            .run(grantId, client.id, client.name, row.scope, row.resource ?? resource, now)
+            .run(grantId, client.id, client.name, row.scope, row.resource ?? resource, txNow)
           return { tokens: issueTokenPair(grantId, client.id, row.scope) }
         })
 
         if ('error' in result) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: 'invalid_grant',
             error_description: result.error,
           })
         }
+        tokenAttempts.delete(req.ip)
         return reply.code(200).type('application/json; charset=utf-8').send(result.tokens)
       }
 
       if (grantType === 'refresh_token') {
         const refreshToken = body.refresh_token?.trim() ?? ''
+        const resource = body.resource?.trim() || null
         if (!refreshToken) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: 'invalid_request',
             error_description: 'Missing refresh_token',
           })
         }
+        if (!isValidResource(resource, origin)) {
+          recordTokenFailure()
+          return reply.code(400).send({
+            error: 'invalid_target',
+            error_description: `Resource must match ${origin}/mcp`,
+          })
+        }
         const tokenDigest = hash(refreshToken)
         const result = transaction(settings.db, () => {
+          const txNow = Date.now()
           const row = settings.db
             .prepare(
-              `SELECT t.digest,t.grantId,t.clientId,t.expires,g.scope,g.revokedAt
+              `SELECT t.digest,t.grantId,t.clientId,t.expires,t.rotatedAt,g.scope,g.resource,g.revokedAt
                FROM oauth_tokens t
                JOIN oauth_grants g ON g.id = t.grantId
                WHERE t.digest=? AND t.kind='refresh'`,
@@ -1139,7 +1414,9 @@ export function installMcpOauth(
                 grantId: string
                 clientId: string
                 expires: number
+                rotatedAt: number | null
                 scope: string
+                resource: string | null
                 revokedAt: number | null
               }
             | undefined
@@ -1147,7 +1424,7 @@ export function installMcpOauth(
           if (row.revokedAt !== null) {
             return { error: 'invalid_grant' as const, description: 'Authorization grant was revoked' }
           }
-          if (Number(row.expires) <= Date.now()) {
+          if (Number(row.expires) <= txNow) {
             settings.db.prepare('DELETE FROM oauth_tokens WHERE digest=?').run(tokenDigest)
             return { error: 'invalid_grant' as const, description: 'Refresh token has expired' }
           }
@@ -1156,6 +1433,9 @@ export function installMcpOauth(
               error: 'invalid_grant' as const,
               description: 'Refresh token does not belong to client',
             }
+          }
+          if (resource && row.resource && resource !== row.resource) {
+            return { error: 'invalid_grant' as const, description: 'resource mismatch' }
           }
           const requestedScope = body.scope ? normalizeScope(body.scope) : row.scope
           if (!requestedScope) {
@@ -1168,22 +1448,63 @@ export function installMcpOauth(
               description: 'Requested scope exceeds original grant',
             }
           }
-          const del = settings.db.prepare('DELETE FROM oauth_tokens WHERE digest=?').run(tokenDigest)
-          if (Number(del.changes) !== 1) {
-            return { error: 'invalid_grant' as const, description: 'Refresh token already rotated' }
+
+          if (client.authMethod !== 'none') {
+            // Confidential clients keep their refresh token (sliding expiry) to tolerate cloud retries/concurrency.
+            settings.db
+              .prepare('UPDATE oauth_tokens SET expires=? WHERE digest=?')
+              .run(txNow + REFRESH_TOKEN_TTL_MS, tokenDigest)
+            const { accessToken, accessTtlSec } = issueAccessToken(row.grantId, client.id, txNow)
+            pruneExcessGrantTokens(row.grantId)
+            return {
+              tokens: {
+                access_token: accessToken,
+                token_type: 'Bearer',
+                expires_in: accessTtlSec,
+                refresh_token: refreshToken,
+                scope: requestedScope,
+              },
+            }
           }
-          return { tokens: issueTokenPair(row.grantId, client.id, requestedScope) }
+
+          if (row.rotatedAt === null) {
+            settings.db
+              .prepare('UPDATE oauth_tokens SET rotatedAt=? WHERE digest=? AND rotatedAt IS NULL')
+              .run(txNow, tokenDigest)
+            return { tokens: issueTokenPair(row.grantId, client.id, requestedScope) }
+          }
+
+          const graceMs = resolveRefreshGraceMs()
+          if (txNow - Number(row.rotatedAt) <= graceMs) {
+            return { tokens: issueTokenPair(row.grantId, client.id, requestedScope) }
+          }
+
+          // RFC 9700 refresh token replay detection: revoke the entire grant family.
+          settings.db.prepare('UPDATE oauth_grants SET revokedAt=? WHERE id=?').run(txNow, row.grantId)
+          settings.db.prepare('DELETE FROM oauth_tokens WHERE grantId=?').run(row.grantId)
+          return {
+            error: 'invalid_grant' as const,
+            description: 'Refresh token reuse detected; authorization grant revoked',
+            revokedGrantId: row.grantId,
+          }
         })
 
+        if ('revokedGrantId' in result && result.revokedGrantId) {
+          grantLastUsedWrite.delete(result.revokedGrantId)
+          externalHub.disconnectKey(`oauth:${result.revokedGrantId}`)
+        }
         if ('error' in result) {
+          recordTokenFailure()
           return reply.code(400).send({
             error: result.error,
             error_description: result.description,
           })
         }
+        tokenAttempts.delete(req.ip)
         return reply.code(200).type('application/json; charset=utf-8').send(result.tokens)
       }
 
+      recordTokenFailure()
       return reply.code(400).send({
         error: 'unsupported_grant_type',
         error_description: `Unsupported grant_type: ${grantType}`,
@@ -1198,6 +1519,22 @@ export function installMcpOauth(
 
     scope.post('/oauth/revoke', async (req, reply) => {
       setOauthCorsHeaders(reply, 'POST, OPTIONS')
+      pruneRateMap(revokeAttempts, 10 * 60_000)
+      const now = Date.now()
+      const revAttempt = revokeAttempts.get(req.ip) ?? { since: now, count: 0 }
+      if (revAttempt.count >= 60) {
+        reply.header(
+          'Retry-After',
+          String(Math.max(1, Math.ceil((revAttempt.since + 10 * 60_000 - now) / 1000))),
+        )
+        return reply.code(429).send({
+          error: 'too_many_requests',
+          error_description: 'Too many revocation requests, try again later',
+        })
+      }
+      revAttempt.count++
+      revokeAttempts.set(req.ip, revAttempt)
+
       const body = parseFormBody(req.body)
       const token = body.token?.trim() ?? ''
       if (!token) {
@@ -1223,9 +1560,9 @@ export function installMcpOauth(
         if (authResult.client && authResult.client.id !== row.clientId) {
           return reply.code(200).send({})
         }
-        const now = Date.now()
+        const revokeNow = Date.now()
         transaction(settings.db, () => {
-          settings.db.prepare('UPDATE oauth_grants SET revokedAt=? WHERE id=?').run(now, row.grantId)
+          settings.db.prepare('UPDATE oauth_grants SET revokedAt=? WHERE id=?').run(revokeNow, row.grantId)
           settings.db.prepare('DELETE FROM oauth_tokens WHERE grantId=?').run(row.grantId)
         })
         grantLastUsedWrite.delete(row.grantId)
@@ -1236,15 +1573,18 @@ export function installMcpOauth(
   })
 
   const stmtAuthAccess = settings.db.prepare(
-    `SELECT t.grantId,t.expires,g.clientName
+    `SELECT t.grantId,t.clientId,t.expires,g.clientName
      FROM oauth_tokens t
      JOIN oauth_grants g ON g.id = t.grantId
      WHERE t.digest=? AND t.kind='access' AND t.expires>? AND g.revokedAt IS NULL`,
   )
 
   return {
-    wwwAuthenticateHeader(req: FastifyRequest): string {
+    wwwAuthenticateHeader(req: FastifyRequest, opts?: { invalidToken?: boolean }): string {
       const origin = resolvePublicOrigin(req)
+      if (opts?.invalidToken) {
+        return `Bearer error="invalid_token", error_description="The access token is invalid or expired", resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="${DEFAULT_SCOPE}"`
+      }
       return `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="${DEFAULT_SCOPE}"`
     },
 
@@ -1253,7 +1593,7 @@ export function installMcpOauth(
       if (!token.startsWith('xd_oat_') || token.length < 24 || token.length > 512) return null
       const now = Date.now()
       const row = stmtAuthAccess.get(hash(token), now) as
-        | { grantId: string; expires: number; clientName: string }
+        | { grantId: string; clientId: string; expires: number; clientName: string }
         | undefined
       if (!row) return null
       const lastWrite = grantLastUsedWrite.get(row.grantId) ?? 0
@@ -1267,6 +1607,7 @@ export function installMcpOauth(
       }
       return {
         id: `oauth:${row.grantId}`,
+        clientId: String(row.clientId),
         name: `${row.clientName} (OAuth)`,
         prefix: 'xd_oat_…',
       }
@@ -1332,7 +1673,7 @@ export function installMcpOauth(
       const responseTypes = ['code']
       settings.db
         .prepare(
-          'INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created) VALUES(?,?,?,?,?,?,?,?,?)',
+          "INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created,source) VALUES(?,?,?,?,?,?,?,?,?,'manual')",
         )
         .run(
           clientId,

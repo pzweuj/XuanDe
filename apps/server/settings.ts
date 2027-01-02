@@ -228,6 +228,9 @@ export class Settings {
        CREATE INDEX idx_oauth_tokens_grant ON oauth_tokens(grantId);
        CREATE INDEX idx_oauth_tokens_expires ON oauth_tokens(expires);
        CREATE INDEX idx_oauth_codes_expires ON oauth_codes(expires);`,
+      `ALTER TABLE oauth_clients ADD COLUMN source TEXT NOT NULL DEFAULT 'dcr';
+       UPDATE oauth_clients SET source='manual' WHERE authMethod='client_secret_any';
+       ALTER TABLE oauth_tokens ADD COLUMN rotatedAt INTEGER;`,
     ])
     const file = join(root, 'secrets', 'gateway.key')
     if (!existsSync(file)) {

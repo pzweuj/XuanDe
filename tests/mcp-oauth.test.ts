@@ -18,6 +18,17 @@ function extractCsrf(html: string): string {
   return m[1]
 }
 
+function extractCookiePair(res: { headers: Record<string, unknown> }, name: string): string {
+  const raw = res.headers['set-cookie']
+  const list = Array.isArray(raw) ? raw.map(String) : typeof raw === 'string' ? [raw] : []
+  const prefix = `${name}=`
+  for (const entry of list) {
+    const pair = entry.split(';')[0].trim()
+    if (pair.startsWith(prefix)) return pair
+  }
+  return ''
+}
+
 async function createTestApp(password = 'correct-horse-battery') {
   const root = mkdtempSync(join(tmpdir(), 'xuande-mcp-oauth-'))
   const built = await buildApp(root, password)
@@ -62,7 +73,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
       assert.equal(meta.resource, `${origin}/mcp`)
       assert.deepEqual(meta.authorization_servers, [origin])
       assert.deepEqual(meta.bearer_methods_supported, ['header'])
-      assert.deepEqual(meta.scopes_supported, ['mcp'])
+      assert.deepEqual(meta.scopes_supported, ['mcp', 'offline_access'])
     }
 
     // 3. Authorization Server Metadata (RFC 8414 & OIDC Discovery alias)
@@ -128,7 +139,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     assert.equal(badPkceMethod.statusCode, 302)
     assert.equal(new URL(String(badPkceMethod.headers.location)).searchParams.get('error'), 'invalid_request')
 
-    // 6. Consent page escapes client_name and prompts password when not logged in
+    // 6. Consent page escapes client_name, sets CSRF cookie, and prompts password when not logged in
     const authGet = await app.inject({
       method: 'GET',
       url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:43210/callback')}&code_challenge=${pkce.challenge}&code_challenge_method=S256&state=xyz123&scope=mcp&resource=${encodeURIComponent(`${origin}/mcp`)}`,
@@ -140,12 +151,14 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     assert.ok(authGet.body.includes('type="password"'))
     assert.ok(!String(authGet.headers['content-security-policy'] ?? '').includes('form-action'))
     const csrf = extractCsrf(authGet.body)
+    const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
+    assert.ok(csrfCookie)
 
     // Invalid CSRF rejected
     const badCsrf = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { host, cookie: csrfCookie, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf: 'invalid-csrf', action: 'approve', password }).toString(),
     })
     assert.equal(badCsrf.statusCode, 403)
@@ -154,7 +167,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     const wrongPw = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { host, cookie: csrfCookie, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf, action: 'approve', password: 'wrong-password' }).toString(),
     })
     assert.equal(wrongPw.statusCode, 401)
@@ -163,7 +176,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     const approve = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { host, cookie: csrfCookie, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf, action: 'approve', password }).toString(),
     })
     assert.equal(approve.statusCode, 302)
@@ -183,10 +196,11 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
       headers: { host },
     })
     const denyCsrf = extractCsrf(authGetDeny.body)
+    const denyCsrfCookie = extractCookiePair(authGetDeny, 'xuande_oauth_csrf')
     const denyRes = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { host, cookie: denyCsrfCookie, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf: denyCsrf, action: 'deny' }).toString(),
     })
     assert.equal(denyRes.statusCode, 302)
@@ -245,10 +259,15 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     assert.ok(authedGet.body.includes('已验证当前作者登录会话'))
     assert.ok(!/<input[^>]*type="password"/i.test(authedGet.body))
     const authedCsrf = extractCsrf(authedGet.body)
+    const authedCsrfCookie = extractCookiePair(authedGet, 'xuande_oauth_csrf')
     const authedApprove = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { host, cookie: cookieHeader, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        host,
+        cookie: [cookieHeader, authedCsrfCookie].join('; '),
+        'content-type': 'application/x-www-form-urlencoded',
+      },
       payload: new URLSearchParams({ csrf: authedCsrf, action: 'approve' }).toString(),
     })
     assert.equal(authedApprove.statusCode, 302)
@@ -327,7 +346,7 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     })
     assert.equal(hijack.statusCode, 403)
 
-    // 10. Refresh token rotation keeps MCP session valid and invalidates old refresh token
+    // 10. Public refresh rotation supports grace window & omitting client_id while keeping MCP session valid
     const refreshRes = await app.inject({
       method: 'POST',
       url: '/oauth/token',
@@ -343,18 +362,19 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
     assert.ok(rotated.access_token.startsWith('xd_oat_'))
     assert.notEqual(rotated.refresh_token, tokens.refresh_token)
 
-    const reuseRefresh = await app.inject({
+    // Within grace window, retrying old refresh_token even WITHOUT client_id succeeds
+    const graceRefresh = await app.inject({
       method: 'POST',
       url: '/oauth/token',
       headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({
         grant_type: 'refresh_token',
         refresh_token: tokens.refresh_token,
-        client_id: client.client_id,
       }).toString(),
     })
-    assert.equal(reuseRefresh.statusCode, 400)
-    assert.equal(reuseRefresh.json().error, 'invalid_grant')
+    assert.equal(graceRefresh.statusCode, 200)
+    const graceRotated = graceRefresh.json()
+    assert.ok(graceRotated.access_token.startsWith('xd_oat_'))
 
     const continueSession = await app.inject({
       method: 'POST',
@@ -404,6 +424,84 @@ test('MCP OAuth discovery, WWW-Authenticate, DCR, PKCE flow, refresh rotation, c
       afterRevokeStatus.json().sessions.filter((s: { sessionId: string }) => s.sessionId === oauthSessionId).length,
       0,
     )
+
+    // 12. RFC 9700 replay detection: reusing a rotated public refresh token AFTER grace window revokes the grant
+    const pkceReplay = makePkce()
+    const replayAuthGet = await app.inject({
+      method: 'GET',
+      url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:43210/callback')}&code_challenge=${pkceReplay.challenge}&code_challenge_method=S256&state=rp`,
+      headers: { host, cookie: cookieHeader },
+    })
+    const replayCsrf = extractCsrf(replayAuthGet.body)
+    const replayCsrfCookie = extractCookiePair(replayAuthGet, 'xuande_oauth_csrf')
+    const replayApprove = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: {
+        host,
+        cookie: [cookieHeader, replayCsrfCookie].join('; '),
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({ csrf: replayCsrf, action: 'approve' }).toString(),
+    })
+    const replayCode = new URL(String(replayApprove.headers.location)).searchParams.get('code') ?? ''
+    const replayTokens = (
+      await app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: replayCode,
+          redirect_uri: 'http://127.0.0.1:43210/callback',
+          client_id: client.client_id,
+          code_verifier: pkceReplay.verifier,
+        }).toString(),
+      })
+    ).json()
+
+    const firstRot = (
+      await app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: replayTokens.refresh_token,
+          client_id: client.client_id,
+        }).toString(),
+      })
+    ).json()
+
+    // Backdate rotatedAt beyond grace window
+    settings.db
+      .prepare('UPDATE oauth_tokens SET rotatedAt=? WHERE digest=?')
+      .run(
+        Date.now() - 120_000,
+        createHash('sha256').update(replayTokens.refresh_token).digest('hex'),
+      )
+
+    const replayAttempt = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: replayTokens.refresh_token,
+        client_id: client.client_id,
+      }).toString(),
+    })
+    assert.equal(replayAttempt.statusCode, 400)
+    assert.equal(replayAttempt.json().error, 'invalid_grant')
+
+    const revokedCheck = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${firstRot.access_token}` },
+      payload: { jsonrpc: '2.0', id: 5, method: 'ping' },
+    })
+    assert.equal(revokedCheck.statusCode, 401)
+    assert.ok(String(revokedCheck.headers['www-authenticate']).includes('error="invalid_token"'))
   } finally {
     await cleanup()
   }
@@ -445,10 +543,11 @@ test('Confidential OAuth client Basic auth, /oauth/revoke, and XUANDE_PUBLIC_URL
       url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('https://client.example.com/cb')}&code_challenge=${pkce.challenge}&code_challenge_method=S256&resource=${encodeURIComponent('https://novel.example.com/mcp')}`,
     })
     const csrf = extractCsrf(authGet.body)
+    const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
     const authPost = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { cookie: csrfCookie, 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams({ csrf, action: 'approve', password }).toString(),
     })
     assert.equal(authPost.statusCode, 302)
@@ -586,10 +685,14 @@ test('Admin-created OAuth client (App ID / Key) supports both Basic and POST sec
       headers: { cookie: cookieHeader },
     })
     const csrf = extractCsrf(authGet.body)
+    const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
     const approve = await app.inject({
       method: 'POST',
       url: '/oauth/authorize',
-      headers: { cookie: cookieHeader, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        cookie: [cookieHeader, csrfCookie].join('; '),
+        'content-type': 'application/x-www-form-urlencoded',
+      },
       payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
     })
     const code = new URL(String(approve.headers.location)).searchParams.get('code') ?? ''
@@ -684,3 +787,428 @@ test('Admin-created OAuth client (App ID / Key) supports both Basic and POST sec
     await cleanup()
   }
 })
+
+test('Gemini Web confidential client non-rotating refresh, offline_access scope, and RFC 6750 WWW-Authenticate', async () => {
+  const { app, cleanup, password } = await createTestApp()
+  try {
+    const loginRes = await app.inject({ method: 'POST', url: '/api/login', payload: { password } })
+    const cookieHeader = String(loginRes.headers['set-cookie']).split(';')[0]
+
+    // Missing token omits error="invalid_token"; invalid token includes error="invalid_token"
+    const missingTok = await app.inject({ method: 'POST', url: '/mcp', payload: { jsonrpc: '2.0', id: 1, method: 'ping' } })
+    assert.equal(missingTok.statusCode, 401)
+    assert.ok(!String(missingTok.headers['www-authenticate']).includes('error="invalid_token"'))
+
+    const badTok = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: 'Bearer xd_oat_expired_or_invalid_token_value' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    })
+    assert.equal(badTok.statusCode, 401)
+    assert.ok(String(badTok.headers['www-authenticate']).includes('error="invalid_token"'))
+
+    const client = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/mcp/oauth/clients',
+        headers: { cookie: cookieHeader },
+        payload: { name: 'Gemini Web', redirectUris: ['https://gemini.google.com/oauth/cb'] },
+      })
+    ).json()
+
+    const pkce = makePkce()
+    const authGet = await app.inject({
+      method: 'GET',
+      url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.id)}&redirect_uri=${encodeURIComponent('https://gemini.google.com/oauth/cb')}&scope=${encodeURIComponent('mcp offline_access')}&code_challenge=${pkce.challenge}&code_challenge_method=S256`,
+      headers: { cookie: cookieHeader },
+    })
+    assert.equal(authGet.statusCode, 200)
+    const csrf = extractCsrf(authGet.body)
+    const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
+    const approve = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: {
+        cookie: [cookieHeader, csrfCookie].join('; '),
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+    })
+    const code = new URL(String(approve.headers.location)).searchParams.get('code') ?? ''
+
+    const tokens = (
+      await app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: 'https://gemini.google.com/oauth/cb',
+          client_id: client.id,
+          client_secret: client.clientSecret,
+          code_verifier: pkce.verifier,
+        }).toString(),
+      })
+    ).json()
+    assert.equal(tokens.scope, 'mcp offline_access')
+
+    // Multiple sequential + concurrent refreshes with the same refresh_token all succeed and keep the same refresh_token
+    const [r1, r2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: tokens.refresh_token,
+          client_id: client.id,
+          client_secret: client.clientSecret,
+          scope: 'mcp offline_access',
+        }).toString(),
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: tokens.refresh_token,
+          client_id: client.id,
+          client_secret: client.clientSecret,
+        }).toString(),
+      }),
+    ])
+    assert.equal(r1.statusCode, 200)
+    assert.equal(r2.statusCode, 200)
+    assert.equal(r1.json().refresh_token, tokens.refresh_token)
+    assert.equal(r2.json().refresh_token, tokens.refresh_token)
+
+    const r3 = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id: client.id,
+        client_secret: client.clientSecret,
+      }).toString(),
+    })
+    assert.equal(r3.statusCode, 200)
+    assert.equal(r3.json().refresh_token, tokens.refresh_token)
+
+    // Revoking grant immediately invalidates both access_token and refresh_token
+    const status = (
+      await app.inject({ method: 'GET', url: '/api/mcp/status', headers: { cookie: cookieHeader } })
+    ).json()
+    const grantId = status.oauth.grants[0].id
+    await app.inject({
+      method: 'DELETE',
+      url: `/api/mcp/oauth/grants/${grantId}`,
+      headers: { cookie: cookieHeader },
+    })
+    const postRevokeMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${r3.json().access_token}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    })
+    assert.equal(postRevokeMcp.statusCode, 401)
+    const postRevokeRefresh = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id: client.id,
+        client_secret: client.clientSecret,
+      }).toString(),
+    })
+    assert.equal(postRevokeRefresh.statusCode, 400)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('OAuth authorize CSRF hardening, redirect URI policy, DCR disable, and manual client eviction protection', async () => {
+  const prevDcr = process.env.XUANDE_OAUTH_DCR
+  const { app, settings, cleanup, password } = await createTestApp()
+  try {
+    const host = '127.0.0.1:3000'
+    const loginRes = await app.inject({ method: 'POST', url: '/api/login', headers: { host }, payload: { password } })
+    const cookieHeader = String(loginRes.headers['set-cookie']).split(';')[0]
+
+    // Non-loopback http:// redirect URIs rejected on both DCR and manual creation
+    const badDcrHttp = await app.inject({
+      method: 'POST',
+      url: '/oauth/register',
+      headers: { host },
+      payload: { redirect_uris: ['http://example.com/cb'] },
+    })
+    assert.equal(badDcrHttp.statusCode, 400)
+
+    const badManualHttp = await app.inject({
+      method: 'POST',
+      url: '/api/mcp/oauth/clients',
+      headers: { host, cookie: cookieHeader },
+      payload: { name: 'Bad HTTP', redirectUris: ['http://example.com/cb'] },
+    })
+    assert.equal(badManualHttp.statusCode, 400)
+
+    // Manual client creation with https:// succeeds
+    const manualClient = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/mcp/oauth/clients',
+        headers: { host, cookie: cookieHeader },
+        payload: { name: 'Protected Manual', redirectUris: ['https://gemini.google.com/cb'] },
+      })
+    ).json()
+
+    // CSRF cookie binding, Sec-Fetch-Site, and Origin checks on POST /oauth/authorize
+    const pkce = makePkce()
+    const authGet = await app.inject({
+      method: 'GET',
+      url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(manualClient.id)}&redirect_uri=${encodeURIComponent('https://gemini.google.com/cb')}&code_challenge=${pkce.challenge}&code_challenge_method=S256`,
+      headers: { host, cookie: cookieHeader },
+    })
+    const csrf = extractCsrf(authGet.body)
+    const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
+
+    const noCsrfCookie = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: { host, cookie: cookieHeader, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+    })
+    assert.equal(noCsrfCookie.statusCode, 403)
+
+    const sameSitePost = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: {
+        host,
+        cookie: [cookieHeader, csrfCookie].join('; '),
+        'sec-fetch-site': 'same-site',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+    })
+    assert.equal(sameSitePost.statusCode, 403)
+
+    const evilOriginPost = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: {
+        host,
+        cookie: [cookieHeader, csrfCookie].join('; '),
+        origin: 'https://evil.example',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+    })
+    assert.equal(evilOriginPost.statusCode, 403)
+
+    // Eviction protection: filling oauth_clients to 500 with DCR clients never evicts manual clients
+    const insertDcr = settings.db.prepare(
+      "INSERT INTO oauth_clients(id,name,secretDigest,authMethod,redirectUris,grantTypes,responseTypes,scope,created,source) VALUES(?,?,NULL,'none','[\"http://127.0.0.1/cb\"]','[\"authorization_code\"]','[\"code\"]','mcp',?,'dcr')",
+    )
+    for (let i = 0; i < 499; i++) {
+      insertDcr.run(`xd_dcr_fake_${i}`, `Fake ${i}`, 1000 + i)
+    }
+    const extraDcr = await app.inject({
+      method: 'POST',
+      url: '/oauth/register',
+      headers: { host },
+      payload: { client_name: 'Extra DCR', redirect_uris: ['http://127.0.0.1:8888/cb'] },
+    })
+    assert.equal(extraDcr.statusCode, 201)
+    const stillExists = settings.db
+      .prepare('SELECT id,source FROM oauth_clients WHERE id=?')
+      .get(manualClient.id) as { id: string; source: string } | undefined
+    assert.equal(stillExists?.id, manualClient.id)
+    assert.equal(stillExists?.source, 'manual')
+
+    // Disabling DCR hides registration_endpoint and returns 403
+    process.env.XUANDE_OAUTH_DCR = 'false'
+    const metaDisabled = (
+      await app.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server', headers: { host } })
+    ).json()
+    assert.equal(metaDisabled.registration_endpoint, undefined)
+    const dcrDisabled = await app.inject({
+      method: 'POST',
+      url: '/oauth/register',
+      headers: { host },
+      payload: { redirect_uris: ['http://127.0.0.1:8888/cb'] },
+    })
+    assert.equal(dcrDisabled.statusCode, 403)
+  } finally {
+    if (prevDcr === undefined) delete process.env.XUANDE_OAUTH_DCR
+    else process.env.XUANDE_OAUTH_DCR = prevDcr
+    await cleanup()
+  }
+})
+
+test('MCP Origin validation, stale same-client session 404 recovery, and authFailures rate limit', async () => {
+  const { app, cleanup, password } = await createTestApp()
+  try {
+    const host = '127.0.0.1:3000'
+    const loginRes = await app.inject({ method: 'POST', url: '/api/login', headers: { host }, payload: { password } })
+    const cookieHeader = String(loginRes.headers['set-cookie']).split(';')[0]
+
+    // Evil Origin rejected on both /mcp and /oauth/register
+    const evilMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, origin: 'https://evil.example' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'ping' },
+    })
+    assert.equal(evilMcp.statusCode, 403)
+
+    const evilDcr = await app.inject({
+      method: 'POST',
+      url: '/oauth/register',
+      headers: { host, origin: 'https://evil.example' },
+      payload: { redirect_uris: ['http://127.0.0.1:9999/cb'] },
+    })
+    assert.equal(evilDcr.statusCode, 403)
+
+    // Matching Origin echoes exact origin and Vary: Origin (no wildcard *)
+    const goodOriginOpt = await app.inject({
+      method: 'OPTIONS',
+      url: '/mcp',
+      headers: { host, origin: `http://${host}` },
+    })
+    assert.equal(goodOriginOpt.statusCode, 204)
+    assert.equal(goodOriginOpt.headers['access-control-allow-origin'], `http://${host}`)
+    assert.equal(goodOriginOpt.headers.vary, 'Origin')
+
+    // Same OAuth client creates two distinct grants; stale session returns 404 (and initialize allocates a new one)
+    const client = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/mcp/oauth/clients',
+        headers: { host, cookie: cookieHeader },
+        payload: { name: 'Multi Grant Client', redirectUris: ['https://gemini.google.com/cb'] },
+      })
+    ).json()
+
+    const issueGrantToken = async () => {
+      const pkce = makePkce()
+      const authGet = await app.inject({
+        method: 'GET',
+        url: `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.id)}&redirect_uri=${encodeURIComponent('https://gemini.google.com/cb')}&code_challenge=${pkce.challenge}&code_challenge_method=S256`,
+        headers: { host, cookie: cookieHeader },
+      })
+      const csrf = extractCsrf(authGet.body)
+      const csrfCookie = extractCookiePair(authGet, 'xuande_oauth_csrf')
+      const approve = await app.inject({
+        method: 'POST',
+        url: '/oauth/authorize',
+        headers: {
+          host,
+          cookie: [cookieHeader, csrfCookie].join('; '),
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        payload: new URLSearchParams({ csrf, action: 'approve' }).toString(),
+      })
+      const code = new URL(String(approve.headers.location)).searchParams.get('code') ?? ''
+      const res = await app.inject({
+        method: 'POST',
+        url: '/oauth/token',
+        headers: { host, 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: 'https://gemini.google.com/cb',
+          client_id: client.id,
+          client_secret: client.clientSecret,
+          code_verifier: pkce.verifier,
+        }).toString(),
+      })
+      return res.json().access_token as string
+    }
+
+    const tok1 = await issueGrantToken()
+    const tok2 = await issueGrantToken()
+
+    const init1 = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${tok1}` },
+      payload: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    })
+    assert.equal(init1.statusCode, 200)
+    const sid1 = String(init1.headers['mcp-session-id'])
+
+    const stalePost = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${tok2}`, 'mcp-session-id': sid1 },
+      payload: { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    })
+    assert.equal(stalePost.statusCode, 404)
+    assert.equal(stalePost.json().error.code, -32004)
+
+    const staleGet = await app.inject({
+      method: 'GET',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${tok2}`, 'mcp-session-id': sid1 },
+    })
+    assert.equal(staleGet.statusCode, 404)
+
+    const staleDel = await app.inject({
+      method: 'DELETE',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${tok2}`, 'mcp-session-id': sid1 },
+    })
+    assert.equal(staleDel.statusCode, 404)
+
+    // Re-initialize with stale Mcp-Session-Id cleanly succeeds with a new session ID
+    const reinit = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, authorization: `Bearer ${tok2}`, 'mcp-session-id': sid1 },
+      payload: { jsonrpc: '2.0', id: 3, method: 'initialize', params: {} },
+    })
+    assert.equal(reinit.statusCode, 200)
+    assert.ok(reinit.headers['mcp-session-id'])
+    assert.notEqual(String(reinit.headers['mcp-session-id']), sid1)
+
+    // Unauthenticated discovery probes (empty token) never trigger 429
+    for (let i = 0; i < 25; i++) {
+      const probe = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { host },
+        payload: { jsonrpc: '2.0', id: i, method: 'ping' },
+      })
+      assert.equal(probe.statusCode, 401)
+    }
+
+    // 20 invalid token attempts trigger 429 with Retry-After on the 21st
+    for (let i = 0; i < 20; i++) {
+      const bad = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { host, authorization: 'Bearer xd_mcp_wrong_token_0123456789' },
+        payload: { jsonrpc: '2.0', id: i, method: 'ping' },
+      })
+      assert.equal(bad.statusCode, 401)
+    }
+    const locked = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { host, authorization: 'Bearer xd_mcp_wrong_token_0123456789' },
+      payload: { jsonrpc: '2.0', id: 99, method: 'ping' },
+    })
+    assert.equal(locked.statusCode, 429)
+    assert.ok(Number(locked.headers['retry-after']) >= 1)
+  } finally {
+    await cleanup()
+  }
+})
+

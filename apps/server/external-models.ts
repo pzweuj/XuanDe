@@ -118,6 +118,7 @@ export interface BridgeWorkerView {
 interface InternalMcpSession {
   sessionId: string
   keyId: string
+  oauthClientId?: string
   keyName: string
   clientName: string
   clientVersion: string
@@ -250,6 +251,9 @@ function extractBearer(headers: IncomingMessage['headers']): string {
   return ''
 }
 
+const MAX_PENDING_BRIDGE_SOCKETS = 20
+const MAX_BRIDGE_WORKERS = 32
+
 export class ExternalModelHub {
   readonly events = new EventEmitter()
   private sessions = new Map<string, InternalMcpSession>()
@@ -260,6 +264,8 @@ export class ExternalModelHub {
     wake: (task: InternalMcpTask) => void
   }> = []
   private workers = new Map<string, InternalBridgeWorker>()
+  private pendingBridgeSockets = 0
+  private bridgeAuthFailures = new Map<string, { windowStart: number; count: number; bannedUntil: number }>()
   private wss: WebSocketServer | null = null
   private sweepTimer: ReturnType<typeof setInterval> | null = null
 
@@ -269,7 +275,7 @@ export class ExternalModelHub {
     this.sweepTimer.unref?.()
   }
 
-  private sweepIdleSessions(maxIdleMs = 30 * 60_000) {
+  private sweepIdleSessions(maxIdleMs = 4 * 60 * 60_000) {
     const cutoff = Date.now() - maxIdleMs
     for (const [sid, s] of this.sessions) {
       if (!s.sendSse && s.pendingRequests.size === 0 && s.lastSeenAt < cutoff) {
@@ -304,6 +310,7 @@ export class ExternalModelHub {
   registerMcpSession(opts: {
     sessionId: string
     keyId: string
+    oauthClientId?: string
     keyName: string
     clientName?: string
     clientVersion?: string
@@ -314,6 +321,7 @@ export class ExternalModelHub {
     if (existing) {
       if (existing.keyId !== opts.keyId) return false
       existing.lastSeenAt = now
+      if (!existing.oauthClientId && opts.oauthClientId) existing.oauthClientId = opts.oauthClientId
       if (opts.clientName) existing.clientName = opts.clientName
       if (opts.clientVersion) existing.clientVersion = opts.clientVersion
       if (opts.supportsSampling !== undefined) existing.supportsSampling = opts.supportsSampling
@@ -322,6 +330,7 @@ export class ExternalModelHub {
     this.sessions.set(opts.sessionId, {
       sessionId: opts.sessionId,
       keyId: opts.keyId,
+      ...(opts.oauthClientId ? { oauthClientId: opts.oauthClientId } : {}),
       keyName: opts.keyName,
       clientName: opts.clientName || 'MCP Client',
       clientVersion: opts.clientVersion || '',
@@ -332,6 +341,19 @@ export class ExternalModelHub {
     })
     this.events.emit('change')
     return true
+  }
+
+  checkMcpSessionOwnership(
+    sessionId: string,
+    keyId: string,
+    oauthClientId?: string,
+  ): 'ok' | 'stale_same_client' | 'forbidden' {
+    const s = this.sessions.get(sessionId)
+    if (!s || s.keyId === keyId) return 'ok'
+    if (s.oauthClientId && oauthClientId && s.oauthClientId === oauthClientId) {
+      return 'stale_same_client'
+    }
+    return 'forbidden'
   }
 
   isMcpSessionOwnedBy(sessionId: string, keyId: string): boolean {
@@ -816,6 +838,52 @@ export class ExternalModelHub {
 
   // ==================== Local CLI / OpenAI Bridge WebSocket ====================
 
+  private resolveBridgeClientIp(req: IncomingMessage): string {
+    const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1'
+    if (trustProxy) {
+      const forwarded = String(req.headers['x-forwarded-for'] ?? '')
+        .split(',')[0]
+        .trim()
+      if (forwarded) return forwarded
+    }
+    return req.socket?.remoteAddress || 'unknown'
+  }
+
+  private pruneBridgeAuthFailures() {
+    const now = Date.now()
+    for (const [ip, value] of this.bridgeAuthFailures) {
+      if (value.bannedUntil > 0 ? value.bannedUntil <= now : now - value.windowStart > 60_000) {
+        this.bridgeAuthFailures.delete(ip)
+      }
+    }
+    while (this.bridgeAuthFailures.size >= 500) {
+      const oldest = this.bridgeAuthFailures.keys().next().value
+      if (!oldest) break
+      this.bridgeAuthFailures.delete(oldest)
+    }
+  }
+
+  private isBridgeAuthAllowed(ip: string): boolean {
+    const failed = this.bridgeAuthFailures.get(ip)
+    return !(failed && failed.bannedUntil > Date.now())
+  }
+
+  private recordBridgeAuthFailure(ip: string) {
+    const now = Date.now()
+    const failed = this.bridgeAuthFailures.get(ip)
+    if (!failed || failed.bannedUntil > 0 || now - failed.windowStart > 60_000) {
+      this.pruneBridgeAuthFailures()
+      this.bridgeAuthFailures.set(ip, { windowStart: now, count: 1, bannedUntil: 0 })
+      return
+    }
+    const nextCount = failed.count + 1
+    this.bridgeAuthFailures.set(ip, {
+      windowStart: failed.windowStart,
+      count: nextCount,
+      bannedUntil: nextCount >= 20 ? now + 60_000 : 0,
+    })
+  }
+
   installBridgeWebSocket(app: FastifyInstance, settings: Settings) {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 })
     this.wss = wss
@@ -823,22 +891,52 @@ export class ExternalModelHub {
     app.server.on('upgrade', (req, socket, head) => {
       const parsed = new URL(req.url || '/', 'http://localhost')
       if (parsed.pathname !== '/api/mcp/bridge') return
-      const token = extractBearer(req.headers) || parsed.searchParams.get('key') || ''
+      if (typeof req.headers.origin === 'string' && req.headers.origin.trim()) {
+        const origin = URL.parse(req.headers.origin.trim())
+        if (
+          !origin ||
+          !['http:', 'https:'].includes(origin.protocol) ||
+          origin.host !== req.headers.host
+        ) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+          socket.destroy()
+          return
+        }
+      }
+      const clientIp = this.resolveBridgeClientIp(req)
+      if (!this.isBridgeAuthAllowed(clientIp)) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      const token = extractBearer(req.headers)
       if (token) {
         const keyInfo = settings.authenticateMcpKey(token)
         if (!keyInfo) {
+          this.recordBridgeAuthFailure(clientIp)
           socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
           socket.destroy()
           return
         }
+        this.bridgeAuthFailures.delete(clientIp)
+        if (this.workers.size >= MAX_BRIDGE_WORKERS) {
+          socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+          socket.destroy()
+          return
+        }
         wss.handleUpgrade(req, socket, head, (ws) => {
-          this.attachBridgeSocket(ws, keyInfo, settings)
+          this.attachBridgeSocket(ws, keyInfo, settings, clientIp)
         })
+        return
+      }
+      if (this.pendingBridgeSockets >= MAX_PENDING_BRIDGE_SOCKETS) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+        socket.destroy()
         return
       }
       // Allow deferred authentication in the first `hello` frame so keys do not leak into URL query logs.
       wss.handleUpgrade(req, socket, head, (ws) => {
-        this.attachBridgeSocket(ws, null, settings)
+        this.attachBridgeSocket(ws, null, settings, clientIp)
       })
     })
 
@@ -852,13 +950,30 @@ export class ExternalModelHub {
     socket: WebSocket,
     initialKeyInfo: { id: string; name: string; prefix: string } | null,
     settings: Settings,
+    clientIp = 'unknown',
   ) {
     const connId = id()
     let authenticatedKey = initialKeyInfo
     let worker: InternalBridgeWorker | null = null
+    let isPendingAuth = !initialKeyInfo
+    if (isPendingAuth) this.pendingBridgeSockets++
+
+    const releasePendingAuth = () => {
+      if (!isPendingAuth) return
+      isPendingAuth = false
+      this.pendingBridgeSockets = Math.max(0, this.pendingBridgeSockets - 1)
+    }
 
     const registerWorker = (keyInfo: { id: string; name: string; prefix: string }) => {
       if (worker) return worker
+      if (this.workers.size >= MAX_BRIDGE_WORKERS) {
+        try {
+          socket.close(1013, 'Too many bridge workers')
+        } catch {
+          socket.terminate()
+        }
+        return null
+      }
       const now = Date.now()
       worker = {
         id: connId,
@@ -879,10 +994,10 @@ export class ExternalModelHub {
     }
 
     if (authenticatedKey) {
-      registerWorker(authenticatedKey)
+      if (!registerWorker(authenticatedKey)) return
     }
 
-    // Require hello-frame authentication within 10s when no header/query key was supplied.
+    // Require hello-frame authentication within 10s when no header key was supplied.
     const authTimer = authenticatedKey
       ? null
       : setTimeout(() => {
@@ -909,6 +1024,7 @@ export class ExternalModelHub {
     socket.on('close', () => {
       clearInterval(heartbeat)
       if (authTimer) clearTimeout(authTimer)
+      releasePendingAuth()
       if (!worker) return
       this.workers.delete(connId)
       const err = new Error('本地桥接连接已断开，请确认本机 xuande-bridge 正在运行后重试')
@@ -936,15 +1052,23 @@ export class ExternalModelHub {
       }
       if (frame.type === 'hello') {
         if (!authenticatedKey) {
+          if (!this.isBridgeAuthAllowed(clientIp)) {
+            socket.close(4001, 'Too many failed authentication attempts')
+            return
+          }
           const verified = frame.key ? settings.authenticateMcpKey(frame.key) : null
           if (!verified) {
+            this.recordBridgeAuthFailure(clientIp)
             socket.close(4001, 'Unauthorized')
             return
           }
+          this.bridgeAuthFailures.delete(clientIp)
           authenticatedKey = verified
+          releasePendingAuth()
           if (authTimer) clearTimeout(authTimer)
         }
         const activeWorker = registerWorker(authenticatedKey)
+        if (!activeWorker) return
         activeWorker.lastSeenAt = Date.now()
         activeWorker.workerId = frame.workerId.toLowerCase()
         activeWorker.mode = frame.mode

@@ -17,7 +17,7 @@ import {
   type ReferenceChapterResolver,
 } from './context.js'
 import type { ExternalModelHub } from './external-models.js'
-import type { McpOauthService } from './mcp-oauth.js'
+import { isAllowedMcpOrigin, type McpOauthService } from './mcp-oauth.js'
 import { archiveReverseSyncTargetSchema, type Orchestrator } from './orchestrator.js'
 import { resolveWriterRolePrompt, type WriterMode } from './role-prompts.js'
 import { systemText } from './runtime-pi.js'
@@ -68,7 +68,7 @@ export interface McpAppServices {
 }
 
 interface McpToolContext {
-  keyInfo: { id: string; name: string; prefix: string }
+  keyInfo: { id: string; name: string; prefix: string; oauthClientId?: string }
   sessionId: string
   signal: AbortSignal
 }
@@ -2281,11 +2281,33 @@ const MCP_PROMPTS = [
 export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appVersion = APP_VERSION) {
   const tools = buildTools(svc)
   const toolMap = new Map(tools.map((t) => [t.name, t]))
-  const authFailures = new Map<string, { count: number; until: number }>()
+  const authFailures = new Map<string, { windowStart: number; count: number; bannedUntil: number }>()
 
-  const setCorsHeaders = (reply: FastifyReply) => {
+  const validateOrigin = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+  ): { ok: true; origin: string | null } | { ok: false } => {
+    const rawOrigin = req.headers.origin
+    if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return { ok: true, origin: null }
+    const clean = rawOrigin.trim()
+    if (!isAllowedMcpOrigin(req, clean)) {
+      reply.header('Cache-Control', 'no-store')
+      reply.code(403).send({
+        jsonrpc: '2.0',
+        error: { code: -32003, message: 'Forbidden: origin not allowed' },
+        id: null,
+      })
+      return { ok: false }
+    }
+    return { ok: true, origin: clean }
+  }
+
+  const setCorsHeaders = (reply: FastifyReply, allowedOrigin: string | null) => {
     reply.header('Cache-Control', 'no-store')
-    reply.header('Access-Control-Allow-Origin', '*')
+    if (allowedOrigin) {
+      reply.header('Access-Control-Allow-Origin', allowedOrigin)
+      reply.header('Vary', 'Origin')
+    }
     reply.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
     reply.header(
       'Access-Control-Allow-Headers',
@@ -2294,11 +2316,28 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     reply.header('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate')
   }
 
-  const authenticate = (req: FastifyRequest, reply: FastifyReply) => {
+  const pruneAuthFailures = (now: number) => {
+    for (const [ip, entry] of authFailures) {
+      if (entry.bannedUntil > 0 ? entry.bannedUntil <= now : now - entry.windowStart > 60_000) {
+        authFailures.delete(ip)
+      }
+    }
+    while (authFailures.size >= 500) {
+      const oldest = authFailures.keys().next().value
+      if (!oldest) break
+      authFailures.delete(oldest)
+    }
+  }
+
+  const authenticate = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+  ): { id: string; name: string; prefix: string; oauthClientId?: string } | null => {
     const ip = req.ip || 'unknown'
     const now = Date.now()
     const failed = authFailures.get(ip)
-    if (failed && failed.until > now) {
+    if (failed && failed.bannedUntil > now) {
+      reply.header('Retry-After', String(Math.max(1, Math.ceil((failed.bannedUntil - now) / 1000))))
       reply.code(429).send({
         jsonrpc: '2.0',
         error: { code: -32002, message: 'Too many failed authentication attempts, try again later' },
@@ -2307,16 +2346,34 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       return null
     }
     const rawKey = extractMcpKey(req)
-    const keyInfo = svc.settings.authenticateMcpKey(rawKey) ?? svc.oauth?.authenticateToken(rawKey) ?? null
+    const staticInfo = svc.settings.authenticateMcpKey(rawKey)
+    const oauthInfo = staticInfo ? null : (svc.oauth?.authenticateToken(rawKey) ?? null)
+    const keyInfo = staticInfo
+      ? staticInfo
+      : oauthInfo
+        ? {
+            id: oauthInfo.id,
+            name: oauthInfo.name,
+            prefix: oauthInfo.prefix,
+            oauthClientId: oauthInfo.clientId,
+          }
+        : null
     if (!keyInfo) {
-      const nextCount = (failed && failed.until > now - 60_000 ? failed.count : 0) + 1
-      authFailures.set(ip, {
-        count: nextCount,
-        until: nextCount >= 20 ? now + 60_000 : now,
-      })
-      if (authFailures.size > 500) authFailures.clear()
+      if (rawKey !== '') {
+        if (!failed || failed.bannedUntil > 0 || now - failed.windowStart > 60_000) {
+          pruneAuthFailures(now)
+          authFailures.set(ip, { windowStart: now, count: 1, bannedUntil: 0 })
+        } else {
+          const nextCount = failed.count + 1
+          authFailures.set(ip, {
+            windowStart: failed.windowStart,
+            count: nextCount,
+            bannedUntil: nextCount >= 20 ? now + 60_000 : 0,
+          })
+        }
+      }
       if (svc.oauth) {
-        reply.header('WWW-Authenticate', svc.oauth.wwwAuthenticateHeader(req))
+        reply.header('WWW-Authenticate', svc.oauth.wwwAuthenticateHeader(req, { invalidToken: Boolean(rawKey) }))
       }
       reply.code(401).send({
         jsonrpc: '2.0',
@@ -2331,7 +2388,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
 
   const handleJsonRpcMessage = async (
     msg: Record<string, unknown>,
-    keyInfo: { id: string; name: string; prefix: string },
+    keyInfo: { id: string; name: string; prefix: string; oauthClientId?: string },
     sessionId: string,
     signal: AbortSignal,
   ): Promise<{ response: Record<string, unknown> | null; newSessionId?: string }> => {
@@ -2364,6 +2421,7 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       svc.externalHub.registerMcpSession({
         sessionId: nextSessionId,
         keyId: keyInfo.id,
+        oauthClientId: keyInfo.oauthClientId,
         keyName: keyInfo.name,
         clientName: typeof p.clientInfo?.name === 'string' ? p.clientInfo.name : 'MCP Client',
         clientVersion: typeof p.clientInfo?.version === 'string' ? p.clientInfo.version : '',
@@ -2572,33 +2630,19 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     return err(-32601, `不支持的 MCP 方法：${method}`)
   }
 
-  app.options('/mcp', async (_req, reply) => {
-    setCorsHeaders(reply)
+  app.options('/mcp', async (req, reply) => {
+    const originCheck = validateOrigin(req, reply)
+    if (!originCheck.ok) return
+    setCorsHeaders(reply, originCheck.origin)
     return reply.code(204).send()
   })
 
   app.post('/mcp', async (req, reply) => {
-    setCorsHeaders(reply)
+    const originCheck = validateOrigin(req, reply)
+    if (!originCheck.ok) return
+    setCorsHeaders(reply, originCheck.origin)
     const keyInfo = authenticate(req, reply)
     if (!keyInfo) return
-
-    const rawSession = req.headers['mcp-session-id']
-    let sessionId = typeof rawSession === 'string' && rawSession.trim() ? rawSession.trim() : ''
-    if (sessionId) {
-      const owned = svc.externalHub.registerMcpSession({
-        sessionId,
-        keyId: keyInfo.id,
-        keyName: keyInfo.name,
-      })
-      if (!owned) {
-        return reply.code(403).send({
-          jsonrpc: '2.0',
-          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
-          id: null,
-        })
-      }
-      svc.externalHub.touchMcpSession(sessionId)
-    }
 
     const body = req.body
     if (!body || typeof body !== 'object') {
@@ -2618,9 +2662,50 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       })
     }
 
+    const isSingleInit =
+      !Array.isArray(body) &&
+      Boolean(
+        messages[0] &&
+          typeof messages[0] === 'object' &&
+          (messages[0] as Record<string, unknown>).method === 'initialize',
+      )
+
+    const rawSession = req.headers['mcp-session-id']
+    let sessionId = typeof rawSession === 'string' && rawSession.trim() ? rawSession.trim() : ''
+    if (sessionId) {
+      const ownership = svc.externalHub.checkMcpSessionOwnership(
+        sessionId,
+        keyInfo.id,
+        keyInfo.oauthClientId,
+      )
+      if (isSingleInit && ownership !== 'ok') {
+        sessionId = ''
+      } else if (ownership === 'stale_same_client') {
+        return reply.code(404).send({
+          jsonrpc: '2.0',
+          error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
+          id: null,
+        })
+      } else if (ownership === 'forbidden') {
+        return reply.code(403).send({
+          jsonrpc: '2.0',
+          error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
+          id: null,
+        })
+      } else {
+        svc.externalHub.registerMcpSession({
+          sessionId,
+          keyId: keyInfo.id,
+          oauthClientId: keyInfo.oauthClientId,
+          keyName: keyInfo.name,
+        })
+        svc.externalHub.touchMcpSession(sessionId)
+      }
+    }
+
     const ac = new AbortController()
-    req.raw.on('close', () => {
-      if (!reply.sent) ac.abort()
+    reply.raw.on('close', () => {
+      if (!reply.raw.writableEnded) ac.abort()
     })
 
     const reqProtocolHeader = req.headers['mcp-protocol-version']
@@ -2655,7 +2740,9 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
   })
 
   app.get('/mcp', async (req, reply) => {
-    setCorsHeaders(reply)
+    const originCheck = validateOrigin(req, reply)
+    if (!originCheck.ok) return
+    setCorsHeaders(reply, originCheck.origin)
     const keyInfo = authenticate(req, reply)
     if (!keyInfo) return
 
@@ -2664,12 +2751,19 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
     const sessionId =
       (typeof rawSession === 'string' && rawSession.trim()) || q.sessionId?.trim() || id()
 
-    const owned = svc.externalHub.registerMcpSession({
+    const ownership = svc.externalHub.checkMcpSessionOwnership(
       sessionId,
-      keyId: keyInfo.id,
-      keyName: keyInfo.name,
-    })
-    if (!owned) {
+      keyInfo.id,
+      keyInfo.oauthClientId,
+    )
+    if (ownership === 'stale_same_client') {
+      return reply.code(404).send({
+        jsonrpc: '2.0',
+        error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
+        id: null,
+      })
+    }
+    if (ownership === 'forbidden') {
       return reply.code(403).send({
         jsonrpc: '2.0',
         error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
@@ -2677,16 +2771,41 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
       })
     }
 
+    svc.externalHub.registerMcpSession({
+      sessionId,
+      keyId: keyInfo.id,
+      oauthClientId: keyInfo.oauthClientId,
+      keyName: keyInfo.name,
+    })
+
+    const reqProtocolHeader = req.headers['mcp-protocol-version']
+    const negotiatedProtocol =
+      typeof reqProtocolHeader === 'string' && SUPPORTED_PROTOCOL_VERSIONS.has(reqProtocolHeader.trim())
+        ? reqProtocolHeader.trim()
+        : MCP_PROTOCOL_VERSION
+
+    req.socket?.setTimeout?.(0)
     reply.hijack()
-    reply.raw.writeHead(200, {
+    const sseHeaders: Record<string, string> = {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
       'Mcp-Session-Id': sessionId,
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'Mcp-Session-Id',
-    })
-    reply.raw.write(': connected\n\n')
+      'Mcp-Protocol-Version': negotiatedProtocol,
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate',
+    }
+    if (originCheck.origin) {
+      sseHeaders['Access-Control-Allow-Origin'] = originCheck.origin
+      sseHeaders['Vary'] = 'Origin'
+    }
+    reply.raw.writeHead(200, sseHeaders)
+    try {
+      reply.raw.write(': connected\n\n')
+    } catch {
+      svc.externalHub.detachMcpSse(sessionId)
+      return
+    }
 
     let closed = false
     const cleanup = () => {
@@ -2700,8 +2819,13 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
         cleanup()
         return false
       }
-      reply.raw.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
-      return true
+      try {
+        reply.raw.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
+        return true
+      } catch {
+        cleanup()
+        return false
+      }
     }
     const closeSse = () => {
       cleanup()
@@ -2712,21 +2836,42 @@ export function installMcpServer(app: FastifyInstance, svc: McpAppServices, appV
         cleanup()
         return
       }
-      reply.raw.write(': ping\n\n')
+      try {
+        reply.raw.write(': ping\n\n')
+      } catch {
+        cleanup()
+      }
     }, 15_000)
+    heartbeat.unref?.()
 
     svc.externalHub.attachMcpSse(sessionId, sendSse, closeSse, keyInfo.id)
-    req.raw.on('close', cleanup)
+    reply.raw.on('close', cleanup)
+    reply.raw.on('error', cleanup)
+    req.raw.on('aborted', cleanup)
   })
 
   app.delete('/mcp', async (req, reply) => {
-    setCorsHeaders(reply)
+    const originCheck = validateOrigin(req, reply)
+    if (!originCheck.ok) return
+    setCorsHeaders(reply, originCheck.origin)
     const keyInfo = authenticate(req, reply)
     if (!keyInfo) return
     const rawSession = req.headers['mcp-session-id']
     if (typeof rawSession === 'string' && rawSession.trim()) {
       const sid = rawSession.trim()
-      if (!svc.externalHub.isMcpSessionOwnedBy(sid, keyInfo.id)) {
+      const ownership = svc.externalHub.checkMcpSessionOwnership(
+        sid,
+        keyInfo.id,
+        keyInfo.oauthClientId,
+      )
+      if (ownership === 'stale_same_client') {
+        return reply.code(404).send({
+          jsonrpc: '2.0',
+          error: { code: -32004, message: 'Session expired for this OAuth client; please re-initialize' },
+          id: null,
+        })
+      }
+      if (ownership === 'forbidden') {
         return reply.code(403).send({
           jsonrpc: '2.0',
           error: { code: -32003, message: 'Forbidden: session does not belong to this MCP Key' },
