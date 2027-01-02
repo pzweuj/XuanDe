@@ -42,7 +42,7 @@ const isDirty = computed(() => {
     return Boolean(form.name.trim() || form.prompt.trim() || form.description.trim() || form.category.trim())
   }
   const cur = selectedPreset.value
-  if (!cur) return false
+  if (!cur || form.id !== cur.id) return false
   return (
     form.name !== cur.name ||
     form.category !== cur.category ||
@@ -73,7 +73,7 @@ watch(
     if (creating.value) return
     const cur = list.find((p) => p.id === selectedId.value)
     if (cur) {
-      if (!isDirty.value) loadPreset(cur)
+      if (form.id !== cur.id || !isDirty.value) loadPreset(cur)
       return
     }
     const fallback = list.find((p) => p.id === props.catalog.defaultId) ?? list[0]
@@ -216,7 +216,7 @@ async function removeOrReset() {
 <template>
   <section class="config-card ws-card" aria-labelledby="writer-styles-title">
     <header class="card-head ws-head">
-      <div>
+      <div class="ws-head-copy">
         <div class="ws-title-row">
           <h3 id="writer-styles-title">执笔风格预设库</h3>
           <span class="ws-meta-pill">仅对执笔生效 · {{ catalog.presets.length }} 套</span>
@@ -391,15 +391,18 @@ async function removeOrReset() {
 </template>
 
 <style scoped>
-.ws-card { margin-top: 20px; }
-.ws-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.ws-card { margin-top: 20px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--paper); }
+.ws-head { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.ws-head-copy { flex: 1 1 320px; min-width: 0; }
+.ws-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+.ws-head p { margin: 4px 0 0; font-size: 13px; color: var(--muted); line-height: 1.55; }
 .ws-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ws-meta-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--info-bg); border: 1px solid var(--info-border); color: var(--accent); }
 .ws-new-btn { flex: none; white-space: nowrap; }
-.ws-body { gap: 16px; }
-.ws-default-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border-radius: 8px; background: var(--field); border: 1px solid var(--line); }
-.ws-default-row label { flex: 1 1 220px; font-size: 13px; color: var(--ink-soft); font-weight: 500; }
-.ws-default-row select { flex: 1 1 240px; max-width: 340px; }
+.ws-body { display: grid; gap: 18px; padding: 20px; }
+.ws-default-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 8px; background: var(--field); border: 1px solid var(--line); }
+.ws-default-row label { margin: 0; display: block; flex: 1 1 220px; font-size: 13px; color: var(--ink-soft); font-weight: 500; }
+.ws-default-row select { flex: 0 1 320px; max-width: 100%; background: var(--sheet); }
 .ws-pills { display: flex; flex-wrap: wrap; gap: 8px; }
 .ws-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--sheet); color: var(--ink-soft); font-size: 13px; font-weight: 500; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }
 .ws-pill:hover { border-color: var(--line-hover); color: var(--ink); }
@@ -408,16 +411,20 @@ async function removeOrReset() {
 .ws-pill-tag { font-size: 10.5px; padding: 0 5px; border-radius: 4px; font-weight: 500; line-height: 1.5; }
 .ws-pill-tag.custom { background: var(--selection); color: var(--ink-soft); }
 .ws-pill-tag.edited { background: var(--warn-bg); color: var(--warn-ink); }
-.ws-editor { display: grid; gap: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.ws-editor { display: grid; gap: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.ws-editor label { margin: 0; }
 .ws-editor-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 14px; }
 .ws-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ws-char-count { font-size: 12px; font-weight: 400; color: var(--muted); }
-.ws-textarea { min-height: 148px !important; line-height: 1.75; font-size: 14px; resize: vertical; }
-.ws-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-top: 6px; }
+.ws-textarea { min-height: 168px; line-height: 1.8; font-size: 14.5px; padding: 11px 14px; resize: vertical; }
+.ws-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .ws-actions-left, .ws-actions-right { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .ws-danger-btn { color: var(--err-ink, #c0392b); }
+@media (max-width: 850px) {
+  .ws-head, .ws-body { padding: 14px; }
+}
 @media (max-width: 720px) {
   .ws-editor-grid { grid-template-columns: minmax(0, 1fr); }
-  .ws-default-row select { max-width: 100%; }
+  .ws-default-row select { flex: 1 1 100%; }
 }
 </style>
